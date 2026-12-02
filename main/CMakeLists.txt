@@ -34,6 +34,10 @@ if(CONFIG_USB_DAP_ENABLE)
     list(APPEND SOURCES "usb/usb_dap.cc")
 endif()
 
+if(CONFIG_ELAPHURELINK_ENABLE)
+    list(APPEND SOURCES "network/elaphure_link.cc")
+endif()
+
 if(CONFIG_UART_BRIDGE_ENABLE)
     list(APPEND SOURCES "uart/uart_bridge.cc")
 endif()

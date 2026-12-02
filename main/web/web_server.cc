@@ -11,6 +11,9 @@
 #include "uart_bridge.h"
 #endif
 #include "cmsis_dap.h"
+#if CONFIG_ELAPHURELINK_ENABLE
+#include "elaphure_link.h"
+#endif
 #if CONFIG_USB_DAP_ENABLE
 #include "usb_dap.h"
 #endif
@@ -335,6 +338,7 @@ static void AddTargetStatus(cJSON* json) {
     cJSON_AddNumberToObject(target_json, "rdp_level", target.attached ? target.rdp_level : -1);
     cJSON_AddStringToObject(target_json, "error", target.last_error.c_str());
     cJSON_AddBoolToObject(target_json, "external", target.external);
+    cJSON_AddStringToObject(target_json, "external_host", target.external_host.c_str());
 
     cJSON* usb_json = cJSON_AddObjectToObject(json, "usb");
 #if CONFIG_USB_DAP_ENABLE
@@ -344,8 +348,21 @@ static void AddTargetStatus(cJSON* json) {
     cJSON_AddBoolToObject(usb_json, "enabled", false);
     cJSON_AddBoolToObject(usb_json, "mounted", false);
 #endif
-    cJSON_AddBoolToObject(usb_json, "connected", CmsisDap::GetInstance().IsConnected());
-    cJSON_AddNumberToObject(usb_json, "packets", CmsisDap::GetInstance().GetPacketCount());
+    cJSON_AddBoolToObject(usb_json, "connected", CmsisDap::Usb().IsConnected());
+    cJSON_AddNumberToObject(usb_json, "packets", CmsisDap::Usb().GetPacketCount());
+
+    cJSON* el_json = cJSON_AddObjectToObject(json, "elaphurelink");
+#if CONFIG_ELAPHURELINK_ENABLE
+    auto el = ElaphureLink::GetInstance().GetStatus();
+    cJSON_AddBoolToObject(el_json, "enabled", true);
+    cJSON_AddNumberToObject(el_json, "port", CONFIG_ELAPHURELINK_PORT);
+    cJSON_AddBoolToObject(el_json, "connected", el.connected);
+    cJSON_AddStringToObject(el_json, "client", el.client.c_str());
+    cJSON_AddBoolToObject(el_json, "dap_connected", CmsisDap::Network().IsConnected());
+    cJSON_AddNumberToObject(el_json, "packets", CmsisDap::Network().GetPacketCount());
+#else
+    cJSON_AddBoolToObject(el_json, "enabled", false);
+#endif
 
     auto gdb = GdbServer::GetInstance().GetStatus();
     cJSON* gdb_json = cJSON_AddObjectToObject(json, "gdb");
@@ -659,6 +676,11 @@ static size_t StatusFingerprint() {
     auto gdb = GdbServer::GetInstance().GetStatus();
     auto rtt = RttServer::GetInstance().GetStatus();
     std::string key;
+#if CONFIG_ELAPHURELINK_ENABLE
+    auto el = ElaphureLink::GetInstance().GetStatus();
+    key += el.client;
+    key += '\0';
+#endif
 #if CONFIG_UART_BRIDGE_ENABLE
     auto uart = UartBridge::GetInstance().GetStatus();
     key += uart.client;
@@ -666,7 +688,8 @@ static size_t StatusFingerprint() {
     key += uart.format;
     key += '\0';
 #endif
-    for (const std::string* field : {&target.core, &target.flash, &target.last_error, &gdb.client, &rtt.client}) {
+    for (const std::string* field :
+         {&target.core, &target.flash, &target.last_error, &target.external_host, &gdb.client, &rtt.client}) {
         key += *field;
         key += '\0';
     }
@@ -676,7 +699,7 @@ static size_t StatusFingerprint() {
     double values[] = {
         (double)target.attached, (double)target.idcode, (double)target.state, (double)target.external,
         (double)target.flm_id, (double)target.rdp_level,
-        (double)CmsisDap::GetInstance().IsConnected(),
+        (double)CmsisDap::Usb().IsConnected(), (double)CmsisDap::Network().IsConnected(),
 #if CONFIG_USB_DAP_ENABLE
         (double)UsbDap::IsMounted(),
 #endif
@@ -1348,15 +1371,18 @@ esp_err_t WebServer::HandleTargetPresent(httpd_req_t* req) {
     }
     auto& probe = Probe::GetInstance();
     bool present = false;
-    bool external = false;
+    Probe::Host external = Probe::Host::kNone;
     {
         std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
         present = probe.CheckPresent();
-        external = !present && probe.IsExternalActive();
+        external = present ? Probe::Host::kNone : probe.GetExternalHost();
     }
+    std::string error = present                           ? ""
+                        : external != Probe::Host::kNone ? std::string(Probe::GetHostName(external)) + " 正在使用"
+                                                          : "目标无响应";
     cJSON* json = cJSON_CreateObject();
     cJSON_AddBoolToObject(json, "present", present);
-    cJSON_AddStringToObject(json, "error", present ? "" : external ? "USB CMSIS-DAP 正在使用" : "目标无响应");
+    cJSON_AddStringToObject(json, "error", error.c_str());
     return SendJson(req, json);
 }
 

@@ -30,6 +30,7 @@ static constexpr uint8_t kDapSwjClock = 0x11;
 static constexpr uint8_t kDapSwjSequence = 0x12;
 static constexpr uint8_t kDapSwdConfigure = 0x13;
 static constexpr uint8_t kDapSwdSequence = 0x1D;
+static constexpr uint8_t kDapQueueCommands = 0x7E;
 static constexpr uint8_t kDapExecuteCommands = 0x7F;
 static constexpr uint8_t kDapInvalid = 0xFF;
 
@@ -59,6 +60,16 @@ static void PutU32(uint8_t* p, uint32_t value) {
     memcpy(p, &value, 4);
 }
 
+CmsisDap& CmsisDap::Usb() {
+    static CmsisDap instance(Probe::Host::kUsb, kUsbPacketSize);
+    return instance;
+}
+
+CmsisDap& CmsisDap::Network() {
+    static CmsisDap instance(Probe::Host::kNetwork, kNetworkPacketSize);
+    return instance;
+}
+
 void CmsisDap::Reset() {
     auto& probe = Probe::GetInstance();
     std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
@@ -66,7 +77,102 @@ void CmsisDap::Reset() {
     clock_khz_ = 0;
     turnaround_ = 1;
     data_phase_ = false;
-    probe.EndExternal();
+    refused_ = false;
+    probe.EndExternal(host_);
+}
+
+size_t CmsisDap::CommandLength(const uint8_t* request, size_t length) {
+    if (length == 0) {
+        return 0;
+    }
+    // n if that much is there, else 0
+    auto whole = [length](size_t n) {
+        return length >= n ? n : 0;
+    };
+    switch (request[0]) {
+        case kDapDisconnect:
+        case kDapTransferAbort:
+        case kDapResetTarget:
+            return 1;
+        case kDapInfo:
+        case kDapConnect:
+        case kDapSwdConfigure:
+            return whole(2);
+        case kDapHostStatus:
+        case kDapDelay:
+            return whole(3);
+        case kDapSwjClock:
+            return whole(5);
+        case kDapTransferConfigure:
+        case kDapWriteAbort:
+            return whole(6);
+        case kDapSwjPins:
+            return whole(7);
+        case kDapSwjSequence: {
+            if (length < 2) {
+                return 0;
+            }
+            int bits = request[1] == 0 ? 256 : request[1];
+            return whole(2 + (bits + 7) / 8);
+        }
+        case kDapTransfer: {
+            if (length < 3) {
+                return 0;
+            }
+            size_t end = 3;
+            for (uint8_t i = 0; i < request[2]; i++) {
+                if (end >= length) {
+                    return 0;
+                }
+                uint8_t r = request[end++];
+                if (!(r & kSwdRead) || (r & kMatchValue)) {
+                    end += 4;
+                }
+            }
+            return whole(end);
+        }
+        case kDapTransferBlock: {
+            if (length < 5) {
+                return 0;
+            }
+            bool read = request[4] & kSwdRead;
+            return whole(5 + (read ? 0 : GetU16(request + 2) * 4));
+        }
+        case kDapSwdSequence: {
+            if (length < 2) {
+                return 0;
+            }
+            size_t end = 2;
+            for (uint8_t i = 0; i < request[1]; i++) {
+                if (end >= length) {
+                    return 0;
+                }
+                uint8_t info = request[end++];
+                if (!(info & 0x80)) {
+                    int bits = (info & 0x3F) == 0 ? 64 : info & 0x3F;
+                    end += (bits + 7) / 8;
+                }
+            }
+            return whole(end);
+        }
+        case kDapQueueCommands:
+        case kDapExecuteCommands: {
+            if (length < 2) {
+                return 0;
+            }
+            size_t end = 2;
+            for (uint8_t i = 0; i < request[1]; i++) {
+                size_t n = CommandLength(request + end, length - end);
+                if (n == 0) {
+                    return 0;
+                }
+                end += n;
+            }
+            return end;
+        }
+        default:
+            return length;
+    }
 }
 
 size_t CmsisDap::Process(const uint8_t* request, size_t length, uint8_t* response) {
@@ -82,13 +188,28 @@ size_t CmsisDap::Process(const uint8_t* request, size_t length, uint8_t* respons
     uint8_t command = request[0];
     bool uses_target = command != kDapInfo && command != kDapHostStatus && command != kDapDisconnect;
     if (uses_target) {
-        swd_ = &probe.BeginExternal();
+        swd_ = probe.BeginExternal(host_);
+        if (swd_ == nullptr) {
+            if (!refused_) {
+                refused_ = true;
+                ESP_LOGW(TAG, "%s: refused, the target is in use by %s", Probe::GetHostName(host_),
+                         Probe::GetHostName(probe.GetExternalHost()));
+            }
+            response[0] = command;
+            if (command == kDapConnect) {
+                response[1] = 0;  // Failed
+                return 2;
+            }
+            response[0] = kDapInvalid;
+            return 1;
+        }
+        refused_ = false;
         // GDB / RTT may have run in between with their own settings
         swd_->SetClock(clock_khz_ != 0 ? clock_khz_ : probe.GetClock());
         swd_->Configure(turnaround_, data_phase_);
     }
     size_t consumed = 0;
-    size_t n = Command(request, length, response, kPacketSize, &consumed);
+    size_t n = Command(request, length, response, packet_size_, &consumed);
     swd_ = nullptr;
     return n;
 }
@@ -126,7 +247,7 @@ size_t CmsisDap::Command(const uint8_t* request, size_t length, uint8_t* respons
             // 0 = default, 1 = SWD; no JTAG
             if (port == 0 || port == 1) {
                 if (!connected_) {
-                    ESP_LOGI(TAG, "Host connected (SWD)");
+                    ESP_LOGI(TAG, "%s host connected (SWD)", Probe::GetHostName(host_));
                 }
                 connected_ = true;
                 swd_->SetPins(Swd::kPinSwclk | Swd::kPinSwdio, Swd::kPinSwclk | Swd::kPinSwdio);
@@ -139,10 +260,10 @@ size_t CmsisDap::Command(const uint8_t* request, size_t length, uint8_t* respons
 
         case kDapDisconnect:
             if (connected_) {
-                ESP_LOGI(TAG, "Host disconnected");
+                ESP_LOGI(TAG, "%s host disconnected", Probe::GetHostName(host_));
             }
             connected_ = false;
-            Probe::GetInstance().EndExternal();
+            Probe::GetInstance().EndExternal(host_);
             response[1] = kDapOk;
             return 2;
 
@@ -284,7 +405,7 @@ size_t CmsisDap::Command(const uint8_t* request, size_t length, uint8_t* respons
 size_t CmsisDap::Info(uint8_t id, uint8_t* response) {
     // response[0]: length of what follows
     auto string = [&](const char* text) {
-        size_t length = std::min(strlen(text) + 1, kPacketSize - 3);
+        size_t length = std::min(strlen(text) + 1, packet_size_ - 3);
         memcpy(response + 1, text, length);
         response[length] = '\0';
         response[0] = length;
@@ -317,8 +438,8 @@ size_t CmsisDap::Info(uint8_t id, uint8_t* response) {
             return 2;
         case 0xFF:  // Packet size
             response[0] = 2;
-            response[1] = kPacketSize & 0xFF;
-            response[2] = kPacketSize >> 8;
+            response[1] = packet_size_ & 0xFF;
+            response[2] = packet_size_ >> 8;
             return 3;
         default:  // Target device / board names, SWO, UART, timer: not provided
             response[0] = 0;

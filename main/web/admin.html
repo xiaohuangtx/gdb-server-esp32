@@ -383,7 +383,7 @@ const loadStatus = single(async () => {
     const [text, cls] = STATE[t.state] || STATE.unknown;
     $('tstate').innerHTML = `<span class="badge${cls === 'bad' ? ' red' : ''}">${dot(cls, text)}</span>`;
   } else if (t.external) {
-    $('tstate').innerHTML = '<span class="badge">USB CMSIS-DAP 使用中</span>';
+    $('tstate').innerHTML = `<span class="badge">${esc(t.external_host)} 使用中</span>`;
   } else {
     $('tstate').innerHTML = '<span class="badge gray">未连接</span>';
   }
@@ -405,8 +405,10 @@ const loadStatus = single(async () => {
     ...(u.enabled ? [['串口（端口 ' + u.port + '）', !u.running ? '启动失败，见「系统」页日志' :
       `${u.connected ? u.client + ' 已连接' : '未连接'}${u.usb ? '，USB ' + usbSerial(s, u) : ''}；${u.baud} ${u.format}，收 ${bytes(u.rx_bytes)}，发 ${bytes(u.tx_bytes)}`]] : []),
     ['USB CMSIS-DAP', !s.usb.enabled ? '本芯片不支持' : !s.usb.mounted ? '未连接电脑' :
-      s.usb.connected ? `主机使用中（${s.usb.packets} 个包）` : '已连接电脑，空闲']]);
-  $('rttstate').innerHTML = t.external ? '<span class="badge gray">USB CMSIS-DAP 使用中</span>' :
+      s.usb.connected ? `主机使用中（${s.usb.packets} 个包）` : '已连接电脑，空闲'],
+    ...(s.elaphurelink.enabled ? [['elaphureLink（端口 ' + s.elaphurelink.port + '）', !s.elaphurelink.connected ? '未连接' :
+      `${s.elaphurelink.client} 已连接，` + (s.elaphurelink.dap_connected ? `调试中（${s.elaphurelink.packets} 个包）` : '空闲')]] : [])]);
+  $('rttstate').innerHTML = t.external ? `<span class="badge gray">${esc(t.external_host)} 使用中</span>` :
     !t.attached ? '<span class="badge gray">目标未连接</span>' : !r.active ? '<span class="badge gray">未读取</span>' :
     r.found ? `<span class="badge">控制块 ${hex(r.address)}</span>` : '<span class="badge gray">查找控制块…</span>';
   $('uarttab').style.display = u.enabled ? '' : 'none';
@@ -442,6 +444,10 @@ nc ${host} ${u.port}
 # USB CMSIS-DAP（接开发板的原生 USB 口）
 openocd -f interface/cmsis-dap.cfg -f target/stm32f0x.cfg
 pyocd commander
+` : '') + (s.elaphurelink.enabled ? `
+# 无线 CMSIS-DAP（elaphureLink）：Keil 用 elaphureLink 代理，OpenOCD 用 elaphureLink 版
+openocd -c "adapter driver cmsis-dap" -c "cmsis-dap backend elaphurelink" \\
+  -c "cmsis-dap elaphurelink addr ${ip || host}" -f target/stm32f0x.cfg
 ` : '') + (ip ? `\n# mDNS 不可用时改用 IP：${ip}` : '');
 
   $('dev').innerHTML = kv([['固件版本', s.version], ['编译时间', s.build_time], ['ESP-IDF', s.idf_version],
@@ -1087,7 +1093,7 @@ function updateProgramForm() {
   // A protected chip does not run while the debugger is connected
   $('preset').disabled = $('pprotect').checked;
   $('pstate').innerHTML = !t ? '' : status.gdb.connected ? '<span class="badge red">GDB 已连接</span>'
-    : t.attached ? `<span class="badge">${esc(t.core)}</span>` : t.external ? '<span class="badge gray">USB CMSIS-DAP 使用中</span>'
+    : t.attached ? `<span class="badge">${esc(t.core)}</span>` : t.external ? `<span class="badge gray">${esc(t.external_host)} 使用中</span>`
     : '<span class="badge gray">目标未连接</span>';
 }
 $('palgo').onchange = updateProgramForm;

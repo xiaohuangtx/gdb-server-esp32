@@ -140,6 +140,25 @@ config USB_SERIAL_ENABLE
 
 endmenu
 
+menu "elaphureLink (CMSIS-DAP over Wi-Fi)"
+
+config ELAPHURELINK_ENABLE
+    bool "CMSIS-DAP over TCP, elaphureLink protocol"
+    default y
+    help
+        Wireless CMSIS-DAP for Keil MDK (elaphureLink proxy), OpenOCD with
+        the elaphureLink backend and pyOCD with an elaphureLink plugin. While
+        a host uses it, GDB and RTT pause, as with USB CMSIS-DAP; only one of
+        USB and elaphureLink can use the target at a time.
+
+config ELAPHURELINK_PORT
+    int "TCP port"
+    depends on ELAPHURELINK_ENABLE
+    range 1 65535
+    default 3240
+
+endmenu
+
 menu "USB CMSIS-DAP"
     depends on SOC_USB_OTG_SUPPORTED
 

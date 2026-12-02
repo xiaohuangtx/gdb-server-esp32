@@ -1,6 +1,8 @@
 #ifndef CMSIS_DAP_H
 #define CMSIS_DAP_H
 
+#include "probe.h"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -17,29 +19,38 @@ class Swd;
  * SWD_Sequence, ExecuteCommands. JTAG, SWO, UART and QueueCommands are
  * answered as unsupported (0xFF).
  *
- * Every packet takes the probe from the GDB and RTT servers (see
- * Probe::BeginExternal) until DAP_Disconnect.
+ * One instance per transport, each with the state of its own host: USB
+ * (UsbDap) and the network (ElaphureLink). Every packet that touches the
+ * target takes the probe from the GDB and RTT servers (see
+ * Probe::BeginExternal) until DAP_Disconnect; while one host has it, the
+ * other one's packets are refused.
  */
 class CmsisDap {
 public:
-    // Also the USB bulk endpoint size: one packet per USB transfer
-    static constexpr size_t kPacketSize = 64;
-    // Packets the host may send before reading a response
-    static constexpr uint8_t kPacketCount = 4;
+    // USB: the bulk endpoint size, one packet per USB transfer
+    static constexpr size_t kUsbPacketSize = 64;
+    // Network: larger, every round trip over Wi-Fi takes milliseconds
+    static constexpr size_t kNetworkPacketSize = 512;
+    static constexpr size_t kMaxPacketSize = 512;
 
-    static CmsisDap& GetInstance() {
-        static CmsisDap instance;
-        return instance;
-    }
+    static CmsisDap& Usb();
+    static CmsisDap& Network();
     CmsisDap(const CmsisDap&) = delete;
     CmsisDap& operator=(const CmsisDap&) = delete;
 
-    // Returns the response length
+    // Response buffers need this many bytes
+    size_t GetPacketSize() const { return packet_size_; }
+    // Length of the command at "request" if all of it is within "length",
+    // else 0 (more bytes needed). For a byte stream that carries commands
+    // back to back (elaphureLink). Unsupported commands, whose length is not
+    // known, take all of "length".
+    static size_t CommandLength(const uint8_t* request, size_t length);
+    // One command (a packet); returns the response length
     size_t Process(const uint8_t* request, size_t length, uint8_t* response);
     // DAP_TransferAbort: must be called as soon as the packet arrives, not
     // queued behind the transfer it is meant to abort
     void Abort() { abort_ = true; }
-    // The host went away (USB detached)
+    // The host went away (USB detached, connection closed)
     void Reset();
 
     // Shown on the admin page
@@ -47,7 +58,7 @@ public:
     bool IsConnected() const { return connected_; }
 
 private:
-    CmsisDap() = default;
+    CmsisDap(Probe::Host host, size_t packet_size) : host_(host), packet_size_(packet_size) {}
 
     // Each returns the response length; *consumed is set to the request length
     size_t Command(const uint8_t* request, size_t length, uint8_t* response, size_t capacity, size_t* consumed);
@@ -60,6 +71,11 @@ private:
     // One SWD transfer: retries WAIT, idle cycles after OK
     uint8_t SwdTransfer(uint8_t request, uint32_t* data);
 
+    const Probe::Host host_;
+    const size_t packet_size_;
+    // Packets the host may send before reading a response
+    static constexpr uint8_t kPacketCount = 4;
+    bool refused_ = false;  // Another host had the probe: logged once
     Swd* swd_ = nullptr;  // Valid while processing a packet
     std::atomic<bool> abort_ = false;
     bool connected_ = false;

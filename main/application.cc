@@ -5,6 +5,9 @@
 #if CONFIG_UART_BRIDGE_ENABLE
 #include "uart_bridge.h"
 #endif
+#if CONFIG_ELAPHURELINK_ENABLE
+#include "elaphure_link.h"
+#endif
 #include "wifi_service.h"
 #include "web_server.h"
 #if CONFIG_USB_DAP_ENABLE
@@ -86,6 +89,9 @@ void Application::Initialize() {
         WebServer::GetInstance().CheckSoon();
     });
     RttServer::GetInstance().Start();
+#if CONFIG_ELAPHURELINK_ENABLE
+    ElaphureLink::GetInstance().Start();
+#endif
 #if CONFIG_UART_BRIDGE_ENABLE
     UartBridge::GetInstance().SetOutputCallback([]() {
         WebServer::GetInstance().CheckSoon();
@@ -113,6 +119,9 @@ void Application::StartMdns() {
              GetMdnsHostname().c_str(), CONFIG_GDB_SERVER_PORT, GetMdnsHostname().c_str(), CONFIG_RTT_SERVER_PORT);
 #if CONFIG_UART_BRIDGE_ENABLE
     ESP_LOGI(TAG, "UART: nc %s %d", GetMdnsHostname().c_str(), CONFIG_UART_BRIDGE_PORT);
+#endif
+#if CONFIG_ELAPHURELINK_ENABLE
+    ESP_LOGI(TAG, "elaphureLink: %s:%d", GetMdnsHostname().c_str(), CONFIG_ELAPHURELINK_PORT);
 #endif
 }
 

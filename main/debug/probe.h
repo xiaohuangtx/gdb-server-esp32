@@ -72,15 +72,24 @@ public:
     void SetClock(uint32_t khz, bool save);
     uint32_t GetClock() const { return clock_khz_; }
 
-    // A USB CMSIS-DAP host drives the SWD port directly. It keeps its own
-    // view of the debug port (SELECT, CSW, TAR), so nobody else may touch the
-    // target meanwhile: Attach() fails while the host is active, and the next
-    // Attach() after it connects again from scratch.
-    // Called for every packet the host sends; active until EndExternal() or
-    // kExternalTimeoutUs without packets.
-    Swd& BeginExternal();
-    void EndExternal();
-    bool IsExternalActive();
+    // A CMSIS-DAP host drives the SWD port directly. It keeps its own view of
+    // the debug port (SELECT, CSW, TAR), so nobody else may touch the target
+    // meanwhile: Attach() fails while a host is active, and the next Attach()
+    // after it connects again from scratch. One host at a time: another one
+    // is refused until the first is done.
+    enum class Host { kNone, kUsb, kNetwork };
+    static const char* GetHostName(Host host);
+    // Called for every packet the host sends that touches the target; nullptr
+    // if another host is active. A USB host stays active until EndExternal()
+    // or kExternalTimeoutUs without packets (one that went away is not noticed
+    // otherwise); a network host (elaphureLink) until EndExternal(), which its
+    // server calls when the connection ends.
+    Swd* BeginExternal(Host host);
+    // Nothing if another host is active
+    void EndExternal(Host host);
+    bool IsExternalActive() { return GetExternalHost() != Host::kNone; }
+    // kNone if no host is active
+    Host GetExternalHost();
 
     // For the admin page. Does not wait for the mutex: while another task
     // uses the target (e.g. flashing), the last known state is returned.
@@ -97,7 +106,8 @@ public:
         int rdp_level = -1;  // Read protection of an STM32F0 / F1 / F3 (or compatible), -1 if not one
         CoreState state = CoreState::kUnknown;
         std::string last_error;
-        bool external = false;  // In use by a USB CMSIS-DAP host
+        bool external = false;      // In use by a CMSIS-DAP host
+        std::string external_host;  // Its name
     };
     Status GetStatus();
 
@@ -116,7 +126,9 @@ private:
     FlmRule chip_ = {};
     bool attached_ = false;
     uint32_t clock_khz_ = 0;
+    // 0 while no host is active
     std::atomic<int64_t> external_until_us_ = 0;
+    std::atomic<Host> external_host_ = Host::kNone;
 
     std::mutex status_mutex_;  // Guards status_
     Status status_;

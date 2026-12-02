@@ -44,43 +44,63 @@ void Probe::SetClock(uint32_t khz, bool save) {
     ESP_LOGI(TAG, "SWD clock %lu kHz%s", (unsigned long)khz, khz == 0 ? " (as fast as possible)" : "");
 }
 
-Swd& Probe::BeginExternal() {
-    if (!IsExternalActive()) {
-        ESP_LOGI(TAG, "USB CMSIS-DAP host active, GDB and RTT paused");
+const char* Probe::GetHostName(Host host) {
+    switch (host) {
+        case Host::kUsb: return "USB CMSIS-DAP";
+        case Host::kNetwork: return "elaphureLink";
+        default: return "";
     }
-    external_until_us_ = esp_timer_get_time() + kExternalTimeoutUs;
-    if (attached_) {
-        attached_ = false;
-        flash_.reset();
-        flm_id_ = -1;
-    }
-    std::lock_guard<std::mutex> lock(status_mutex_);
-    status_ = Status();
-    status_.external = true;
-    status_.last_error = "USB CMSIS-DAP 正在使用";
-    return swd_;
 }
 
-void Probe::EndExternal() {
-    if (external_until_us_ != 0) {
+Swd* Probe::BeginExternal(Host host) {
+    Host active = GetExternalHost();
+    if (active != Host::kNone && active != host) {
+        return nullptr;
+    }
+    if (active == Host::kNone) {
+        ESP_LOGI(TAG, "%s host active, GDB and RTT paused", GetHostName(host));
+    }
+    // Host first: readers check external_until_us_ before it
+    external_host_ = host;
+    external_until_us_ = host == Host::kUsb ? esp_timer_get_time() + kExternalTimeoutUs : INT64_MAX;
+    if (active == Host::kNone) {
+        if (attached_) {
+            attached_ = false;
+            flash_.reset();
+            flm_id_ = -1;
+        }
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        status_ = Status();
+        status_.external = true;
+        status_.external_host = GetHostName(host);
+        status_.last_error = std::string(GetHostName(host)) + " 正在使用";
+    }
+    return &swd_;
+}
+
+void Probe::EndExternal(Host host) {
+    if (external_until_us_ != 0 && external_host_ == host) {
         external_until_us_ = 0;
-        ESP_LOGI(TAG, "USB CMSIS-DAP host done");
+        external_host_ = Host::kNone;
+        ESP_LOGI(TAG, "%s host done", GetHostName(host));
         std::lock_guard<std::mutex> lock(status_mutex_);
         status_.external = false;
+        status_.external_host.clear();
         status_.last_error.clear();
     }
 }
 
-bool Probe::IsExternalActive() {
+Probe::Host Probe::GetExternalHost() {
     int64_t until = external_until_us_;
     if (until == 0) {
-        return false;
+        return Host::kNone;
     }
+    Host host = external_host_;
     if (esp_timer_get_time() < until) {
-        return true;
+        return host;
     }
-    EndExternal();
-    return false;
+    EndExternal(host);  // A USB host that stopped sending
+    return Host::kNone;
 }
 
 bool Probe::Attach() {

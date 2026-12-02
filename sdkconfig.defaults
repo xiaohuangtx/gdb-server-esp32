@@ -24,6 +24,6 @@ CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n
 CONFIG_LIBC_NEWLIB=y
 
 # Admin page (5 + 3 internal), GDB (listen + control + 2 watch + a replacing
-# client), RTT and UART bridge (listen + client + a replacing client each),
-# provisioning DNS
-CONFIG_LWIP_MAX_SOCKETS=20
+# client), RTT, UART bridge and elaphureLink (listen + client + a replacing
+# client each), provisioning DNS
+CONFIG_LWIP_MAX_SOCKETS=24

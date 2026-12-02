@@ -23,7 +23,7 @@
 
 static constexpr int kTaskStackSize = 4096;
 static constexpr int kTaskPriority = 5;
-static constexpr int kQueueLength = 8;  // > CmsisDap::kPacketCount
+static constexpr int kQueueLength = 8;  // > the packet count CmsisDap reports
 static constexpr TickType_t kTxTimeout = pdMS_TO_TICKS(100);
 
 static constexpr uint8_t kVendorRequestMicrosoft = 1;
@@ -98,7 +98,7 @@ static constexpr int kConfigTotalLength = TUD_CONFIG_DESC_LEN + TUD_VENDOR_DESC_
 static const uint8_t kConfigDescriptor[] = {
     TUD_CONFIG_DESCRIPTOR(1, kItfCount, 0, kConfigTotalLength, 0x00, 100),
     // CMSIS-DAP v2: OUT endpoint first, then IN
-    TUD_VENDOR_DESCRIPTOR(kItfDap, kStringInterface, kEpOut, kEpIn, CmsisDap::kPacketSize),
+    TUD_VENDOR_DESCRIPTOR(kItfDap, kStringInterface, kEpOut, kEpIn, CmsisDap::kUsbPacketSize),
 #if CONFIG_USB_SERIAL_ENABLE
     // Serial port: interface association, control and data interfaces
     TUD_CDC_DESCRIPTOR(kItfCdc, kStringCdcInterface, kEpCdcNotify, 8, kEpCdcOut, kEpCdcIn, kCdcPacketSize),
@@ -152,7 +152,7 @@ static const uint8_t kBosDescriptor[] = {
 
 struct Packet {
     uint8_t length;
-    uint8_t data[CmsisDap::kPacketSize];
+    uint8_t data[CmsisDap::kUsbPacketSize];
 };
 
 static QueueHandle_t s_rx_queue = nullptr;
@@ -192,7 +192,7 @@ void tud_vendor_rx_cb(uint8_t idx, const uint8_t* buffer, uint32_t bufsize) {
         return;
     }
     if (buffer[0] == 0x07) {  // DAP_TransferAbort
-        CmsisDap::GetInstance().Abort();
+        CmsisDap::Usb().Abort();
         return;
     }
     Packet packet;
@@ -231,14 +231,14 @@ static void OnUsbEvent(tinyusb_event_t* event, void* arg) {
         // A transfer in flight never completes now
         xSemaphoreGive(s_tx_done);
         xQueueReset(s_rx_queue);
-        CmsisDap::GetInstance().Reset();
+        CmsisDap::Usb().Reset();
     }
 }
 
 static void Run(void*) {
-    auto& dap = CmsisDap::GetInstance();
+    auto& dap = CmsisDap::Usb();
     Packet packet;
-    uint8_t response[CmsisDap::kPacketSize];
+    uint8_t response[CmsisDap::kUsbPacketSize];
     while (true) {
         xQueueReceive(s_rx_queue, &packet, portMAX_DELAY);
         size_t length = dap.Process(packet.data, packet.length, response);

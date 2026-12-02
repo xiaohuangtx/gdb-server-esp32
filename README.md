@@ -13,6 +13,7 @@
 - RTT：TCP 端口 19021（和 J-Link 的 RTT telnet 端口相同）转发通道 0，双向收发。目标运行中也能用，可以和 GDB 同时使用；目标复位或换固件后自动重新查找控制块。管理后台「RTT」页也能直接查看输出
 - 串口透传：目标的串口通过 TCP 端口 19022 双向收发（相当于一个 Wi-Fi 串口线），波特率、数据位、校验、停止位可在管理后台设置；收到的内容一直缓存，管理后台「串口」页可以查看、发送文本或十六进制。有原生 USB 的芯片上，同一个串口也出现在 USB 上（USB 虚拟串口），可以和 USB CMSIS-DAP 同时使用
 - USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标（USB 虚拟串口不受影响）
+- 无线 CMSIS-DAP（elaphureLink 协议，TCP 3240）：Keil MDK 通过 elaphureLink 代理无线调试，OpenOCD（elaphureLink 版）、pyOCD（elaphureLink 插件）也能用；网络上用 512 字节的包。和 USB CMSIS-DAP 同一时刻只能有一个在用
 - 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP
 - Wi-Fi：保存多个 SSID，没有配置或连接超时就自动开启配网热点
 - 多个 GDB 连接：第一个连接控制目标；之后的连接是只读监视连接，不暂停目标，目标运行中也能读写内存，可用于 Cortex-Debug 的 Live Watch。监视连接一旦发出运行控制、断点、写寄存器、烧录或 `monitor` 命令，就接管为控制连接，替换掉旧的（例如 Wi-Fi 断线后残留的旧连接）
@@ -61,7 +62,8 @@ gdb-server-esp32/
     │   ├── wifi_service.* # Wi-Fi 连接（扫描 → 连接最强的已保存 Wi-Fi → 重试）+ 配网模式切换
     │   ├── wifi_store.*   # 已保存的 Wi-Fi（NVS namespace `wifi`）
     │   ├── config_portal.* # 配网热点的网页（config_portal.html）+ 强制门户跳转
-    │   └── dns_server.*   # 配网热点的 DNS，所有域名都解析到 192.168.4.1
+    │   ├── dns_server.*   # 配网热点的 DNS，所有域名都解析到 192.168.4.1
+    │   └── elaphure_link.* # 无线 CMSIS-DAP：elaphureLink 握手，从 TCP 字节流里拆出完整的 DAP 命令处理
     ├── web/
     │   ├── web_server.*   # 管理后台 HTTP 服务 + OTA + FLM 算法管理 + 烧录 hex / bin
     │   ├── http_utils.*   # JSON 请求 / 响应工具（管理后台与配网页面共用）
@@ -185,6 +187,7 @@ probe-rs run --chip STM32F072RBTx firmware.elf
 
 - 只支持 SWD（没有 JTAG、SWO）
 - USB 主机发出连接以外的命令后，GDB 和 RTT 会暂停访问目标，直到主机执行 `DAP_Disconnect`，或者 3 秒没有新命令。之后 GDB 和 RTT 会重新连接目标
+- 和 elaphureLink 同一时刻只能有一个在用：一个在用时，另一个的命令会被拒绝（`DAP_Connect` 返回失败），等前一个结束
 - 默认 VID / PID 为 `0x303A:0x4010`（Espressif VID 下 TinyUSB 的测试 PID），开发用没问题；做成产品时，到 Espressif 免费申请一个 PID，在 menuconfig 中修改
 
 ### USB 虚拟串口
@@ -197,6 +200,30 @@ probe-rs run --chip STM32F072RBTx firmware.elf
 - **Linux**：ModemManager 可能会探测新出现的 `ttyACM` 并发送 AT 命令（目标会收到），不需要时加 udev 规则 `ENV{ID_MM_DEVICE_IGNORE}="1"` 或停用 ModemManager；以默认设置打开串口（例如直接 `cat /dev/ttyACM0`）会把波特率改成 9600，先用 `stty -F /dev/ttyACM0 115200` 或串口工具设置
 - **Windows**：从没有虚拟串口的旧固件升级后，设备版本号从 1.00 变成 2.00，Windows 会按新设备重新识别。如果调试器或串口仍然没有出现，在设备管理器里卸载这个设备（勾选删除驱动）后重新插入
 - 不需要虚拟串口时在 menuconfig `UART bridge` 中关闭 `Also as a serial port on the native USB port`，USB 设备变回只有 CMSIS-DAP
+
+### elaphureLink（无线 CMSIS-DAP）
+
+设备在 TCP 3240 端口提供 elaphureLink 协议的 CMSIS-DAP，不接 USB 也能用 Keil 等只认 CMSIS-DAP 的工具调试：
+
+- **Keil MDK**：在 Windows 上运行 elaphureLink 代理（windowsair/elaphureLink），填设备的 IP 地址连接，之后在 Keil 的 Debug 设置里选 CMSIS-DAP 调试器
+- **OpenOCD**：用支持 elaphureLink 的版本（windowsair/openocd-elaphurelink，官方版没有这个后端）：
+
+```bash
+openocd -c "adapter driver cmsis-dap" -c "cmsis-dap backend elaphurelink" \
+  -c "cmsis-dap elaphurelink addr 192.168.1.50" -f target/stm32f0x.cfg
+```
+
+- **pyOCD**：官方版不支持，需要第三方的 elaphureLink 插件
+
+说明：
+
+- 连接后先交换 12 字节的握手，之后传的都是标准 CMSIS-DAP 命令。设备从收到的字节流里按命令格式拆出完整的命令依次处理，一个 TCP 包里有多条命令、或者一条命令分在两个包里都可以；同一批到达的命令，回应一起发回
+- 包大小报 512 字节（USB 是 64 字节）：Wi-Fi 上每次往返要几毫秒，包越大往返越少。即便如此，下载和单步仍比 USB 慢
+- 主机发出第一条访问目标的命令后，GDB 和 RTT 暂停访问目标，直到主机执行 `DAP_Disconnect` 或者断开连接（不像 USB 那样 3 秒没命令就恢复，因为 Keil 停在断点时可能很久不发命令）。Wi-Fi 断线没有正常断开时，约 25 秒后（TCP keepalive）才释放
+- 和 USB CMSIS-DAP 同一时刻只能有一个在用，后来的那个的命令会被拒绝
+- 只接受一个客户端，新连接会替换旧连接；和 GDB 端口一样没有认证，同一局域网内都能连上
+- 只用 GDB / Cortex-Debug 时不需要它：GDB server 本身就是无线的，而且烧录、断点都在 ESP32 上完成，比走 elaphureLink 快
+- 不需要时在 menuconfig `elaphureLink (CMSIS-DAP over Wi-Fi)` 中关闭
 
 ### monitor 命令
 
@@ -219,9 +246,10 @@ probe-rs run --chip STM32F072RBTx firmware.elf
 | 3333 | GDB server（和 OpenOCD 默认端口相同） |
 | 19021 | RTT 通道 0 |
 | 19022 | 目标串口透传 |
+| 3240 | elaphureLink（无线 CMSIS-DAP） |
 | 80 | 管理后台 |
 
-端口可在 menuconfig 中修改。RTT 和串口透传各只接受一个客户端，新连接会替换旧连接（例如 Wi-Fi 断线后残留的旧连接）。GDB 除了控制连接，最多再接受 2 个只读监视连接，再多时关闭最早的监视连接。
+端口可在 menuconfig 中修改。RTT、串口透传和 elaphureLink 各只接受一个客户端，新连接会替换旧连接（例如 Wi-Fi 断线后残留的旧连接）。GDB 除了控制连接，最多再接受 2 个只读监视连接，再多时关闭最早的监视连接。
 
 ### 上传 FLM 烧录算法
 
