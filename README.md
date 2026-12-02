@@ -14,10 +14,10 @@
 - 串口透传：目标的串口通过 TCP 端口 19022 双向收发（相当于一个 Wi-Fi 串口线），波特率、数据位、校验、停止位可在管理后台设置；收到的内容一直缓存，管理后台「串口」页可以查看、发送文本或十六进制。有原生 USB 的芯片上，同一个串口也出现在 USB 上（USB 虚拟串口），可以和 USB CMSIS-DAP 同时使用
 - USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标（USB 虚拟串口不受影响）
 - 无线 CMSIS-DAP（elaphureLink 协议，TCP 3240）：Keil MDK 通过 elaphureLink 代理无线调试，OpenOCD（elaphureLink 版）、pyOCD（elaphureLink 插件）也能用；网络上用 512 字节的包。和 USB CMSIS-DAP 同一时刻只能有一个在用
-- 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP
+- 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP；名称可以在管理后台改
 - Wi-Fi：保存多个 SSID，没有配置或连接超时就自动开启配网热点
 - 多个 GDB 连接：第一个连接控制目标；之后的连接是只读监视连接，不暂停目标，目标运行中也能读写内存，可用于 Cortex-Debug 的 Live Watch。监视连接一旦发出运行控制、断点、写寄存器、烧录或 `monitor` 命令，就接管为控制连接，替换掉旧的（例如 Wi-Fi 断线后残留的旧连接）
-- 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟和 RTT 搜索范围，烧录 hex / bin 文件，上传 FLM 烧录算法，管理 Wi-Fi，升级本设备固件（OTA），查看运行日志和 RTT 输出，设置谁能连接调试端口
+- 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟、RTT 搜索范围和 mDNS 名称，烧录 hex / bin 文件，上传 FLM 烧录算法，管理 Wi-Fi，升级本设备固件（OTA），查看运行日志和 RTT 输出，设置谁能连接调试端口
 - 访问控制：设置管理密码后，调试端口（GDB、RTT、串口透传、elaphureLink）只接受白名单里的电脑和最近登录过管理后台的电脑（默认放行 8 小时）；不用的服务可以在后台关闭。没设密码时不拦截，见[访问控制](#访问控制)
 - BOOT 按键：长按进入 Wi-Fi 配网
 
@@ -111,7 +111,7 @@ idf.py -p /dev/cu.usbmodemXXXX flash monitor
 ## 使用
 
 1. **配网**：首次启动设备会开启热点 `GDB-XXXXXX`（XXXXXX 为 MAC 地址后 3 字节）。手机连上后打开 `http://192.168.4.1` 配置 Wi-Fi。之后长按 BOOT 键可以重新配网。
-2. **找到设备**：串口日志或管理后台会显示主机名，例如 `gdb-a1b2c3.local`。下文都用这个名字，mDNS 不可用时换成 IP 地址。
+2. **找到设备**：串口日志或管理后台会显示主机名，默认由 MAC 地址生成，例如 `gdb-a1b2c3.local`，可以在管理后台「设置」页改成自定义名称（如 `stm32-lab.local`）。下文都用这个名字，mDNS 不可用时换成 IP 地址。
 3. **GDB 调试**：
 
 ```bash

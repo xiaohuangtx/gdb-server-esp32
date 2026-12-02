@@ -11,6 +11,7 @@
 #endif
 #include "wifi_service.h"
 #include "web_server.h"
+#include "settings.h"
 #if CONFIG_USB_DAP_ENABLE
 #include "usb_dap.h"
 #endif
@@ -44,16 +45,70 @@ Application::~Application() {
     vEventGroupDelete(event_group_);
 }
 
+static std::string ToLower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+    return s;
+}
+
+std::string Application::GetDefaultMdnsName() const {
+    return ToLower(device_name_);
+}
+
+std::string Application::GetCustomMdnsName() const {
+    std::lock_guard<std::mutex> lock(mdns_mutex_);
+    return mdns_name_;
+}
+
 std::string Application::GetMdnsHostname() const {
-    std::string host = device_name_;
-    std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c) { return std::tolower(c); });
-    return host + ".local";
+    std::lock_guard<std::mutex> lock(mdns_mutex_);
+    return (mdns_name_.empty() ? GetDefaultMdnsName() : mdns_name_) + ".local";
+}
+
+bool Application::SetMdnsName(const std::string& name, std::string* error) {
+    std::string host = ToLower(name);
+    if (host.size() > 6 && host.compare(host.size() - 6, 6, ".local") == 0) {
+        host.resize(host.size() - 6);
+    }
+    // One DNS label (RFC 1123)
+    bool valid = host.size() <= 63 && (host.empty() || (host.front() != '-' && host.back() != '-')) &&
+                 std::all_of(host.begin(), host.end(), [](char c) {
+                     return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+                 });
+    if (!valid) {
+        if (error != nullptr) {
+            *error = "mDNS 名称只能包含字母、数字和 -，不能以 - 开头或结尾，最多 63 个字符";
+        }
+        return false;
+    }
+    if (host == GetDefaultMdnsName()) {
+        host.clear();
+    }
+
+    std::lock_guard<std::mutex> lock(mdns_mutex_);
+    if (host == mdns_name_) {
+        return true;
+    }
+    mdns_name_ = host;
+    Settings settings("mdns", true);
+    if (host.empty()) {
+        settings.EraseKey("hostname");
+    } else {
+        settings.SetString("hostname", host);
+    }
+    std::string current = host.empty() ? GetDefaultMdnsName() : host;
+    if (mdns_started_) {
+        mdns_hostname_set(current.c_str());
+        mdns_instance_name_set(host.empty() ? device_name_.c_str() : current.c_str());
+    }
+    ESP_LOGI(TAG, "mDNS name: %s.local%s", current.c_str(), host.empty() ? " (default)" : "");
+    return true;
 }
 
 void Application::Initialize() {
     auto app_desc = esp_app_get_description();
     ESP_LOGI(TAG, "%s v%s starting", app_desc->project_name, app_desc->version);
     device_name_ = MakeDeviceName(CONFIG_WIFI_AP_SSID_PREFIX);
+    mdns_name_ = Settings("mdns").GetString("hostname");
 
     Probe::GetInstance().Initialize();
     // Before any server takes connections
@@ -104,27 +159,31 @@ void Application::Initialize() {
 }
 
 void Application::StartMdns() {
-    if (mdns_started_) {
-        return;
+    std::string host;
+    {
+        std::lock_guard<std::mutex> lock(mdns_mutex_);
+        if (mdns_started_) {
+            return;
+        }
+        if (mdns_init() != ESP_OK) {
+            ESP_LOGW(TAG, "mDNS init failed");
+            return;
+        }
+        host = mdns_name_.empty() ? GetDefaultMdnsName() : mdns_name_;
+        mdns_hostname_set(host.c_str());
+        mdns_instance_name_set(mdns_name_.empty() ? device_name_.c_str() : host.c_str());
+        mdns_service_add(nullptr, "_http", "_tcp", 80, nullptr, 0);
+        mdns_service_add(nullptr, "_gdbserver", "_tcp", CONFIG_GDB_SERVER_PORT, nullptr, 0);
+        mdns_started_ = true;
     }
-    if (mdns_init() != ESP_OK) {
-        ESP_LOGW(TAG, "mDNS init failed");
-        return;
-    }
-    std::string host = GetMdnsHostname();
-    host.resize(host.size() - strlen(".local"));
-    mdns_hostname_set(host.c_str());
-    mdns_instance_name_set(device_name_.c_str());
-    mdns_service_add(nullptr, "_http", "_tcp", 80, nullptr, 0);
-    mdns_service_add(nullptr, "_gdbserver", "_tcp", CONFIG_GDB_SERVER_PORT, nullptr, 0);
-    mdns_started_ = true;
-    ESP_LOGI(TAG, "mDNS: %s, GDB: target extended-remote %s:%d, RTT: nc %s %d", GetMdnsHostname().c_str(),
-             GetMdnsHostname().c_str(), CONFIG_GDB_SERVER_PORT, GetMdnsHostname().c_str(), CONFIG_RTT_SERVER_PORT);
+    host += ".local";
+    ESP_LOGI(TAG, "mDNS: %s, GDB: target extended-remote %s:%d, RTT: nc %s %d", host.c_str(),
+             host.c_str(), CONFIG_GDB_SERVER_PORT, host.c_str(), CONFIG_RTT_SERVER_PORT);
 #if CONFIG_UART_BRIDGE_ENABLE
-    ESP_LOGI(TAG, "UART: nc %s %d", GetMdnsHostname().c_str(), CONFIG_UART_BRIDGE_PORT);
+    ESP_LOGI(TAG, "UART: nc %s %d", host.c_str(), CONFIG_UART_BRIDGE_PORT);
 #endif
 #if CONFIG_ELAPHURELINK_ENABLE
-    ESP_LOGI(TAG, "elaphureLink: %s:%d", GetMdnsHostname().c_str(), CONFIG_ELAPHURELINK_PORT);
+    ESP_LOGI(TAG, "elaphureLink: %s:%d", host.c_str(), CONFIG_ELAPHURELINK_PORT);
 #endif
 }
 

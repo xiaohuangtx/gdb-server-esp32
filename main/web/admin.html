@@ -164,6 +164,12 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
     <div class="actions"><button class="primary" id="rttsave">保存</button><span class="msg" id="rttmsg"></span></div>
   </div>
   <div class="card">
+    <h2>mDNS 名称 <span class="badge" id="mdnsstate"></span></h2>
+    <label>名称</label><input type="text" id="mdnsname" maxlength="63" autocomplete="off" spellcheck="false">
+    <div class="hint">局域网内用 <code id="mdnshost"></code> 访问本设备（本页面、GDB、RTT 等）。只能用字母、数字和 -，不区分大小写。留空恢复默认名称（由 MAC 地址生成）。保存后立即生效，改名后请用新地址访问。</div>
+    <div class="actions"><button class="primary" id="mdnssave">保存</button><button id="mdnsreset">恢复默认</button><span class="msg" id="mdnsmsg"></span></div>
+  </div>
+  <div class="card">
     <h2>管理密码 <span class="badge" id="pwstate"></span></h2>
     <div class="hint">设置后访问本页面需要登录，用户名为 admin。</div>
     <label>新密码</label><input type="password" id="pw1" maxlength="64" autocomplete="new-password">
@@ -499,6 +505,7 @@ async function loadConfig() {
   $('rttsize').value = '0x' + c.rtt_search_size.toString(16);
   $('pwstate').textContent = c.has_password ? '已设置' : '未设置';
   $('pwstate').className = 'badge' + (c.has_password ? '' : ' gray');
+  showMdns(c);
   const s = status;
   if (s) $('pins').innerHTML = kv([['SWCLK', gpio(s.swd.swclk)], ['SWDIO', gpio(s.swd.swdio)], ['NRST', gpio(s.swd.nrst)]]);
 }
@@ -514,6 +521,30 @@ $('rttsave').onclick = async () => {
   try { await postJson('/api/config', { rtt_search_start: start, rtt_search_size: size }); show('rttmsg', '已保存，重启后恢复默认值', true); }
   catch (e) { show('rttmsg', e.message); }
 };
+function showMdns(c) {
+  mdnsDefault = c.mdns_default;
+  $('mdnsname').placeholder = c.mdns_default;
+  $('mdnsname').value = c.mdns_name;
+  $('mdnshost').textContent = (c.mdns_name || c.mdns_default) + '.local';
+  $('mdnsstate').textContent = c.mdns_name ? '自定义' : '默认';
+  $('mdnsstate').className = 'badge' + (c.mdns_name ? '' : ' gray');
+}
+let mdnsDefault = '';
+async function setMdns(name) {
+  name = name.trim().toLowerCase().replace(/\.local\.?$/, '');
+  if (name && !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(name))
+    return show('mdnsmsg', '只能包含字母、数字和 -，不能以 - 开头或结尾，最多 63 个字符');
+  try {
+    await postJson('/api/config', { mdns_name: name });
+    const host = (name || mdnsDefault) + '.local';
+    show('mdnsmsg', `已保存，现在可以用 ${host} 访问`, true);
+    loadConfig();
+  } catch (e) { show('mdnsmsg', e.message); }
+}
+$('mdnssave').onclick = () => setMdns($('mdnsname').value);
+$('mdnsreset').onclick = () => setMdns('');
+$('mdnsname').onkeydown = e => { if (e.key === 'Enter') setMdns($('mdnsname').value); };
+
 // Access control (settings tab). The inputs are only filled in while the user
 // has not changed them.
 const AC_SERVICES = { gdb:'GDB', rtt:'RTT', uart:'串口透传', elaphurelink:'elaphureLink' };

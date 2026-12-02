@@ -883,6 +883,8 @@ static size_t StatusFingerprint() {
     key += wifi.GetSsid();
     key += '\0';
     key += wifi.GetIpAddress();
+    key += '\0';
+    key += Application::GetInstance().GetMdnsHostname();
     double values[] = {
         (double)target.attached, (double)target.idcode, (double)target.state, (double)target.external,
         (double)target.flm_id, (double)target.rdp_level,
@@ -989,13 +991,17 @@ esp_err_t WebServer::HandleGetConfig(httpd_req_t* req) {
     cJSON_AddNumberToObject(json, "uart_stop_bits", uart.stop_bits / 10.0);
 #endif
     cJSON_AddBoolToObject(json, "has_password", self->HasPassword());
+    auto& app = Application::GetInstance();
+    cJSON_AddStringToObject(json, "mdns_name", app.GetCustomMdnsName().c_str());
+    cJSON_AddStringToObject(json, "mdns_default", app.GetDefaultMdnsName().c_str());
     return SendJson(req, json);
 }
 
 // Every field is optional: {"swd_clock_khz", "rtt_search_start",
 // "rtt_search_size", "uart_baud", "uart_data_bits" (5-8), "uart_parity"
-// ("N", "O", "E"), "uart_stop_bits" (1, 1.5, 2), "password"}. UART fields
-// left out keep their current value; the UART settings are stored.
+// ("N", "O", "E"), "uart_stop_bits" (1, 1.5, 2), "password", "mdns_name"
+// (without ".local", empty for the default)}. UART fields left out keep their
+// current value; the UART settings and the mDNS name are stored.
 esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
     auto* self = Self(req);
     if (!self->CheckAuth(req)) {
@@ -1014,6 +1020,7 @@ esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
     cJSON* uart_data_bits = cJSON_GetObjectItem(json, "uart_data_bits");
     cJSON* uart_parity = cJSON_GetObjectItem(json, "uart_parity");
     cJSON* uart_stop_bits = cJSON_GetObjectItem(json, "uart_stop_bits");
+    cJSON* mdns_name = cJSON_GetObjectItem(json, "mdns_name");
     bool uart_set = uart_baud != nullptr || uart_data_bits != nullptr || uart_parity != nullptr || uart_stop_bits != nullptr;
 
     // Validate everything before saving anything
@@ -1077,11 +1084,20 @@ esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
     } else if (password != nullptr && strlen(password->valuestring) > kMaxPasswordLength) {
         error = "密码最多 " + std::to_string(kMaxPasswordLength) + " 字节（一个汉字占 3 字节）";
     }
+    if (mdns_name != nullptr && !cJSON_IsString(mdns_name)) {
+        error = "mDNS 名称格式错误";
+    }
     if (!error.empty()) {
         cJSON_Delete(json);
         return SendError(req, "400 Bad Request", error);
     }
 
+    // SetMdnsName checks the name itself and saves nothing if it is not
+    // valid: first, so that nothing else is saved either
+    if (mdns_name != nullptr && !Application::GetInstance().SetMdnsName(mdns_name->valuestring, &error)) {
+        cJSON_Delete(json);
+        return SendError(req, "400 Bad Request", error);
+    }
     if (clock != nullptr) {
         auto& probe = Probe::GetInstance();
         std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());

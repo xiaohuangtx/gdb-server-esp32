@@ -195,6 +195,8 @@ config WIFI_AP_SSID_PREFIX
         The device is named "<prefix>-XXXXXX" (last 3 bytes of the base MAC
         address): hostname, mDNS name (<name>.local, lower case) and the name
         of the provisioning hotspot, which opens when no Wi-Fi is configured.
+        The mDNS name can be changed on the admin page (stored in NVS,
+        namespace "mdns", key "hostname"; empty for this default).
 
 endmenu
 

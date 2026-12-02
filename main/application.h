@@ -44,10 +44,20 @@ public:
      */
     void Schedule(std::function<void()>&& callback);
 
-    // "<prefix>-XXXXXX": hostname, mDNS name (lower case) and hotspot SSID
+    // "<prefix>-XXXXXX": hostname, default mDNS name (lower case) and hotspot SSID
     const std::string& GetDeviceName() const { return device_name_; }
-    // "<device name>.local", lower case
+    // "<mDNS name>.local": the custom name if set, else the device name
+    // (lower case). Thread-safe.
     std::string GetMdnsHostname() const;
+    // Custom mDNS name without ".local", empty if the default is used
+    std::string GetCustomMdnsName() const;
+    // Default mDNS name (device name, lower case) without ".local"
+    std::string GetDefaultMdnsName() const;
+    // Sets, stores and announces the mDNS name (".local" left out); empty
+    // restores the default. Lower cased; returns false with the reason if
+    // it is not a valid DNS label (letters, digits, '-', at most 63).
+    // Thread-safe.
+    bool SetMdnsName(const std::string& name, std::string* error = nullptr);
 
 private:
     Application();
@@ -61,7 +71,9 @@ private:
     EventGroupHandle_t event_group_ = nullptr;
     std::unique_ptr<Button> boot_button_;
     std::string device_name_;
-    bool mdns_started_ = false;
+    bool mdns_started_ = false;   // Guarded by mdns_mutex_
+    mutable std::mutex mdns_mutex_;
+    std::string mdns_name_;       // Custom name, guarded by mdns_mutex_
 };
 
 #endif // _APPLICATION_H_
