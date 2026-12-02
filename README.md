@@ -9,13 +9,13 @@
 
 - SWD：GPIO 模拟时序，时钟可调（默认 2 MHz，ESP32-S3 实测最高约 4.3 MHz）；GPIO 驱动强度可调（默认偏弱，避免杜邦线上的振铃）；支持 JTAG→SWD 切换和 dormant 唤醒（SWJ-DP v2）；可选 NRST 硬件复位，没接时自动改用 SYSRESETREQ
 - 调试：所有 Cortex-M（M0 / M0+ / M3 / M4 / M7 / M23 / M33 / M55…）通用。支持暂停 / 继续 / 单步、寄存器（含 FPU 的 d0–d15、fpscr，以及 msp / psp / primask / basepri / faultmask / control）、内存读写、FPB 硬件断点、RAM 中的软件断点（BKPT）、DWT 观察点（watch / rwatch / awatch）
-- 烧录：GDB `load` 通过 `vFlash` 命令写入 Flash，写完逐块读回校验。目前带 **STM32F0 / F1 / F3** 的驱动（及兼容芯片，包括用 Cortex-M0+ 内核、自报 F0 型号的兼容 F072）；其他芯片可以调试，但不能 `load`
+- 烧录：GDB `load` 通过 `vFlash` 命令写入 Flash，写完逐块读回校验。内置 **STM32F0 / F1 / F3** 的驱动（及兼容芯片，包括用 Cortex-M0+ 内核、自报 F0 型号的兼容 F072）；其他芯片在管理后台上传芯片 CMSIS-Pack 里的 **FLM 烧录算法**即可 `load`，见[上传 FLM 烧录算法](#上传-flm-烧录算法)
 - RTT：TCP 端口 19021（和 J-Link 的 RTT telnet 端口相同）转发通道 0，双向收发。目标运行中也能用，可以和 GDB 同时使用；目标复位或换固件后自动重新查找控制块。管理后台「RTT」页也能直接查看输出
 - USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标
 - 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP
 - Wi-Fi：保存多个 SSID，没有配置或连接超时就自动开启配网热点
 - 多个 GDB 连接：第一个连接控制目标；之后的连接是只读监视连接，不暂停目标，目标运行中也能读写内存，可用于 Cortex-Debug 的 Live Watch。监视连接一旦发出运行控制、断点、写寄存器、烧录或 `monitor` 命令，就接管为控制连接，替换掉旧的（例如 Wi-Fi 断线后残留的旧连接）
-- 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟和 RTT 搜索范围，管理 Wi-Fi，升级本设备固件（OTA），查看运行日志和 RTT 输出
+- 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟和 RTT 搜索范围，上传 FLM 烧录算法，管理 Wi-Fi，升级本设备固件（OTA），查看运行日志和 RTT 输出
 - BOOT 按键：长按进入 Wi-Fi 配网
 
 ## 目录结构
@@ -24,7 +24,7 @@
 gdb-server-esp32/
 ├── CMakeLists.txt
 ├── sdkconfig.defaults[.esp32|.esp32s3|.esp32c3|.esp32c6]
-├── partitions/            # 4m / 8m / 16m 分区表（双 OTA 分区），默认 4m
+├── partitions/            # 4m / 8m / 16m 分区表（双 OTA 分区），默认 16m（只有它带 flm 分区）
 └── main/
     ├── main.cc            # NVS 初始化，启动 Application
     ├── application.cc/h   # 主事件循环、Schedule()、模块组装、mDNS
@@ -38,8 +38,10 @@ gdb-server-esp32/
     │   ├── swd.*          # SWD 线协议：GPIO 时序、请求 / 应答 / 数据、线复位、JTAG→SWD
     │   ├── dap.*          # ADIv5 调试端口：DP / AP 寄存器、上电、MEM-AP 内存读写（自增、1KB 边界、字节 / 半字）
     │   ├── cortex_m.*     # Cortex-M 内核：DHCSR 运行控制、DCRSR 寄存器、FPB 断点、DWT 观察点
-    │   ├── flash_driver.h # Flash 驱动接口
+    │   ├── flash_driver.* # Flash 驱动接口（扇区布局、写入单位、擦除值）
     │   ├── stm32_flash.*  # STM32F0 / F1 / F3 Flash 驱动（按 DBGMCU_IDCODE 识别型号和容量）
+    │   ├── flm_store.*    # 上传的 FLM 烧录算法：存在 flm 分区（每个 64 KB 槽位），按规则为目标选择
+    │   ├── flm_flash.*    # 用 FLM 算法烧录：载入目标 RAM，调用 Init / EraseSector / ProgramPage / UnInit
     │   └── probe.*        # 调试器：连接 / 重连目标、复位、共享锁、给管理后台的状态
     ├── gdb/
     │   ├── gdb_connection.* # GDB 远程协议的数据包收发：校验和、+/- 应答、no-ack 模式、Ctrl-C、转义
@@ -55,7 +57,7 @@ gdb-server-esp32/
     │   ├── config_portal.* # 配网热点的网页（config_portal.html）+ 强制门户跳转
     │   └── dns_server.*   # 配网热点的 DNS，所有域名都解析到 192.168.4.1
     ├── web/
-    │   ├── web_server.*   # 管理后台 HTTP 服务 + OTA
+    │   ├── web_server.*   # 管理后台 HTTP 服务 + OTA + FLM 算法管理
     │   ├── http_utils.*   # JSON 请求 / 响应工具（管理后台与配网页面共用）
     │   └── admin.html     # 管理后台页面（编译时嵌入固件）
     └── peripherals/
@@ -89,7 +91,9 @@ idf.py -p /dev/cu.usbmodemXXXX flash monitor
 
 > 修改 `sdkconfig.defaults` 后需要删除 `sdkconfig` 或重新 `set-target` 才会生效。
 
-默认按 4MB Flash 配置（`partitions/4m.csv`：两个约 2MB 的 OTA 分区），固件约 1.2MB。
+默认按 16MB Flash 配置（`partitions/16m.csv`：两个约 4MB 的 OTA 分区，加 2MB 的 `flm` 分区存放上传的烧录算法），固件约 1.2MB。4MB / 8MB 的分区表没有 `flm` 分区，用它们时不能上传 FLM。
+
+> 分区表只能用串口烧录（`idf.py flash`），OTA 升级不会更新它。从旧的 4MB 分区表升级过来的设备，要用串口烧一次才有 `flm` 分区。
 
 > 启用 USB CMSIS-DAP 后，原生 USB 口由 TinyUSB 接管，不再是 USB-Serial-JTAG，所以要通过开发板的 **UART 口**（CH343 / CP2102 等）烧录和看日志。只有原生 USB 口的板子：按住 BOOT 再复位进入下载模式后烧录，或者在 menuconfig 中关闭 `USB CMSIS-DAP`。
 
@@ -186,6 +190,32 @@ probe-rs run --chip STM32F072RBTx firmware.elf
 
 端口可在 menuconfig 中修改。RTT 只接受一个客户端，新连接会替换旧连接（例如 Wi-Fi 断线后残留的旧连接）。GDB 除了控制连接，最多再接受 2 个只读监视连接，再多时关闭最早的监视连接。
 
+### 上传 FLM 烧录算法
+
+内置驱动之外的芯片，用芯片厂商 CMSIS-Pack（`.pack`，就是 zip）里 `Flash/` 目录下的 `.FLM` 文件烧录，Keil 装过 Pack 的话在 `Keil_v5/Packs/<厂商>/<系列>_DFP/<版本>/CMSIS/Flash/`（或 `Keil_v5/ARM/Flash/`）。
+
+1. 管理后台「Flash 算法」页选择 `.FLM`，页面会解析并显示 Flash 地址、大小、扇区和算法需要的 RAM
+2. 填写目标 **RAM 起始地址和大小**：算法代码、一页数据缓冲和栈都放在这里，烧录时这段 RAM 会被覆盖。至少要页面上提示的大小，多出的部分用作栈
+3. 连着目标上传时，默认勾选「上传后绑定当前连接的芯片」：设备读出这颗芯片的特征存成算法的一条规则，以后连上同样的芯片就自动用它，不用手填
+4. 上传后立即生效；已经连着的 GDB 要重新连接，才能拿到新的 Flash 布局（memory-map）
+
+**芯片特征**由设备自己读：CPUID（内核型号）、CoreSight ROM 表的厂商和零件号，以及 STM32 式的 ID 寄存器（DBGMCU_IDCODE 的 DEV_ID：Cortex-M0 / M0+ 试 `0x40015800`、`0xE0042000`，其他内核试 `0xE0042000`、`0xE0044000`、`0x5C001000`，读两次一致才算）。GD32、PY32、AT32 等兼容 STM32 的芯片也有这个寄存器；没有的芯片只能按内核和 ROM 表区分，同内核的两款芯片可能分不开，这时用手动规则。同系列不同容量的芯片 ID 往往相同，分不开。
+
+**规则**：一个算法最多 16 条，芯片命中任意一条就用它。多颗芯片共用一个算法时，连上每颗芯片后在列表里点「绑定当前芯片」。一颗芯片只绑定在一个算法上，绑定到新算法时自动从旧算法移除。也可以手动添加规则：连接时读取一个寄存器，`(值 & 掩码) == 设定值` 就算命中，例如 STM32 的 DEV_ID（掩码 `0xFFF`）：F0 / G0 / L0 在 `0x40015800`，F1 / F2 / F3 / F4 / F7 / L1 / L4 等在 `0xE0042000`，H7 在 `0x5C001000`，可以用一条规则覆盖整个系列。
+
+连接目标时按这个顺序选择驱动：
+
+1. **强制使用**的算法
+2. 绑定了这颗芯片的算法，然后是手动规则命中的算法（绑定的更具体，优先）
+3. 内置驱动
+4. **默认**算法；没设默认时取第一个没有规则的。这一步先只读检查算法的 Flash 起始地址和 RAM 区域在芯片上能不能读，读不了就跳过（能分开 Flash 地址或 RAM 布局不同的芯片）
+
+所以只调一种芯片时，上传一个算法就够了；同一种芯片想用 FLM 代替内置驱动，就绑定芯片或者强制使用。`monitor info` 的 Flash 一行显示当前用的驱动，FLM 的名字后面带 `(FLM)`；设备日志的 `Chip:` 一行是读到的芯片特征。旧固件上传的算法（单条匹配规则）会自动转换成新格式，规则保留。
+
+烧录时设备把算法和一个 BKPT 返回地址写进目标 RAM，按 CMSIS 的顺序调用 `Init(1)` → `EraseSector`… → `UnInit(1)` → `Init(2)` → `ProgramPage`… → `UnInit(2)`，每次调用前关中断（PRIMASK）、用这段 RAM 末尾作栈；`load` 结束后恢复内核寄存器。每页编程后读回校验，所以 Flash 要能直接读（片外 SPI Flash 要映射到地址空间）。超时取 FLM 里的 `toProg` / `toErase` 的两倍。
+
+最多存 32 个算法，每个算法（代码 + 扇区表）不超过 64 KB。
+
 ### 烧录速度
 
 STM32 是半字编程：连续写入一整块，每个半字之间留 50 µs 的 SWD 空闲时钟（原版 STM32 编程时会让总线等待，有的兼容芯片不会，写得太快会被丢掉），写完读回校验，个别没写进去的半字再逐个补写。日志里会打印 `Flash done: N bytes in X ms (Y KB/s)`。
@@ -203,14 +233,15 @@ openocd -f interface/cmsis-dap.cfg -c "transport select swd" -c "set CPUTAPID 0x
 
 - **`目标无响应`**：检查 GND 是否共地、SWDIO / SWCLK 是否接反、目标是否上电。导线较长或用杜邦线时，把 SWD 时钟调到 500 kHz 试试。
 - **偶发校验错 / 无应答，目标暂停时就好了**：多半是 SWCLK 振铃，把 `SWD_DRIVE_STRENGTH` 调到 0（见[接线](#接线)）。
-- **能连上但 `load` 报错**：先用 `monitor info` 看 Flash 一行，显示「no driver」表示这个芯片还没有 Flash 驱动。管理后台「系统」页的日志里出现「Write protected」，表示选项字节开了写保护。目标开了读保护（RDP）时，内存读写都会失败。
+- **能连上但 `load` 报错**：先用 `monitor info` 看 Flash 一行，显示「no driver」表示这个芯片还没有 Flash 驱动，在管理后台上传它的 FLM。用 FLM 时日志里出现「stopped at … instead of returning」或「did not return」，多半是 RAM 起始地址 / 大小填错，或者选错了算法（容量、型号不对）。管理后台「系统」页的日志里出现「Write protected」，表示选项字节开了写保护。目标开了读保护（RDP）时，内存读写都会失败。
 - **RTT 一直找不到控制块**：确认固件已经调用过 `SEGGER_RTT_Init()` 或打印过日志，并用 `monitor rtt` 把搜索范围设到目标 RAM 上。
 - **目标进入低功耗后连接断开**：STOP / STANDBY 模式会关闭调试端口。调试期间可以在固件里打开 `DBGMCU_CR` 的 DBG_STOP / DBG_STANDBY 位。
 - **用 USB 线给 ESP32 供电，又用 USB 线给目标供电**：两边的地会通过电脑连通，一般没问题；目标是电机驱动等噪声大的板子时，建议 ESP32 单独用电池或充电宝供电，靠 Wi-Fi 实现隔离。
 
 ## 限制和后续
 
-- Flash 驱动目前只有 STM32F0 / F1 / F3（XL 容量的 F1 只支持第一个 Bank）。其他芯片可以按 `FlashDriver` 接口添加，也可以以后实现 CMSIS-Pack 的 FLM 烧录算法加载器，做到通用
+- 内置 Flash 驱动只有 STM32F0 / F1 / F3（XL 容量的 F1 只支持第一个 Bank），其他芯片靠上传 FLM。每个目标只用一个算法，覆盖一段连续的 Flash：双 Bank 分成两个 FLM、选项字节等另一个算法负责的区域不能在同一次 `load` 里烧
+- FLM 不使用 Verify / BlankCheck 函数（用读回校验代替）；带 TrustZone 的 ARMv8-M 芯片还没有测试过
 - 只支持 AP 0（单核 Cortex-M）；ADIv6、SWD multidrop（如 RP2040）、多核芯片暂不支持
 - ARMv8-M 的观察点只支持 1 / 2 / 4 字节
 - 不支持 semihosting

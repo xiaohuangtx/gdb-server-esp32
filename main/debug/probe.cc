@@ -1,5 +1,7 @@
 #include "probe.h"
 #include "stm32_flash.h"
+#include "flm_flash.h"
+#include "flm_store.h"
 #include "settings.h"
 
 #include <esp_log.h>
@@ -49,6 +51,7 @@ Swd& Probe::BeginExternal() {
     if (attached_) {
         attached_ = false;
         flash_.reset();
+        flm_id_ = -1;
     }
     std::lock_guard<std::mutex> lock(status_mutex_);
     status_ = Status();
@@ -87,6 +90,7 @@ bool Probe::Attach() {
         return false;
     }
     flash_.reset();
+    flm_id_ = -1;
     // The host may have changed these
     swd_.SetClock(clock_khz_);
     swd_.Configure(1, false);
@@ -109,7 +113,7 @@ bool Probe::Attach() {
         return false;
     }
 
-    flash_ = Stm32Flash::Detect(dap_, core_.GetCpuid());
+    DetectFlash();
     attached_ = true;
     ESP_LOGI(TAG, "Attached: IDCODE 0x%08lx, %s, %s", (unsigned long)dap_.GetIdcode(), core_.GetName().c_str(),
              flash_ ? flash_->GetName().c_str() : "no flash driver");
@@ -123,7 +127,47 @@ bool Probe::Attach() {
         status_.flash = flash_->GetName();
         status_.flash_size = flash_->GetSize();
     }
+    status_.flm_id = flm_id_;
+    status_.chip = chip_;
     return true;
+}
+
+// An uploaded algorithm that is forced or whose rule matches, else the
+// built-in driver, else an uploaded algorithm without a rule
+void Probe::DetectFlash() {
+    flash_.reset();
+    flm_id_ = -1;
+    chip_ = FlmStore::ReadSignature(dap_, core_.GetCpuid());
+    ESP_LOGI(TAG, "Chip: CPUID 0x%08lx, ROM table 0x%08lx, ID register %s0x%08lx = 0x%03lx",
+             (unsigned long)chip_.cpuid, (unsigned long)chip_.rom_id, chip_.mask ? "" : "none, ",
+             (unsigned long)chip_.addr, (unsigned long)chip_.value);
+    auto& store = FlmStore::GetInstance();
+    int id = store.Select(dap_, chip_, false);
+    if (id < 0) {
+        flash_ = Stm32Flash::Detect(dap_, core_.GetCpuid());
+        if (flash_) {
+            return;
+        }
+        id = store.Select(dap_, chip_, true);
+    }
+    std::vector<uint8_t> record;
+    if (id >= 0 && store.Read(id, &record)) {
+        flash_.reset(new FlmFlash(dap_, core_, std::move(record)));
+        flm_id_ = id;
+    }
+}
+
+void Probe::RedetectFlash() {
+    if (!attached_) {
+        return;  // The next Attach() does it
+    }
+    DetectFlash();
+    ESP_LOGI(TAG, "Flash driver: %s", flash_ ? flash_->GetName().c_str() : "none");
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    status_.flash = flash_ ? flash_->GetName() : "";
+    status_.flash_size = flash_ ? flash_->GetSize() : 0;
+    status_.flm_id = flm_id_;
+    status_.chip = chip_;
 }
 
 void Probe::OnError() {

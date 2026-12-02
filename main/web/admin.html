@@ -54,6 +54,16 @@ button:disabled { opacity:.5; cursor:not-allowed; }
 .wifi .name { font-weight:600; word-break:break-all; }
 .wifi .ops { margin-left:auto; display:flex; gap:8px; }
 .wifi .ops button { padding:4px 12px; font-size:13px; }
+.flm { border-top:1px solid var(--line); padding:10px 0; }
+.flm:first-of-type { border-top:none; }
+.flm .head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.flm .name { font-weight:600; word-break:break-all; }
+.flm .ops { margin-left:auto; display:flex; gap:8px; }
+.flm .ops button { padding:4px 12px; font-size:13px; }
+.flm .hint { word-break:break-all; }
+.rule { display:flex; align-items:center; gap:8px; padding:6px 0; border-top:1px dashed var(--line); font-size:13px; word-break:break-all; }
+.rule:first-child { border-top:none; }
+.rule button { margin-left:auto; padding:2px 10px; font-size:12px; }
 .check { display:flex; align-items:center; gap:6px; margin-top:8px; color:var(--muted); font-size:13px; }
 header .live { margin-left:auto; color:#aab; font-size:12px; }
 header .live::before { content:''; display:inline-block; width:8px; height:8px; border-radius:50%; background:#667; margin-right:6px; }
@@ -70,6 +80,7 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
   <a data-tab="overview" class="active">概览</a>
   <a data-tab="rtt">RTT</a>
   <a data-tab="settings">设置</a>
+  <a data-tab="flm">Flash 算法</a>
   <a data-tab="wifi">Wi-Fi</a>
   <a data-tab="ota">固件升级</a>
   <a data-tab="system">系统</a>
@@ -122,6 +133,38 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
     <label>新密码</label><input type="password" id="pw1" maxlength="64" autocomplete="new-password">
     <label>确认新密码</label><input type="password" id="pw2" maxlength="64" autocomplete="new-password">
     <div class="actions"><button class="primary" id="pwsave">设置密码</button><button class="danger" id="pwclear">取消密码</button><span class="msg" id="pwmsg"></span></div>
+  </div>
+</section>
+
+<section id="flm">
+  <div class="card">
+    <h2>已上传的 Flash 算法 <span class="badge gray" id="fcount"></span><span class="spacer"></span><button id="frefresh">刷新</button></h2>
+    <div class="hint" id="fchip" style="margin:0 0 8px"></div>
+    <div id="flist"><div class="empty">加载中…</div></div>
+    <div class="actions" style="margin-top:4px"><span class="msg" id="flistmsg"></span></div>
+    <div class="hint">连接目标时按这个顺序选择烧录驱动：强制使用的算法 → 绑定了这颗芯片（规则命中）的算法 → 内置驱动（STM32F0 / F1 / F3）→ 默认算法（没设默认时取第一个没有规则的）。最后一步会先检查算法的 Flash 和 RAM 地址在芯片上能不能读，读不了就跳过。修改后立即对目标生效；已连接的 GDB 要重新连接才能拿到新的 Flash 布局。</div>
+  </div>
+  <div class="card">
+    <h2 id="fformtitle">上传 FLM</h2>
+    <label class="file" id="fdrop"><input type="file" id="flmfile" accept=".flm,.FLM,.elf,.axf">
+      <span id="flmname">点击选择 Flash 算法文件（.FLM，在芯片 CMSIS-Pack 的 Flash 目录下）</span></label>
+    <div class="grid" id="flminfo" style="margin-top:12px"></div>
+    <label>名称</label><input type="text" id="fname" autocomplete="off">
+    <label>目标 RAM 起始地址</label><input type="text" id="framstart" placeholder="0x20000000" autocomplete="off">
+    <label>目标 RAM 大小（字节）</label><input type="text" id="framsize" placeholder="0x2000" autocomplete="off">
+    <div class="hint" id="framhint">算法代码、一页数据缓冲和栈都放在这段 RAM 里，烧录时其中的内容会被覆盖。</div>
+    <label>适用的芯片（规则）</label>
+    <label class="check" id="fbindrow"><input type="checkbox" id="fbind" checked> <span id="fbindtext"></span></label>
+    <div id="frules"></div>
+    <details id="fmanual" style="margin-top:8px"><summary class="hint" style="cursor:pointer">手动添加规则</summary>
+      <label>ID 寄存器地址</label><input type="text" id="fmaddr" placeholder="0xE0042000" autocomplete="off">
+      <label>掩码</label><input type="text" id="fmmask" placeholder="0xFFF" autocomplete="off">
+      <label>值</label><input type="text" id="fmvalue" autocomplete="off">
+      <div class="actions" style="margin-top:8px"><button id="fmread">从当前目标读取值</button><button id="fmadd">添加这条规则</button><span class="msg" id="fmreadmsg"></span></div>
+      <div class="hint">连接目标时读取该地址，(读到的值 &amp; 掩码) 等于设定值就算命中。STM32 一般用 DBGMCU_IDCODE 的 DEV_ID（掩码 0xFFF）：F0 / G0 / L0 在 0x40015800，F1 / F2 / F3 / F4 / F7 / L1 / L4 等在 0xE0042000，H7 在 0x5C001000。</div>
+    </details>
+    <div class="hint">一个算法可以有多条规则，芯片命中任意一条就用它；多颗芯片共用一个算法时，连上每颗芯片后在列表里点「绑定当前芯片」。同一颗芯片只会绑定在一个算法上，绑定到新算法时自动从旧的移除。</div>
+    <div class="actions"><button class="primary" id="fsave" disabled>上传</button><button id="fcancel" style="display:none">取消</button><span class="msg" id="fmsg"></span></div>
   </div>
 </section>
 
@@ -228,6 +271,7 @@ const LIVE_POLL_MS = 5000;
 function tabLoads(name) {
   return { overview: [[loadStatus, 'status', 3000]], ota: [[loadStatus, 'status', 10000]],
            rtt: [[rttLog.load, 'rtt', 1000], [loadStatus, 'status', 3000]],
+           flm: [[loadFlm, 'status', 5000]],
            system: [[sysLog.load, 'logs', 3000]] }[name] || [];
 }
 function switchTab(name) {
@@ -271,7 +315,7 @@ const loadStatus = single(async () => {
     $('tstate').innerHTML = '<span class="badge gray">未连接</span>';
   }
   const target = [['IDCODE', t.attached ? hex(t.idcode) : '-'], ['内核', t.core || '-'],
-    ['Flash', t.flash ? `${t.flash}，${kb(t.flash_size)}` : (t.attached ? '无烧录驱动（不能 load）' : '-')],
+    ['Flash', t.flash ? `${t.flash}，${kb(t.flash_size)}` : (t.attached ? '无烧录驱动（不能 load，可在「Flash 算法」页上传 FLM）' : '-')],
     ['SWD', `SWCLK ${gpio(s.swd.swclk)}，SWDIO ${gpio(s.swd.swdio)}，NRST ${gpio(s.swd.nrst)}，${s.swd.clock_khz ? s.swd.clock_khz + ' kHz' : '最快'}`]];
   if (!t.attached && t.error) target.push(['状态', t.error]);
   $('target').innerHTML = kv(target);
@@ -507,6 +551,336 @@ $('wsave').onclick = async () => {
 $('wcancel').onclick = () => { resetWifiForm(); $('wmsg').textContent = ''; };
 $('wshow').onchange = () => { $('wpass').type = $('wshow').checked ? 'text' : 'password'; };
 $('wrefresh').onclick = loadWifi;
+
+// Flash algorithms. The .FLM (an ARM ELF file) is taken apart here and sent as
+// the record FlmStore keeps, see FlmRecordHeader in main/debug/flm_store.h.
+const FLM_HEADER = 256, FLM_NO_ENTRY = 0xFFFFFFFF, FLM_CODE_OFFSET = 32, FLM_MIN_STACK = 256;
+const align = (n, a) => Math.ceil(n / a) * a;
+function flmRequiredRam(imageSize, pageSize) { return align(FLM_CODE_OFFSET + align(imageSize, 8) + pageSize + FLM_MIN_STACK, 8); }
+// UTF-8, at most max bytes, not cutting a character
+function utf8(text, max) {
+  let bytes = new TextEncoder().encode(text);
+  if (bytes.length > max) {
+    let end = max;
+    while (end > 0 && (bytes[end] & 0xC0) === 0x80) end--;
+    bytes = bytes.subarray(0, end);
+  }
+  return bytes;
+}
+function parseFlm(buffer) {
+  const dv = new DataView(buffer), u8 = new Uint8Array(buffer);
+  const fail = m => { throw new Error(m); };
+  const u32 = o => { if (o + 4 > u8.length) fail('文件不完整'); return dv.getUint32(o, true); };
+  const cstr = (o, max = 256) => { let e = o; while (e < u8.length && e < o + max && u8[e]) e++; return new TextDecoder().decode(u8.subarray(o, e)); };
+  if (u8.length < 52 || dv.getUint32(0) !== 0x7F454C46) fail('不是 ELF 文件');
+  if (u8[4] !== 1 || u8[5] !== 1 || dv.getUint16(18, true) !== 40) fail('不是 32 位 ARM 的 ELF 文件');
+  const shoff = u32(32), shentsize = dv.getUint16(46, true), shnum = dv.getUint16(48, true), shstrndx = dv.getUint16(50, true);
+  if (!shoff || shentsize < 40 || shoff + shnum * shentsize > u8.length || shstrndx >= shnum) fail('ELF 节表损坏');
+  const secs = [];
+  for (let i = 0; i < shnum; i++) {
+    const o = shoff + i * shentsize;
+    secs.push({ nameOff:u32(o), type:u32(o + 4), flags:u32(o + 8), addr:u32(o + 12), offset:u32(o + 16), size:u32(o + 20), link:u32(o + 24) });
+  }
+  secs.forEach(sec => sec.name = cstr(secs[shstrndx].offset + sec.nameOff));
+  const symtab = secs.find(sec => sec.type === 2);
+  if (!symtab || symtab.link >= shnum) fail('没有符号表');
+  const syms = {};
+  for (let o = symtab.offset; o + 16 <= symtab.offset + symtab.size; o += 16) {
+    const name = cstr(secs[symtab.link].offset + u32(o));
+    if (name && !(name in syms)) syms[name] = { value:u32(o + 4), shndx:dv.getUint16(o + 14, true) };
+  }
+  // Code and data, linked from 0; NOBITS (zero-initialized) stays 0
+  const prg = secs.filter(sec => (sec.name === 'PrgCode' || sec.name === 'PrgData') && (sec.flags & 2));
+  if (!prg.some(sec => sec.name === 'PrgCode')) fail('没有 PrgCode 段，不是 CMSIS Flash 算法');
+  const imageEnd = Math.max(...prg.map(sec => sec.addr + sec.size));
+  if (imageEnd > 1048576) fail('算法代码过大');
+  const image = new Uint8Array(align(imageEnd, 4));
+  for (const sec of prg) {
+    if (sec.type === 8) continue;
+    if (sec.offset + sec.size > u8.length) fail('文件不完整');
+    image.set(u8.subarray(sec.offset, sec.offset + sec.size), sec.addr);
+  }
+  const data = prg.filter(sec => sec.name === 'PrgData');
+  const staticBase = data.length ? Math.min(...data.map(sec => sec.addr)) : image.length;
+  const entry = (name, required) => {
+    const sym = syms[name];
+    if (!sym) { if (required) fail('缺少函数 ' + name); return FLM_NO_ENTRY; }
+    const addr = sym.value & ~1;
+    if (addr >= imageEnd) fail(name + ' 不在算法代码里');
+    return addr;
+  };
+  const dev = syms.FlashDevice;
+  if (!dev || dev.shndx >= shnum) fail('没有 FlashDevice（设备描述）');
+  const devSec = secs[dev.shndx], d = devSec.offset + dev.value - devSec.addr, devEnd = devSec.offset + devSec.size;
+  if (d < devSec.offset || d + 160 > devEnd) fail('FlashDevice 损坏');
+  const sectors = [];
+  for (let o = d + 160; o + 8 <= devEnd; o += 8) {
+    const size = u32(o), addr = u32(o + 4);
+    if (size === 0xFFFFFFFF && addr === 0xFFFFFFFF) break;
+    sectors.push({ size, addr });
+  }
+  const flm = { device:cstr(d + 2, 128), start:u32(d + 132), size:u32(d + 136), page:u32(d + 140), empty:u8[d + 148],
+    toProg:u32(d + 152), toErase:u32(d + 156), sectors, image, staticBase,
+    init:entry('Init', true), uninit:entry('UnInit', false), eraseChip:entry('EraseChip', false),
+    eraseSector:entry('EraseSector', true), programPage:entry('ProgramPage', true) };
+  if (!flm.size || !flm.page) fail('FlashDevice 中的大小为 0');
+  if (!sectors.length) fail('FlashDevice 中没有扇区表');
+  flm.required = flmRequiredRam(image.length, flm.page);
+  return flm;
+}
+function buildFlmRecord(flm, st) {
+  const buffer = new ArrayBuffer(FLM_HEADER + st.rules.length * 20 + flm.sectors.length * 8 + flm.image.length);
+  const dv = new DataView(buffer), u8 = new Uint8Array(buffer);
+  let o = 0;
+  const put = v => { dv.setUint32(o, v >>> 0, true); o += 4; };
+  put(0x414D4C46); put(2);
+  u8.set(utf8(st.name, 63), 8);
+  u8.set(utf8(flm.device, 63), 72);
+  o = 136;
+  [st.ram_start, st.ram_size, 0, 0, 0, flm.start, flm.size, flm.page, flm.empty,
+   flm.toProg, flm.toErase, flm.image.length, flm.staticBase, flm.init, flm.uninit, flm.eraseChip, flm.eraseSector,
+   flm.programPage, flm.sectors.length, st.rules.length].forEach(put);
+  o = FLM_HEADER;
+  st.rules.forEach(r => [r.cpuid, r.rom_id, r.addr, r.mask, r.value].forEach(put));
+  flm.sectors.forEach(sec => { put(sec.size); put(sec.addr); });
+  u8.set(flm.image, o);
+  return buffer;
+}
+// e.g. "16 KB x 4, 64 KB, 128 KB x 7", as DescribeSectors on the device
+function flmSectors(flm) {
+  const size = n => n >= 1024 && n % 1024 === 0 ? n / 1024 + ' KB' : n + ' B';
+  return flm.sectors.map((sec, i) => {
+    const end = i + 1 < flm.sectors.length ? flm.sectors[i + 1].addr : flm.size, count = Math.floor((end - sec.addr) / sec.size);
+    return size(sec.size) + (flm.sectors.length > 1 && count > 1 ? ' x ' + count : '');
+  }).join(', ');
+}
+// RAM sizes must not be rounded: 1624 bytes is not "2 KB"
+function exactBytes(n) { return n % 1024 ? n + ' 字节' : bytes(n); }
+function parseU32(text, emptyValue) {
+  text = text.trim();
+  if (!text) return emptyValue;
+  const n = Number(text);
+  return Number.isInteger(n) && n >= 0 && n <= 0xFFFFFFFF ? n : NaN;
+}
+
+// Rules: which chips an algorithm is for, see FlmRule in flm_store.h
+const CORES = { 0xC20:'Cortex-M0', 0xC60:'Cortex-M0+', 0xC21:'Cortex-M1', 0xC23:'Cortex-M3', 0xC24:'Cortex-M4', 0xC27:'Cortex-M7',
+  0xD20:'Cortex-M23', 0xD21:'Cortex-M33', 0xD22:'Cortex-M55', 0xD23:'Cortex-M85', 0xD24:'Cortex-M52' };
+// JEP106 "continuation/ID" of the ROM table
+const VENDORS = { '4/3b':'ARM', '0/20':'ST', '0/15':'NXP', '0/17':'TI', '0/1f':'Atmel', '2/44':'Nordic' };
+function ruleText(r) {
+  const parts = [];
+  if (r.cpuid) parts.push(CORES[(r.cpuid >> 4) & 0xFFF] || 'CPUID ' + hex(r.cpuid));
+  if (r.rom_id) {
+    const cont = r.rom_id >>> 24, jep = (r.rom_id >> 16) & 0x7F;
+    parts.push(`ROM 表 ${VENDORS[cont + '/' + jep.toString(16)] || 'JEP106 ' + cont + '/' + hex(jep, 2)} ${hex(r.rom_id & 0xFFF, 3)}`);
+  }
+  if (r.mask) parts.push(`[${hex(r.addr)}] & ${hex(r.mask, 1)} = ${hex(r.value, 1)}`);
+  return parts.join('，');
+}
+const sameRule = (a, b) => !!a && !!b && ['cpuid', 'rom_id', 'addr', 'mask', 'value'].every(k => a[k] === b[k]);
+
+let flmData = null, flmFile = null, flmEditing = null, flmRules = [];
+function flmDefaultId(data) {
+  if (data.items.some(f => f.id === data.default)) return data.default;
+  const f = data.items.find(f => !f.rules.length);
+  return f ? f.id : -1;
+}
+const loadFlm = single(async () => {
+  let data;
+  try { data = await api('/api/flm'); } catch (e) { $('flist').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  flmData = data;
+  $('fcount').textContent = data.items.length + ' / ' + data.capacity;
+  $('fchip').textContent = data.chip ? '当前芯片：' + ruleText(data.chip) + (data.chip.mask ? '' : '（没找到 ID 寄存器，只能按内核和 ROM 表区分）') : '目标未连接';
+  updateBindRow();
+  if (!data.available) {
+    $('flist').innerHTML = '<div class="empty">分区表中没有 flm 分区：需要用串口烧录 16MB 版本的固件（含分区表），OTA 升级不会更新分区表</div>';
+    return;
+  }
+  if (!data.items.length) { $('flist').innerHTML = '<div class="empty">还没有上传算法</div>'; return; }
+  const def = flmDefaultId(data);
+  $('flist').innerHTML = data.items.map(f => {
+    const badges = [];
+    if (f.id === data.active) badges.push('<span class="badge">当前目标在用</span>');
+    if (f.id === data.forced) badges.push('<span class="badge red">强制使用</span>');
+    if (f.id === def) badges.push(`<span class="badge" title="${f.id === data.default ? '' : '没有指定默认算法，取第一个没有规则的'}">默认</span>`);
+    const rules = f.rules.length ? f.rules.map(r => `<span class="badge gray">${sameRule(r, data.chip) ? '★ ' : ''}${esc(ruleText(r))}</span>`).join(' ')
+                                 : '<span class="badge gray">无规则</span>';
+    return `<div class="flm"><div class="head"><span class="name">${esc(f.name)}</span>${badges.join('')}
+      <span class="ops"><button data-bind="${f.id}" ${data.chip ? '' : 'disabled title="目标未连接"'}>绑定当前芯片</button>
+      <button data-edit="${f.id}">编辑</button>
+      <button data-default="${f.id}">${f.id === data.default ? '取消默认' : '设为默认'}</button>
+      <button data-force="${f.id}">${f.id === data.forced ? '取消强制' : '强制使用'}</button>
+      <button class="danger" data-del="${f.id}">删除</button></span></div>
+      <div style="margin-top:4px">${rules}</div>
+      <div class="hint">${esc(f.device)}；Flash ${hex(f.flash_start)} 起 ${esc(kb(f.flash_size))}，扇区 ${esc(f.sectors)}，页 ${esc(bytes(f.page_size))}；
+      RAM ${hex(f.ram_start)} 起 ${esc(exactBytes(f.ram_size))}（至少 ${esc(exactBytes(f.required_ram))}）</div></div>`;
+  }).join('');
+  const find = id => data.items.find(f => f.id === Number(id));
+  $('flist').querySelectorAll('[data-bind]').forEach(b => b.onclick = () => bindFlm(find(b.dataset.bind)));
+  $('flist').querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editFlm(find(b.dataset.edit)));
+  $('flist').querySelectorAll('[data-default]').forEach(b => b.onclick = () => defaultFlm(find(b.dataset.default)));
+  $('flist').querySelectorAll('[data-force]').forEach(b => b.onclick = () => forceFlm(find(b.dataset.force)));
+  $('flist').querySelectorAll('[data-del]').forEach(b => b.onclick = () => removeFlm(find(b.dataset.del)));
+});
+function flmInfo(items) { $('flminfo').innerHTML = items ? kv(items) : ''; }
+function flmRamHint() {
+  const need = flmEditing ? flmEditing.required_ram : flmFile ? flmFile.required : 0;
+  $('framhint').textContent = '算法代码、一页数据缓冲和栈都放在这段 RAM 里，烧录时其中的内容会被覆盖。' + (need ? `至少需要 ${need} 字节（${hex(need, 1)}），多出的部分用作栈。` : '');
+}
+// The checkbox "bind the connected chip", only when uploading
+function updateBindRow() {
+  const chip = flmData && flmData.chip;
+  $('fbindrow').style.display = flmEditing ? 'none' : '';
+  $('fbind').disabled = !chip;
+  $('fbindtext').textContent = chip ? '上传后绑定当前连接的芯片（' + ruleText(chip) + '）' : '目标未连接，上传后不绑定芯片（可以之后连上芯片再绑定）';
+}
+function renderRules() {
+  $('frules').innerHTML = flmRules.length ? flmRules.map((r, i) =>
+    `<div class="rule">${sameRule(r, flmData && flmData.chip) ? '<span class="badge">当前芯片</span>' : ''}${esc(ruleText(r))}<button data-rule="${i}">删除</button></div>`).join('')
+    : `<div class="hint">${flmEditing ? '没有规则：只作为默认算法候选，或者强制使用。' : '除了上面的绑定，没有其他规则。'}</div>`;
+  $('frules').querySelectorAll('[data-rule]').forEach(b => b.onclick = () => { flmRules.splice(Number(b.dataset.rule), 1); renderRules(); });
+}
+function resetFlmForm() {
+  flmEditing = null; flmFile = null; flmRules = [];
+  $('fformtitle').textContent = '上传 FLM';
+  $('fdrop').style.display = '';
+  $('flmfile').value = '';
+  $('flmname').textContent = '点击选择 Flash 算法文件（.FLM，在芯片 CMSIS-Pack 的 Flash 目录下）';
+  ['fname', 'framstart', 'framsize', 'fmaddr', 'fmmask', 'fmvalue'].forEach(id => $(id).value = '');
+  $('fbind').checked = true; $('fmanual').open = false;
+  flmInfo(null); flmRamHint(); renderRules(); updateBindRow();
+  $('fmreadmsg').textContent = '';
+  $('fsave').textContent = '上传'; $('fsave').disabled = true;
+  $('fcancel').style.display = 'none';
+}
+function fillFlmSettings(st) {
+  $('fname').value = st.name;
+  $('framstart').value = hex(st.ram_start);
+  $('framsize').value = hex(st.ram_size, 1);
+  flmRules = st.rules.map(r => ({ ...r }));
+  renderRules();
+}
+function editFlm(f) {
+  resetFlmForm();
+  flmEditing = f;
+  $('fformtitle').textContent = '编辑 ' + f.name;
+  $('fdrop').style.display = 'none';
+  flmInfo([['设备', f.device], ['Flash', `${hex(f.flash_start)} 起 ${kb(f.flash_size)}`], ['扇区', f.sectors], ['页大小', bytes(f.page_size)], ['算法大小', bytes(f.image_size)]]);
+  fillFlmSettings(f); flmRamHint(); updateBindRow();
+  $('fsave').textContent = '保存'; $('fsave').disabled = false;
+  $('fcancel').style.display = '';
+  $('fmsg').textContent = '';
+  $('fname').focus();
+}
+$('flmfile').onchange = async () => {
+  const file = $('flmfile').files[0];
+  flmFile = null; flmInfo(null); $('fsave').disabled = true; $('fmsg').textContent = '';
+  if (!file) return;
+  $('flmname').textContent = `${file.name}（${bytes(file.size)}）`;
+  loadFlm();  // The connected chip, for the binding
+  try { flmFile = parseFlm(await file.arrayBuffer()); } catch (e) { flmRamHint(); return show('fmsg', '无法解析：' + e.message); }
+  const f = flmFile;
+  flmInfo([['设备', f.device], ['Flash', `${hex(f.start)} 起 ${kb(f.size)}`], ['扇区', flmSectors(f)], ['页大小', bytes(f.page)],
+    ['擦除值', hex(f.empty, 2)], ['算法大小', bytes(f.image.length)], ['整片擦除', f.eraseChip === FLM_NO_ENTRY ? '不支持' : '支持']]);
+  fillFlmSettings({ name:new TextDecoder().decode(utf8(f.device || file.name.replace(/\.\w+$/, ''), 63)),
+    ram_start:0x20000000, ram_size:align(f.required + 1024, 1024), rules:[] });
+  flmRamHint();
+  $('fsave').disabled = false;
+};
+function readFlmSettings() {
+  const st = { name:$('fname').value.trim(), ram_start:parseU32($('framstart').value, NaN), ram_size:parseU32($('framsize').value, NaN), rules:flmRules };
+  if (!st.name) throw new Error('请输入名称');
+  if (new TextEncoder().encode(st.name).length > 63) throw new Error('名称最多 63 字节（一个汉字占 3 字节）');
+  if (Number.isNaN(st.ram_start) || Number.isNaN(st.ram_size)) throw new Error('请输入 RAM 起始地址和大小，例如 0x20000000 和 0x2000');
+  if (st.ram_start % 4) throw new Error('RAM 起始地址必须 4 字节对齐');
+  const need = flmEditing ? flmEditing.required_ram : flmFile.required;
+  if (st.ram_size < need) throw new Error(`RAM 不够：至少需要 ${need} 字节`);
+  return st;
+}
+const movedText = moved => moved && moved.length ? `（这颗芯片原来绑定在 ${moved.join('、')}，已移过来）` : '';
+$('fsave').onclick = async () => {
+  let st;
+  try { st = readFlmSettings(); } catch (e) { return show('fmsg', e.message); }
+  $('fsave').disabled = true;
+  try {
+    if (flmEditing) {
+      await api('/api/flm', { method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ id:flmEditing.id, ...st }) });
+      resetFlmForm();
+      show('fmsg', '已保存 ' + st.name, true);
+    } else {
+      const record = buildFlmRecord(flmFile, st);
+      if (flmData && record.byteLength > flmData.max_size) throw new Error(`算法太大（${bytes(record.byteLength)}，最大 ${bytes(flmData.max_size)}）`);
+      const bind = $('fbind').checked && !$('fbind').disabled;
+      const r = await api('/api/flm' + (bind ? '?bind=1' : ''), { method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:record });
+      resetFlmForm();
+      if (bind && !r.bound) show('fmsg', `已上传 ${st.name}，但没有绑定芯片：${r.bind_error}`);
+      else show('fmsg', `已上传 ${st.name}` + (r.bound ? '，已绑定当前芯片' + movedText(r.moved_from) : ''), true);
+    }
+  } catch (e) { show('fmsg', e.message); $('fsave').disabled = false; }
+  loadFlm(); loadStatus();
+};
+$('fcancel').onclick = () => { resetFlmForm(); $('fmsg').textContent = ''; };
+$('fmread').onclick = async () => {
+  let addr = parseU32($('fmaddr').value, null);
+  if (addr === null) {
+    // DBGMCU_IDCODE of the STM32 family that has this core
+    addr = status && /Cortex-M0/.test(status.target.core) ? 0x40015800 : 0xE0042000;
+    $('fmaddr').value = hex(addr);
+  }
+  if (Number.isNaN(addr) || addr % 4) return show('fmreadmsg', '地址必须是 4 字节对齐的数字');
+  let mask = parseU32($('fmmask').value, null);
+  if (mask === null) { mask = 0xFFF; $('fmmask').value = '0xfff'; }
+  if (Number.isNaN(mask)) return show('fmreadmsg', '掩码请输入数字');
+  try {
+    const r = await postJson('/api/target/read', { addr });
+    $('fmvalue').value = hex((r.value & mask) >>> 0, 1);
+    show('fmreadmsg', `读到 ${hex(r.value)}`, true);
+  } catch (e) { show('fmreadmsg', e.message); }
+};
+$('fmadd').onclick = () => {
+  const addr = parseU32($('fmaddr').value, NaN), mask = parseU32($('fmmask').value, 0xFFFFFFFF), value = parseU32($('fmvalue').value, NaN);
+  if ([addr, mask, value].some(Number.isNaN)) return show('fmreadmsg', '请输入数字，例如 0xE0042000、0xFFF、0x410');
+  if (addr % 4) return show('fmreadmsg', '地址必须 4 字节对齐');
+  if (!mask) return show('fmreadmsg', '掩码不能为 0');
+  if (flmData && flmRules.length >= flmData.max_rules) return show('fmreadmsg', `规则最多 ${flmData.max_rules} 条`);
+  const rule = { cpuid:0, rom_id:0, addr, mask, value:(value & mask) >>> 0 };
+  if (flmRules.some(r => sameRule(r, rule))) return show('fmreadmsg', '已经有这条规则');
+  flmRules.push(rule); renderRules();
+  show('fmreadmsg', '已添加，' + (flmEditing ? '点「保存」生效' : '上传时一起保存'), true);
+};
+async function bindFlm(f) {
+  try {
+    const r = await postJson('/api/flm/bind', { id:f.id });
+    if (flmEditing && flmEditing.id === f.id) resetFlmForm();
+    show('flistmsg', `当前芯片已绑定到 ${f.name}` + movedText(r.moved_from), true);
+  } catch (e) { show('flistmsg', e.message); }
+  loadFlm(); loadStatus();
+}
+async function defaultFlm(f) {
+  const id = f.id === flmData.default ? -1 : f.id;
+  try { await postJson('/api/flm/default', { id }); show('flistmsg', id >= 0 ? `已把 ${f.name} 设为默认` : '已取消默认，改用第一个没有规则的算法', true); }
+  catch (e) { show('flistmsg', e.message); }
+  loadFlm(); loadStatus();
+}
+async function forceFlm(f) {
+  const id = f.id === flmData.forced ? -1 : f.id;
+  if (id >= 0 && !confirm(`强制使用 ${f.name}？之后连接任何目标都会用这个算法烧录，直到取消强制。`)) return;
+  try { await postJson('/api/flm/forced', { id }); show('flistmsg', id >= 0 ? '已设为强制使用 ' + f.name : '已取消强制，按规则选择', true); }
+  catch (e) { show('flistmsg', e.message); }
+  loadFlm(); loadStatus();
+}
+async function removeFlm(f) {
+  if (!confirm(`确定删除 ${f.name}？`)) return;
+  try {
+    await api('/api/flm', { method:'DELETE', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ id:f.id }) });
+    if (flmEditing && flmEditing.id === f.id) resetFlmForm();
+    show('flistmsg', '已删除 ' + f.name, true);
+  } catch (e) { show('flistmsg', e.message); }
+  loadFlm(); loadStatus();
+}
+$('frefresh').onclick = loadFlm;
+resetFlmForm();
 
 let fwFile = null;
 $('fw').onchange = () => {

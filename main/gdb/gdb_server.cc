@@ -908,11 +908,14 @@ std::string GdbServer::MemoryMapXml() {
                      (unsigned long long)start);
             xml += region;
         }
-        snprintf(region, sizeof(region),
-                 "<memory type=\"flash\" start=\"0x%llx\" length=\"0x%llx\">"
-                 "<property name=\"blocksize\">0x%lx</property></memory>",
-                 (unsigned long long)start, (unsigned long long)(end - start), (unsigned long)flash->GetPageSize());
-        xml += region;
+        // One region per sector size: GDB erases whole sectors
+        for (const auto& part : flash->GetRegions()) {
+            snprintf(region, sizeof(region),
+                     "<memory type=\"flash\" start=\"0x%lx\" length=\"0x%lx\">"
+                     "<property name=\"blocksize\">0x%lx</property></memory>",
+                     (unsigned long)part.start, (unsigned long)part.size, (unsigned long)part.sector_size);
+            xml += region;
+        }
     }
     snprintf(region, sizeof(region), "<memory type=\"ram\" start=\"0x%llx\" length=\"0x%llx\"/>",
              (unsigned long long)end, (unsigned long long)(0x100000000ULL - end));
@@ -974,7 +977,7 @@ bool GdbServer::FlashFlush(bool all) {
     uint32_t unit = flash->GetWriteSize();
     if (all) {
         while (flash_buffer_.size() % unit != 0) {
-            flash_buffer_.push_back(0xFF);
+            flash_buffer_.push_back(flash->GetErasedValue());
         }
     }
     size_t length = flash_buffer_.size() / unit * unit;
@@ -997,7 +1000,8 @@ bool GdbServer::FlashWrite(uint32_t addr, const uint8_t* data, size_t length) {
     if (!probe.Attach() || probe.GetFlash() == nullptr) {
         return false;
     }
-    uint32_t unit = probe.GetFlash()->GetWriteSize();
+    auto* flash = probe.GetFlash();
+    uint32_t unit = flash->GetWriteSize();
     // Chunks may end in the middle of a write unit: keep the rest for the next
     // one. A gap inside the unit (e.g. between two segments on the same page)
     // is filled up, so that the unit is programmed once.
@@ -1005,14 +1009,14 @@ bool GdbServer::FlashWrite(uint32_t addr, const uint8_t* data, size_t length) {
         uint64_t end = (uint64_t)flash_buffer_addr_ + flash_buffer_.size();
         uint64_t unit_end = (uint64_t)flash_buffer_addr_ + (flash_buffer_.size() + unit - 1) / unit * unit;
         if (addr > end && addr < unit_end) {
-            flash_buffer_.resize(addr - flash_buffer_addr_, 0xFF);
+            flash_buffer_.resize(addr - flash_buffer_addr_, flash->GetErasedValue());
         } else if (addr != end && !FlashFlush(true)) {
             return false;
         }
     }
     if (flash_buffer_.empty()) {
         flash_buffer_addr_ = addr - addr % unit;
-        flash_buffer_.assign(addr % unit, 0xFF);
+        flash_buffer_.assign(addr % unit, flash->GetErasedValue());
     }
     flash_buffer_.insert(flash_buffer_.end(), data, data + length);
     return flash_buffer_.size() < kFlashBufferSize || FlashFlush(false);
@@ -1081,13 +1085,13 @@ void GdbServer::HandleMonitor(const std::string& command) {
                      core.HasFpu() ? " with FPU" : "", core.GetBreakpointCount(), core.GetWatchpointCount());
             Output(text);
             if (flash != nullptr) {
-                snprintf(text, sizeof(text), "Flash:       %s, %lu KB at 0x%08lx, %lu byte pages\n",
-                         flash->GetName().c_str(), (unsigned long)(flash->GetSize() / 1024),
-                         (unsigned long)flash->GetStart(), (unsigned long)flash->GetPageSize());
+                snprintf(text, sizeof(text), "Flash:       %s, %lu KB at 0x%08lx, sectors ", flash->GetName().c_str(),
+                         (unsigned long)(flash->GetSize() / 1024), (unsigned long)flash->GetStart());
+                Output(text + DescribeSectors(flash->GetRegions()) + "\n");
             } else {
-                snprintf(text, sizeof(text), "Flash:       no driver for this chip, \"load\" will not work\n");
+                Output("Flash:       no driver for this chip, \"load\" will not work.\n"
+                       "             Upload its .FLM on the admin page (Flash algorithms).\n");
             }
-            Output(text);
             snprintf(text, sizeof(text), "SWD clock:   %lu kHz\n", (unsigned long)probe.GetClock());
             Output(text);
         }

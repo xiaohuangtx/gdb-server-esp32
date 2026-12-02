@@ -19,7 +19,7 @@ public:
     std::string GetName() const override { return name_; }
     uint32_t GetStart() const override { return 0x08000000; }
     uint32_t GetSize() const override { return size_; }
-    uint32_t GetPageSize() const override { return page_size_; }
+    std::vector<FlashRegion> GetRegions() const override { return {{GetStart(), size_, page_size_}}; }
     uint32_t GetWriteSize() const override { return 2; }
 
     bool Erase(uint32_t addr, uint32_t length) override;

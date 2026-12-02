@@ -5,6 +5,7 @@
 #include "dap.h"
 #include "cortex_m.h"
 #include "flash_driver.h"
+#include "flm_store.h"
 
 #include <atomic>
 #include <cstdint>
@@ -45,6 +46,9 @@ public:
     void OnError();
     // Connect again from scratch on the next Attach()
     void Disconnect() { attached_ = false; }
+    // After the uploaded flash algorithms changed: choose the flash driver
+    // again (a connected GDB sees it after reconnecting)
+    void RedetectFlash();
     // Breakpoints off, core running, debug disabled. Stays connected.
     void Detach();
     // halt: stop at the reset vector. Uses NRST when wired, else SYSRESETREQ.
@@ -54,6 +58,10 @@ public:
     CortexM& GetCore() { return core_; }
     // nullptr if the chip has no flash driver
     FlashDriver* GetFlash() { return flash_.get(); }
+    // FlmStore id of the uploaded algorithm GetFlash() runs, -1 if built-in
+    int GetFlmId() const { return flm_id_; }
+    // What identifies the connected chip, read on Attach()
+    const FlmRule& GetChip() const { return chip_; }
 
     // 0 = as fast as possible
     void SetClock(uint32_t khz, bool save);
@@ -78,6 +86,8 @@ public:
         std::string core;
         std::string flash;
         uint32_t flash_size = 0;
+        int flm_id = -1;  // GetFlmId()
+        FlmRule chip = {};  // GetChip(), valid while attached
         CoreState state = CoreState::kUnknown;
         std::string last_error;
         bool external = false;  // In use by a USB CMSIS-DAP host
@@ -88,12 +98,15 @@ private:
     Probe() : dap_(swd_), core_(dap_) {}
 
     bool WaitForReset(bool halt, bool* was_reset, bool* halted);
+    void DetectFlash();
 
     std::recursive_mutex mutex_;
     Swd swd_;
     Dap dap_;
     CortexM core_;
     std::unique_ptr<FlashDriver> flash_;
+    int flm_id_ = -1;
+    FlmRule chip_ = {};
     bool attached_ = false;
     uint32_t clock_khz_ = 0;
     std::atomic<int64_t> external_until_us_ = 0;

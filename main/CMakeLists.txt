@@ -2,7 +2,10 @@
 set(SOURCES "debug/swd.cc"
             "debug/dap.cc"
             "debug/cortex_m.cc"
+            "debug/flash_driver.cc"
             "debug/stm32_flash.cc"
+            "debug/flm_store.cc"
+            "debug/flm_flash.cc"
             "debug/probe.cc"
             "gdb/gdb_server.cc"
             "gdb/gdb_connection.cc"
@@ -33,7 +36,7 @@ set(INCLUDE_DIRS "." "debug" "gdb" "rtt" "usb" "network" "peripherals" "web")
 idf_component_register(SRCS ${SOURCES}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
                     EMBED_TXTFILES "web/admin.html" "network/config_portal.html"
-                    REQUIRES nvs_flash esp_driver_gpio esp_hal_gpio esp_psram esp_wifi esp_netif lwip esp_event esp_timer esp_http_server cjson app_update
+                    REQUIRES nvs_flash esp_driver_gpio esp_hal_gpio esp_psram esp_wifi esp_netif lwip esp_event esp_timer esp_http_server cjson app_update esp_partition esp_rom
                     )
 
 # Pass the project version to the source code

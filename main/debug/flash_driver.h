@@ -4,11 +4,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
+
+// Part of the flash made of equal sectors (erase units)
+struct FlashRegion {
+    uint32_t start;
+    uint32_t size;
+    uint32_t sector_size;
+};
 
 /**
  * Programs the internal flash of one chip family through the debug port.
  * The core must be halted. Erase and Program take ranges inside the flash;
- * Erase ranges are aligned to the page size. Finish locks the flash again.
+ * Erase ranges are aligned to the sectors. Finish ends the programming
+ * (locks the flash again, restores the core).
  */
 class FlashDriver {
 public:
@@ -18,13 +27,19 @@ public:
     virtual std::string GetName() const = 0;
     virtual uint32_t GetStart() const = 0;
     virtual uint32_t GetSize() const = 0;
-    virtual uint32_t GetPageSize() const = 0;
+    // Sectors from GetStart() up to the end, in address order
+    virtual std::vector<FlashRegion> GetRegions() const = 0;
     // Programming unit: Program lengths and addresses are multiples of it
     virtual uint32_t GetWriteSize() const = 0;
+    // Value of erased bytes, also used to fill up partial write units
+    virtual uint8_t GetErasedValue() const { return 0xFF; }
 
     virtual bool Erase(uint32_t addr, uint32_t length) = 0;
     virtual bool Program(uint32_t addr, const uint8_t* data, size_t length) = 0;
     virtual bool Finish() = 0;
 };
+
+// e.g. "1 KB" or "16 KB x 4, 64 KB, 128 KB x 7"
+std::string DescribeSectors(const std::vector<FlashRegion>& regions);
 
 #endif // FLASH_DRIVER_H

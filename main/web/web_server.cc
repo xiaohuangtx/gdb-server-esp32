@@ -1,6 +1,7 @@
 #include "web_server.h"
 #include "application.h"
 #include "probe.h"
+#include "flm_store.h"
 #include "gdb_server.h"
 #include "rtt_server.h"
 #include "cmsis_dap.h"
@@ -113,7 +114,7 @@ void WebServer::Start() {
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 6144;
-    config.max_uri_handlers = 20;
+    config.max_uri_handlers = 28;
     config.max_open_sockets = kMaxOpenSockets;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 10;
@@ -145,6 +146,14 @@ void WebServer::Start() {
         {"/api/wifi", HTTP_POST, HandleAddWifi, this},
         {"/api/wifi", HTTP_PUT, HandleUpdateWifi, this},
         {"/api/wifi", HTTP_DELETE, HandleRemoveWifi, this},
+        {"/api/target/read", HTTP_POST, HandleTargetRead, this},
+        {"/api/flm", HTTP_GET, HandleGetFlm, this},
+        {"/api/flm", HTTP_POST, HandleAddFlm, this},
+        {"/api/flm", HTTP_PUT, HandleUpdateFlm, this},
+        {"/api/flm", HTTP_DELETE, HandleRemoveFlm, this},
+        {"/api/flm/forced", HTTP_POST, HandleForceFlm, this},
+        {"/api/flm/default", HTTP_POST, HandleDefaultFlm, this},
+        {"/api/flm/bind", HTTP_POST, HandleBindFlm, this},
     };
     for (auto& uri : uris) {
         httpd_register_uri_handler(server_, &uri);
@@ -304,6 +313,7 @@ static void AddTargetStatus(cJSON* json) {
     cJSON_AddStringToObject(target_json, "core", target.core.c_str());
     cJSON_AddStringToObject(target_json, "flash", target.flash.c_str());
     cJSON_AddNumberToObject(target_json, "flash_size", target.flash_size);
+    cJSON_AddNumberToObject(target_json, "flm_id", target.flm_id);
     cJSON_AddStringToObject(target_json, "state", CoreStateName(target.state));
     cJSON_AddStringToObject(target_json, "error", target.last_error.c_str());
     cJSON_AddBoolToObject(target_json, "external", target.external);
@@ -551,6 +561,7 @@ static size_t StatusFingerprint() {
     key += wifi.GetIpAddress();
     double values[] = {
         (double)target.attached, (double)target.idcode, (double)target.state, (double)target.external,
+        (double)target.flm_id,
         (double)CmsisDap::GetInstance().IsConnected(),
 #if CONFIG_USB_DAP_ENABLE
         (double)UsbDap::IsMounted(),
@@ -816,6 +827,306 @@ esp_err_t WebServer::HandleRemoveWifi(httpd_req_t* req) {
     }
     auto error = WifiService::GetInstance().RemoveNetwork(ssid);
     cJSON_Delete(json);
+    return SendResult(req, error);
+}
+
+// {"addr"}: reads a word of the target, e.g. an ID register for the rule of a
+// flash algorithm
+esp_err_t WebServer::HandleTargetRead(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    cJSON* addr = json ? cJSON_GetObjectItem(json, "addr") : nullptr;
+    bool valid = cJSON_IsNumber(addr) && addr->valuedouble >= 0 && addr->valuedouble <= 0xFFFFFFFC &&
+                 (uint32_t)addr->valuedouble % 4 == 0;
+    uint32_t address = valid ? (uint32_t)addr->valuedouble : 0;
+    cJSON_Delete(json);
+    if (!valid) {
+        return SendError(req, "400 Bad Request", "地址必须是 4 字节对齐的数字");
+    }
+    auto& probe = Probe::GetInstance();
+    uint32_t value = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        if (!probe.Attach()) {
+            std::string error = probe.GetStatus().last_error;
+            return SendError(req, "409 Conflict", error.empty() ? "目标未连接" : error);
+        }
+        if (!probe.GetDap().Read32(address, &value)) {
+            probe.OnError();
+            return SendError(req, "409 Conflict", "读取失败（该地址不可访问？）");
+        }
+    }
+    cJSON* result = cJSON_CreateObject();
+    cJSON_AddNumberToObject(result, "value", value);
+    return SendJson(req, result);
+}
+
+// The uploaded algorithms changed: the target may need another one
+static void ReselectFlash() {
+    auto& probe = Probe::GetInstance();
+    {
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        probe.RedetectFlash();
+    }
+    WebServer::GetInstance().CheckSoon();
+}
+
+static cJSON* RuleToJson(const FlmRule& rule) {
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddNumberToObject(json, "cpuid", rule.cpuid);
+    cJSON_AddNumberToObject(json, "rom_id", rule.rom_id);
+    cJSON_AddNumberToObject(json, "addr", rule.addr);
+    cJSON_AddNumberToObject(json, "mask", rule.mask);
+    cJSON_AddNumberToObject(json, "value", rule.value);
+    return json;
+}
+
+static bool GetJsonU32(cJSON* json, const char* key, uint32_t* value) {
+    cJSON* item = cJSON_GetObjectItem(json, key);
+    if (!cJSON_IsNumber(item) || item->valuedouble < 0 || item->valuedouble > 0xFFFFFFFF ||
+        item->valuedouble != (double)(uint32_t)item->valuedouble) {
+        return false;
+    }
+    *value = (uint32_t)item->valuedouble;
+    return true;
+}
+
+// {"id": n}, n >= -1
+static bool GetJsonId(cJSON* json, int* value) {
+    cJSON* id = json ? cJSON_GetObjectItem(json, "id") : nullptr;
+    if (!cJSON_IsNumber(id) || id->valuedouble < -1 || id->valuedouble >= 1024 ||
+        id->valuedouble != (int)id->valuedouble) {
+        return false;
+    }
+    *value = (int)id->valuedouble;
+    return true;
+}
+
+// Reads the connected chip and binds it to the algorithm, see FlmStore::Bind
+static std::string BindConnectedChip(int id, std::vector<std::string>* moved_from) {
+    auto& probe = Probe::GetInstance();
+    FlmRule chip;
+    {
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        if (!probe.Attach()) {
+            std::string error = probe.GetStatus().last_error;
+            return "目标未连接" + (error.empty() ? "" : "：" + error);
+        }
+        chip = FlmStore::ReadSignature(probe.GetDap(), probe.GetCore().GetCpuid());
+    }
+    return FlmStore::GetInstance().Bind(id, chip, moved_from);
+}
+
+static void AddMovedFrom(cJSON* json, const std::vector<std::string>& moved_from) {
+    cJSON* array = cJSON_AddArrayToObject(json, "moved_from");
+    for (const auto& name : moved_from) {
+        cJSON_AddItemToArray(array, cJSON_CreateString(name.c_str()));
+    }
+}
+
+esp_err_t WebServer::HandleGetFlm(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    auto& store = FlmStore::GetInstance();
+    auto target = Probe::GetInstance().GetStatus();
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddBoolToObject(json, "available", store.IsAvailable());
+    cJSON_AddNumberToObject(json, "capacity", store.GetCapacity());
+    cJSON_AddNumberToObject(json, "max_size", FlmStore::kMaxRecordSize);
+    cJSON_AddNumberToObject(json, "max_rules", kFlmMaxRules);
+    cJSON_AddNumberToObject(json, "forced", store.GetForced());
+    cJSON_AddNumberToObject(json, "default", store.GetDefault());
+    cJSON_AddNumberToObject(json, "active", target.attached ? target.flm_id : -1);
+    // The connected chip, null if none
+    cJSON_AddItemToObject(json, "chip", target.attached ? RuleToJson(target.chip) : cJSON_CreateNull());
+    cJSON* items = cJSON_AddArrayToObject(json, "items");
+    for (auto& info : store.List()) {
+        const auto& s = info.settings;
+        cJSON* item = cJSON_CreateObject();
+        cJSON_AddNumberToObject(item, "id", info.id);
+        cJSON_AddStringToObject(item, "name", s.name.c_str());
+        cJSON_AddStringToObject(item, "device", info.device.c_str());
+        cJSON_AddNumberToObject(item, "flash_start", info.flash_start);
+        cJSON_AddNumberToObject(item, "flash_size", info.flash_size);
+        cJSON_AddNumberToObject(item, "page_size", info.page_size);
+        cJSON_AddStringToObject(item, "sectors", DescribeSectors(info.regions).c_str());
+        cJSON_AddNumberToObject(item, "image_size", info.image_size);
+        cJSON_AddNumberToObject(item, "required_ram", info.required_ram);
+        cJSON_AddNumberToObject(item, "ram_start", s.ram_start);
+        cJSON_AddNumberToObject(item, "ram_size", s.ram_size);
+        cJSON* rules = cJSON_AddArrayToObject(item, "rules");
+        for (const auto& rule : s.rules) {
+            cJSON_AddItemToArray(rules, RuleToJson(rule));
+        }
+        cJSON_AddItemToArray(items, item);
+    }
+    return SendJson(req, json);
+}
+
+// The body is the record the page built from the .FLM, see FlmRecordHeader.
+// ?bind=1: also bind the connected chip to it; the upload succeeds without.
+esp_err_t WebServer::HandleAddFlm(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    if (!HasContentType(req, "application/octet-stream")) {
+        return SendError(req, "400 Bad Request", "Content-Type 必须为 application/octet-stream");
+    }
+    size_t length = req->content_len;
+    if (length == 0 || length > FlmStore::kMaxRecordSize) {
+        return SendError(req, "400 Bad Request",
+                         "算法太大（最大 " + std::to_string(FlmStore::kMaxRecordSize / 1024) + " KB）");
+    }
+    char query[32];
+    char value[8];
+    bool bind = httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+                httpd_query_key_value(query, "bind", value, sizeof(value)) == ESP_OK && strcmp(value, "1") == 0;
+    std::unique_ptr<uint8_t[]> record(new (std::nothrow) uint8_t[length]);
+    if (!record) {
+        return SendError(req, "500 Internal Server Error", "内存不足");
+    }
+    if (!RecvExact(req, reinterpret_cast<char*>(record.get()), length)) {
+        return SendError(req, "400 Bad Request", "接收数据失败");
+    }
+    int id = -1;
+    std::string error = FlmStore::GetInstance().Add(record.get(), length, &id);
+    if (!error.empty()) {
+        return SendError(req, "400 Bad Request", error);
+    }
+    std::vector<std::string> moved_from;
+    std::string bind_error = bind ? BindConnectedChip(id, &moved_from) : "";
+    ReselectFlash();
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddBoolToObject(json, "success", true);
+    cJSON_AddNumberToObject(json, "id", id);
+    cJSON_AddBoolToObject(json, "bound", bind && bind_error.empty());
+    cJSON_AddStringToObject(json, "bind_error", bind_error.c_str());
+    AddMovedFrom(json, moved_from);
+    return SendJson(req, json);
+}
+
+// {"id", "name", "ram_start", "ram_size", "rules": [{"cpuid", "rom_id", "addr",
+// "mask", "value"}]}; a missing rule field is 0 (any)
+esp_err_t WebServer::HandleUpdateFlm(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    uint32_t id = 0;
+    FlmSettings settings;
+    const char* name = json ? GetJsonString(json, "name") : nullptr;
+    cJSON* rules = json ? cJSON_GetObjectItem(json, "rules") : nullptr;
+    bool valid = name != nullptr && GetJsonU32(json, "id", &id) && GetJsonU32(json, "ram_start", &settings.ram_start) &&
+                 GetJsonU32(json, "ram_size", &settings.ram_size) && cJSON_IsArray(rules) &&
+                 cJSON_GetArraySize(rules) <= (int)kFlmMaxRules;
+    cJSON* list = valid ? rules : nullptr;  // The macro needs a plain expression
+    cJSON* item = nullptr;
+    cJSON_ArrayForEach(item, list) {
+        FlmRule rule = {};
+        for (auto [key, field] : {std::pair{"cpuid", &rule.cpuid}, {"rom_id", &rule.rom_id}, {"addr", &rule.addr},
+                                  {"mask", &rule.mask}, {"value", &rule.value}}) {
+            if (cJSON_GetObjectItem(item, key) != nullptr && !GetJsonU32(item, key, field)) {
+                valid = false;
+            }
+        }
+        settings.rules.push_back(rule);
+    }
+    if (valid) {
+        settings.name = name;
+    }
+    cJSON_Delete(json);
+    if (!valid) {
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    std::string error = FlmStore::GetInstance().Update(id, settings);
+    if (error.empty()) {
+        ReselectFlash();
+    }
+    return SendResult(req, error);
+}
+
+// {"id"}: the connected chip uses this algorithm from now on
+esp_err_t WebServer::HandleBindFlm(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    int id = -1;
+    bool valid = GetJsonId(json, &id) && id >= 0;
+    cJSON_Delete(json);
+    if (!valid) {
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    std::vector<std::string> moved_from;
+    std::string error = BindConnectedChip(id, &moved_from);
+    if (!error.empty()) {
+        return SendError(req, "409 Conflict", error);
+    }
+    ReselectFlash();
+    cJSON* result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "success", true);
+    AddMovedFrom(result, moved_from);
+    return SendJson(req, result);
+}
+
+// {"id"}
+esp_err_t WebServer::HandleRemoveFlm(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    int id = -1;
+    bool valid = GetJsonId(json, &id) && id >= 0;
+    cJSON_Delete(json);
+    if (!valid) {
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    std::string error = FlmStore::GetInstance().Remove(id);
+    if (error.empty()) {
+        ReselectFlash();
+    }
+    return SendResult(req, error);
+}
+
+// {"id"}: use this algorithm for every target; -1 to choose by the rules again
+esp_err_t WebServer::HandleForceFlm(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    int id = -1;
+    bool valid = GetJsonId(json, &id);
+    cJSON_Delete(json);
+    if (!valid) {
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    std::string error = FlmStore::GetInstance().SetForced(id);
+    if (error.empty()) {
+        ReselectFlash();
+    }
+    return SendResult(req, error);
+}
+
+// {"id"}: the algorithm for chips nothing else is for; -1: the first one
+// without rules
+esp_err_t WebServer::HandleDefaultFlm(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    int id = -1;
+    bool valid = GetJsonId(json, &id);
+    cJSON_Delete(json);
+    if (!valid) {
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    std::string error = FlmStore::GetInstance().SetDefault(id);
+    if (error.empty()) {
+        ReselectFlash();
+    }
     return SendResult(req, error);
 }
 

@@ -14,7 +14,8 @@
 /**
  * Admin web page on port 80, served while the station is connected:
  * device and target status, GDB / RTT connections, SWD clock, saved Wi-Fi
- * networks, firmware upload (OTA), logs, RTT output, reboot.
+ * networks, flash algorithms (.FLM) for the target, firmware upload (OTA),
+ * logs, RTT output, reboot.
  *
  * If an admin password is set (NVS namespace "web", key "password", falling
  * back to CONFIG_WEB_ADMIN_PASSWORD), every request needs HTTP Basic auth
@@ -93,6 +94,14 @@ private:
     static esp_err_t HandleAddWifi(httpd_req_t* req);
     static esp_err_t HandleUpdateWifi(httpd_req_t* req);
     static esp_err_t HandleRemoveWifi(httpd_req_t* req);
+    static esp_err_t HandleTargetRead(httpd_req_t* req);
+    static esp_err_t HandleGetFlm(httpd_req_t* req);
+    static esp_err_t HandleAddFlm(httpd_req_t* req);
+    static esp_err_t HandleUpdateFlm(httpd_req_t* req);
+    static esp_err_t HandleRemoveFlm(httpd_req_t* req);
+    static esp_err_t HandleForceFlm(httpd_req_t* req);
+    static esp_err_t HandleDefaultFlm(httpd_req_t* req);
+    static esp_err_t HandleBindFlm(httpd_req_t* req);
 
     std::mutex server_mutex_;   // Guards server_ (Start / Stop)
     httpd_handle_t server_ = nullptr;
