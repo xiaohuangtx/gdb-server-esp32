@@ -1,0 +1,949 @@
+#include "web_server.h"
+#include "application.h"
+#include "probe.h"
+#include "gdb_server.h"
+#include "rtt_server.h"
+#include "cmsis_dap.h"
+#if CONFIG_USB_DAP_ENABLE
+#include "usb_dap.h"
+#endif
+#include "wifi_service.h"
+#include "encoding.h"
+#include "log_buffer.h"
+#include "settings.h"
+#include "http_utils.h"
+
+#include <esp_log.h>
+#include <esp_ota_ops.h>
+#include <esp_app_format.h>
+#include <esp_timer.h>
+#include <esp_system.h>
+#include <esp_mac.h>
+#include <esp_heap_caps.h>
+#include <esp_random.h>
+
+#include <algorithm>
+#include <cstring>
+#include <memory>
+
+#define TAG "WebServer"
+
+extern const char admin_html_start[] asm("_binary_admin_html_start");
+extern const char admin_html_end[] asm("_binary_admin_html_end");
+
+static const char* ResetReasonName(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON: return "power_on";
+        case ESP_RST_SW: return "software";
+        case ESP_RST_PANIC: return "panic";
+        case ESP_RST_INT_WDT: return "interrupt_watchdog";
+        case ESP_RST_TASK_WDT: return "task_watchdog";
+        case ESP_RST_WDT: return "watchdog";
+        case ESP_RST_BROWNOUT: return "brownout";
+        case ESP_RST_DEEPSLEEP: return "deep_sleep";
+        case ESP_RST_EXT: return "external";
+        default: return "other";
+    }
+}
+
+// Leave sockets for the GDB and RTT servers. Every open admin page keeps one
+// for /api/events.
+static constexpr int kMaxOpenSockets = 5;
+// How often CheckForChanges runs, i.e. how late a status or log signal can be
+static constexpr int kCheckIntervalMs = 1000;
+// CheckSoon: how late a signal can be then. Continuous output (RTT) is
+// signaled at most this often.
+static constexpr int kCheckSoonDelayMs = 100;
+static constexpr size_t kOtaBufferSize = 4096;
+// Image header + first segment header + app descriptor, enough to identify the image
+static constexpr size_t kMinImageSize =
+    sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t);
+
+static WebServer* Self(httpd_req_t* req) {
+    return static_cast<WebServer*>(req->user_ctx);
+}
+
+// Run the callback on the esp_timer task after a delay, so the HTTP response
+// reaches the browser first. The timer is created once and reused.
+static void RunLater(esp_timer_handle_t& timer, esp_timer_cb_t callback, int delay_ms) {
+    if (timer == nullptr) {
+        esp_timer_create_args_t args = {};
+        args.callback = callback;
+        args.dispatch_method = ESP_TIMER_TASK;
+        args.name = "web_delayed";
+        if (esp_timer_create(&args, &timer) != ESP_OK) {
+            return;
+        }
+    }
+    esp_timer_stop(timer);
+    esp_timer_start_once(timer, delay_ms * 1000ULL);
+}
+
+static void ScheduleRestart() {
+    static esp_timer_handle_t timer = nullptr;
+    RunLater(timer, [](void*) {
+        ESP_LOGI(TAG, "Restarting");
+        esp_restart();
+    }, 1000);
+}
+
+// A freshly updated firmware stays "pending verify" until confirmed here; if it
+// crashes before getting this far, the bootloader rolls back on the next boot
+static void MarkFirmwareValid() {
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state;
+    if (esp_ota_get_state_partition(running, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY) {
+        ESP_LOGI(TAG, "Marking firmware in %s as valid", running->label);
+        esp_ota_mark_app_valid_cancel_rollback();
+    }
+}
+
+void WebServer::Start() {
+    std::lock_guard<std::mutex> lock(server_mutex_);
+    if (server_ != nullptr) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Settings settings("web");
+        password_ = settings.GetString("password", CONFIG_WEB_ADMIN_PASSWORD);
+        RenewEventsToken();
+    }
+
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.stack_size = 6144;
+    config.max_uri_handlers = 20;
+    config.max_open_sockets = kMaxOpenSockets;
+    config.lru_purge_enable = true;
+    config.recv_wait_timeout = 10;
+    config.send_wait_timeout = 10;
+
+    esp_err_t err = httpd_start(&server_, &config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start server: %s", esp_err_to_name(err));
+        server_ = nullptr;
+        return;
+    }
+
+    const httpd_uri_t uris[] = {
+        {"/", HTTP_GET, HandleIndex, this},
+        {"/api/status", HTTP_GET, HandleStatus, this},
+        {"/api/logs", HTTP_GET, HandleLogs, this},
+        {"/api/rtt", HTTP_GET, HandleRtt, this},
+        {"/api/events/token", HTTP_GET, HandleGetEventsToken, this},
+        {.uri = "/api/events", .method = HTTP_GET, .handler = HandleEvents, .user_ctx = this,
+         .is_websocket = true, .ws_pre_handshake_cb = HandleEventsHandshake},
+        {"/api/config", HTTP_GET, HandleGetConfig, this},
+        {"/api/config", HTTP_POST, HandleSetConfig, this},
+        {"/api/target/connect", HTTP_POST, HandleTargetConnect, this},
+        {"/api/target/reset", HTTP_POST, HandleTargetReset, this},
+        {"/api/ota", HTTP_POST, HandleOta, this},
+        {"/api/reboot", HTTP_POST, HandleReboot, this},
+        {"/api/wifi/config-mode", HTTP_POST, HandleWifiConfigMode, this},
+        {"/api/wifi", HTTP_GET, HandleGetWifi, this},
+        {"/api/wifi", HTTP_POST, HandleAddWifi, this},
+        {"/api/wifi", HTTP_PUT, HandleUpdateWifi, this},
+        {"/api/wifi", HTTP_DELETE, HandleRemoveWifi, this},
+    };
+    for (auto& uri : uris) {
+        httpd_register_uri_handler(server_, &uri);
+    }
+    // Before events_server_: CheckSoon uses it once that is set
+    if (soon_timer_ == nullptr) {
+        esp_timer_create_args_t args = {};
+        args.callback = OnCheckTimer;
+        args.dispatch_method = ESP_TIMER_TASK;
+        args.name = "web_check_soon";
+        if (esp_timer_create(&args, &soon_timer_) != ESP_OK) {
+            soon_timer_ = nullptr;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(events_mutex_);
+        events_server_ = server_;
+        // A signal still queued when the server stopped was dropped with it
+        check_queued_ = false;
+    }
+    checked_ = false;  // The server task is not running yet
+    if (check_timer_ == nullptr) {
+        esp_timer_create_args_t args = {};
+        args.callback = OnCheckTimer;
+        args.dispatch_method = ESP_TIMER_TASK;
+        args.name = "web_check";
+        if (esp_timer_create(&args, &check_timer_) != ESP_OK) {
+            check_timer_ = nullptr;
+        }
+    }
+    if (check_timer_ != nullptr) {
+        esp_timer_start_periodic(check_timer_, kCheckIntervalMs * 1000ULL);
+    }
+
+    ESP_LOGI(TAG, "Admin page: http://%s/%s", WifiService::GetInstance().GetIpAddress().c_str(),
+             HasPassword() ? " (password protected)" : "");
+    MarkFirmwareValid();
+}
+
+void WebServer::Stop() {
+    std::lock_guard<std::mutex> lock(server_mutex_);
+    if (server_ == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(events_mutex_);
+        events_server_ = nullptr;
+    }
+    if (check_timer_ != nullptr) {
+        esp_timer_stop(check_timer_);
+    }
+    if (soon_timer_ != nullptr) {
+        esp_timer_stop(soon_timer_);
+    }
+    httpd_stop(server_);
+    server_ = nullptr;
+    ESP_LOGI(TAG, "Server stopped");
+}
+
+bool WebServer::HasPassword() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !password_.empty();
+}
+
+void WebServer::SetPassword(const std::string& password) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    password_ = password;
+    // Pages that knew the old password must not keep opening /api/events
+    RenewEventsToken();
+    Settings settings("web", true);
+    settings.SetString("password", password);
+}
+
+void WebServer::RenewEventsToken() {
+    uint8_t bytes[16];
+    esp_fill_random(bytes, sizeof(bytes));
+    char hex[sizeof(bytes) * 2 + 1];
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        snprintf(hex + i * 2, 3, "%02x", bytes[i]);
+    }
+    events_token_ = hex;
+}
+
+static constexpr size_t kMaxHeaderLength = 255;
+// "Basic " + base64("admin:" + password) must fit
+static_assert(6 + (6 + WebServer::kMaxPasswordLength + 2) / 3 * 4 <= kMaxHeaderLength,
+              "kMaxPasswordLength too large for the Authorization header");
+
+// "" if the header is missing or too long
+static std::string GetHeader(httpd_req_t* req, const char* name) {
+    size_t length = httpd_req_get_hdr_value_len(req, name);
+    if (length == 0 || length > kMaxHeaderLength) {
+        return "";
+    }
+    std::string value(length + 1, '\0');
+    if (httpd_req_get_hdr_value_str(req, name, value.data(), value.size()) != ESP_OK) {
+        return "";
+    }
+    value.resize(length);
+    return value;
+}
+
+bool WebServer::IsAuthorized(httpd_req_t* req) {
+    std::string expected;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (password_.empty()) {
+            return true;
+        }
+        expected = "Basic " + Base64Encode("admin:" + password_);
+    }
+    return GetHeader(req, "Authorization") == expected;
+}
+
+bool WebServer::CheckAuth(httpd_req_t* req) {
+    if (IsAuthorized(req)) {
+        return true;
+    }
+
+    httpd_resp_set_status(req, "401 Unauthorized");
+    httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"gdb-server-esp32\", charset=\"UTF-8\"");
+    httpd_resp_sendstr(req, "Unauthorized");
+    return false;
+}
+
+esp_err_t WebServer::HandleIndex(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    // EMBED_TXTFILES appends a NUL terminator
+    return httpd_resp_send(req, admin_html_start, admin_html_end - admin_html_start - 1);
+}
+
+static const char* CoreStateName(Probe::CoreState state) {
+    switch (state) {
+        case Probe::CoreState::kRunning: return "running";
+        case Probe::CoreState::kHalted: return "halted";
+        case Probe::CoreState::kSleeping: return "sleeping";
+        case Probe::CoreState::kLockup: return "lockup";
+        default: return "unknown";
+    }
+}
+
+static void AddTargetStatus(cJSON* json) {
+    auto& probe = Probe::GetInstance();
+    cJSON* swd_json = cJSON_AddObjectToObject(json, "swd");
+    cJSON_AddNumberToObject(swd_json, "swclk", CONFIG_SWD_SWCLK_GPIO);
+    cJSON_AddNumberToObject(swd_json, "swdio", CONFIG_SWD_SWDIO_GPIO);
+    cJSON_AddNumberToObject(swd_json, "nrst", CONFIG_SWD_NRST_GPIO);
+    cJSON_AddNumberToObject(swd_json, "clock_khz", probe.GetClock());
+
+    auto target = probe.GetStatus();
+    cJSON* target_json = cJSON_AddObjectToObject(json, "target");
+    cJSON_AddBoolToObject(target_json, "attached", target.attached);
+    cJSON_AddNumberToObject(target_json, "idcode", target.idcode);
+    cJSON_AddStringToObject(target_json, "core", target.core.c_str());
+    cJSON_AddStringToObject(target_json, "flash", target.flash.c_str());
+    cJSON_AddNumberToObject(target_json, "flash_size", target.flash_size);
+    cJSON_AddStringToObject(target_json, "state", CoreStateName(target.state));
+    cJSON_AddStringToObject(target_json, "error", target.last_error.c_str());
+    cJSON_AddBoolToObject(target_json, "external", target.external);
+
+    cJSON* usb_json = cJSON_AddObjectToObject(json, "usb");
+#if CONFIG_USB_DAP_ENABLE
+    cJSON_AddBoolToObject(usb_json, "enabled", true);
+    cJSON_AddBoolToObject(usb_json, "mounted", UsbDap::IsMounted());
+#else
+    cJSON_AddBoolToObject(usb_json, "enabled", false);
+    cJSON_AddBoolToObject(usb_json, "mounted", false);
+#endif
+    cJSON_AddBoolToObject(usb_json, "connected", CmsisDap::GetInstance().IsConnected());
+    cJSON_AddNumberToObject(usb_json, "packets", CmsisDap::GetInstance().GetPacketCount());
+
+    auto gdb = GdbServer::GetInstance().GetStatus();
+    cJSON* gdb_json = cJSON_AddObjectToObject(json, "gdb");
+    cJSON_AddNumberToObject(gdb_json, "port", CONFIG_GDB_SERVER_PORT);
+    cJSON_AddBoolToObject(gdb_json, "connected", gdb.connected);
+    cJSON_AddStringToObject(gdb_json, "client", gdb.client.c_str());
+    cJSON_AddBoolToObject(gdb_json, "running", gdb.running);
+
+    auto rtt = RttServer::GetInstance().GetStatus();
+    cJSON* rtt_json = cJSON_AddObjectToObject(json, "rtt");
+    cJSON_AddNumberToObject(rtt_json, "port", CONFIG_RTT_SERVER_PORT);
+    cJSON_AddBoolToObject(rtt_json, "active", rtt.active);
+    cJSON_AddBoolToObject(rtt_json, "connected", rtt.connected);
+    cJSON_AddStringToObject(rtt_json, "client", rtt.client.c_str());
+    cJSON_AddBoolToObject(rtt_json, "found", rtt.found);
+    cJSON_AddNumberToObject(rtt_json, "address", rtt.address);
+    cJSON_AddNumberToObject(rtt_json, "up_size", rtt.up_size);
+    cJSON_AddNumberToObject(rtt_json, "down_size", rtt.down_size);
+    cJSON_AddNumberToObject(rtt_json, "up_bytes", (double)rtt.up_bytes);
+    cJSON_AddNumberToObject(rtt_json, "down_bytes", (double)rtt.down_bytes);
+    cJSON_AddNumberToObject(rtt_json, "search_start", rtt.search_start);
+    cJSON_AddNumberToObject(rtt_json, "search_size", rtt.search_size);
+}
+
+esp_err_t WebServer::HandleStatus(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    auto app_desc = esp_app_get_description();
+    auto& wifi = WifiService::GetInstance();
+    auto& app = Application::GetInstance();
+
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    char mac_str[18];
+    snprintf(mac_str, sizeof(mac_str), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddStringToObject(json, "project", app_desc->project_name);
+    cJSON_AddStringToObject(json, "version", app_desc->version);
+    cJSON_AddStringToObject(json, "idf_version", app_desc->idf_ver);
+    std::string build_time = std::string(app_desc->date) + " " + app_desc->time;
+    cJSON_AddStringToObject(json, "build_time", build_time.c_str());
+    cJSON_AddStringToObject(json, "chip", CONFIG_IDF_TARGET);
+    cJSON_AddStringToObject(json, "mac", mac_str);
+    cJSON_AddStringToObject(json, "device", app.GetDeviceName().c_str());
+    cJSON_AddStringToObject(json, "hostname", app.GetMdnsHostname().c_str());
+    cJSON_AddNumberToObject(json, "uptime", (double)(esp_timer_get_time() / 1000000));
+    cJSON_AddStringToObject(json, "reset_reason", ResetReasonName(esp_reset_reason()));
+
+    cJSON* wifi_json = cJSON_AddObjectToObject(json, "wifi");
+    cJSON_AddStringToObject(wifi_json, "ssid", wifi.GetSsid().c_str());
+    cJSON_AddStringToObject(wifi_json, "ip", wifi.GetIpAddress().c_str());
+    cJSON_AddNumberToObject(wifi_json, "rssi", wifi.GetRssi());
+
+    AddTargetStatus(json);
+
+    cJSON* heap_json = cJSON_AddObjectToObject(json, "heap");
+    cJSON_AddNumberToObject(heap_json, "internal_free", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(heap_json, "internal_min", heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(heap_json, "internal_total", heap_caps_get_total_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(heap_json, "psram_free", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    cJSON_AddNumberToObject(heap_json, "psram_total", heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
+
+    cJSON* ota_json = cJSON_AddObjectToObject(json, "ota");
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
+    cJSON_AddStringToObject(ota_json, "running", running ? running->label : "");
+    cJSON_AddStringToObject(ota_json, "next", next ? next->label : "");
+    cJSON_AddNumberToObject(ota_json, "max_size", next ? next->size : 0);
+    return SendJson(req, json);
+}
+
+// Text output read piece by piece, see TextRing. The page passes
+// ?boot=<X-Log-Boot>&since=<X-Log-Next> from the previous response.
+static esp_err_t SendTextRing(httpd_req_t* req, TextRing& ring) {
+    uint64_t since = 0;
+    char query[64];
+    char value[24];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "boot", value, sizeof(value)) == ESP_OK &&
+        strtoul(value, nullptr, 10) == ring.GetBootId() &&
+        httpd_query_key_value(query, "since", value, sizeof(value)) == ESP_OK) {
+        since = strtoull(value, nullptr, 10);
+    }
+    auto result = ring.Read(since);
+    // The header values must live until the response is sent
+    std::string boot = std::to_string(ring.GetBootId());
+    std::string next = std::to_string(result.next);
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Log-Boot", boot.c_str());
+    httpd_resp_set_hdr(req, "X-Log-Next", next.c_str());
+    httpd_resp_set_hdr(req, "X-Log-Reset", since == 0 || result.reset ? "1" : "0");
+    return httpd_resp_send(req, result.text.data(), result.text.size());
+}
+
+esp_err_t WebServer::HandleLogs(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    return SendTextRing(req, LogBuffer::GetInstance().GetRing());
+}
+
+// Polled by the page while it shows the RTT output, which keeps the RTT
+// server reading the target
+esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    auto& rtt = RttServer::GetInstance();
+    rtt.Watch();
+    return SendTextRing(req, rtt.GetLog());
+}
+
+// Before the WebSocket upgrade. Any site can open a WebSocket to the device
+// (there is no CORS for them), so check that the admin page itself asks.
+// Browsers do not reliably attach the cached Basic credentials to a WebSocket
+// handshake, and answering it with a challenge makes them ask for the password
+// a second time. The page therefore fetches a token (with Basic auth) first and
+// passes it as ?token=.
+esp_err_t WebServer::HandleGetEventsToken(httpd_req_t* req) {
+    auto* self = Self(req);
+    if (!self->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = cJSON_CreateObject();
+    {
+        std::lock_guard<std::mutex> lock(self->mutex_);
+        cJSON_AddStringToObject(json, "token", self->events_token_.c_str());
+    }
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return SendJson(req, json);
+}
+
+bool WebServer::HasEventsToken(httpd_req_t* req) {
+    char query[64];
+    char token[40];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "token", token, sizeof(token)) != ESP_OK) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return token == events_token_;
+}
+
+esp_err_t WebServer::HandleEventsHandshake(httpd_req_t* req) {
+    auto* self = Self(req);
+    if (!self->IsAuthorized(req) && !self->HasEventsToken(req)) {
+        // No WWW-Authenticate, which would bring up the login dialog again
+        httpd_resp_set_status(req, "401 Unauthorized");
+        httpd_resp_sendstr(req, "Unauthorized");
+        return ESP_FAIL;
+    }
+    std::string origin = GetHeader(req, "Origin");
+    size_t scheme_end = origin.find("://");
+    if (scheme_end == std::string::npos || origin.substr(scheme_end + 3) != GetHeader(req, "Host")) {
+        ESP_LOGW(TAG, "Rejected WebSocket from origin \"%s\"", origin.c_str());
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Forbidden");
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+// Frames from the page: only keepalives, which also keep this socket from
+// being closed as the least recently used one
+esp_err_t WebServer::HandleEvents(httpd_req_t* req) {
+    if (req->method == HTTP_GET) {
+        return ESP_OK;  // Handshake, on ESP-IDF versions that pass it here
+    }
+    httpd_ws_frame_t frame = {};
+    esp_err_t err = httpd_ws_recv_frame(req, &frame, 0);
+    if (err != ESP_OK || frame.len == 0) {
+        return err;
+    }
+    uint8_t payload[16];
+    if (frame.len > sizeof(payload)) {
+        return ESP_FAIL;
+    }
+    frame.payload = payload;
+    return httpd_ws_recv_frame(req, &frame, frame.len);
+}
+
+// Sockets of the open admin pages. Runs in the server task.
+static size_t GetEventClients(httpd_handle_t server, int (&clients)[kMaxOpenSockets]) {
+    int fds[kMaxOpenSockets];
+    size_t count = kMaxOpenSockets;
+    if (httpd_get_client_list(server, &count, fds) != ESP_OK) {
+        return 0;
+    }
+    size_t found = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (httpd_ws_get_fd_info(server, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) {
+            clients[found++] = fds[i];
+        }
+    }
+    return found;
+}
+
+// Runs in the server task
+static void Broadcast(httpd_handle_t server, const int* clients, size_t count, const char* message) {
+    httpd_ws_frame_t frame = {};
+    frame.final = true;
+    frame.type = HTTPD_WS_TYPE_TEXT;
+    frame.payload = (uint8_t*)message;
+    frame.len = strlen(message);
+    for (size_t i = 0; i < count; i++) {
+        if (httpd_ws_send_frame_async(server, clients[i], &frame) != ESP_OK) {
+            // The page reconnects
+            httpd_sess_trigger_close(server, clients[i]);
+        }
+    }
+}
+
+// The parts of /api/status (HandleStatus) that change by events. Uptime, heap,
+// RSSI and the RTT byte counters change all the time; the page refreshes them
+// itself.
+static size_t StatusFingerprint() {
+    auto& wifi = WifiService::GetInstance();
+    auto target = Probe::GetInstance().GetStatus();
+    auto gdb = GdbServer::GetInstance().GetStatus();
+    auto rtt = RttServer::GetInstance().GetStatus();
+    std::string key;
+    for (const std::string* field : {&target.core, &target.flash, &target.last_error, &gdb.client, &rtt.client}) {
+        key += *field;
+        key += '\0';
+    }
+    key += wifi.GetSsid();
+    key += '\0';
+    key += wifi.GetIpAddress();
+    double values[] = {
+        (double)target.attached, (double)target.idcode, (double)target.state, (double)target.external,
+        (double)CmsisDap::GetInstance().IsConnected(),
+#if CONFIG_USB_DAP_ENABLE
+        (double)UsbDap::IsMounted(),
+#endif
+        (double)gdb.connected, (double)gdb.running,
+        (double)rtt.active, (double)rtt.connected, (double)rtt.found, (double)rtt.address,
+        (double)rtt.search_start, (double)rtt.search_size,
+        (double)Probe::GetInstance().GetClock(),
+    };
+    for (double value : values) {
+        key += '\0';
+        key += std::to_string(value);
+    }
+    return std::hash<std::string>{}(key);
+}
+
+void WebServer::CheckSoon() {
+    std::lock_guard<std::mutex> lock(events_mutex_);
+    // soon_timer_ is set before events_server_, under this mutex
+    if (events_server_ == nullptr || soon_timer_ == nullptr || esp_timer_is_active(soon_timer_)) {
+        return;
+    }
+    esp_timer_start_once(soon_timer_, kCheckSoonDelayMs * 1000ULL);
+}
+
+// On the esp_timer task
+void WebServer::OnCheckTimer(void*) {
+    auto& self = GetInstance();
+    std::lock_guard<std::mutex> lock(self.events_mutex_);
+    if (self.events_server_ == nullptr || self.check_queued_.exchange(true)) {
+        return;
+    }
+    if (httpd_queue_work(self.events_server_, CheckForChanges, self.events_server_) != ESP_OK) {
+        self.check_queued_ = false;
+    }
+}
+
+// Runs in the server task. Must not log: that would be new log output, sent
+// as a signal on the next check.
+void WebServer::CheckForChanges(void* arg) {
+    auto server = static_cast<httpd_handle_t>(arg);
+    auto& self = GetInstance();
+    self.check_queued_ = false;
+
+    int clients[kMaxOpenSockets];
+    size_t count = GetEventClients(server, clients);
+    if (count == 0) {
+        self.checked_ = false;
+        return;
+    }
+    size_t status = StatusFingerprint();
+    uint64_t log_position = LogBuffer::GetInstance().GetRing().GetPosition();
+    uint64_t rtt_position = RttServer::GetInstance().GetLog().GetPosition();
+    if (self.checked_) {
+        if (status != self.last_status_) {
+            Broadcast(server, clients, count, "{\"type\":\"status\"}");
+        }
+        if (log_position != self.last_log_position_) {
+            Broadcast(server, clients, count, "{\"type\":\"logs\"}");
+        }
+        if (rtt_position != self.last_rtt_position_) {
+            Broadcast(server, clients, count, "{\"type\":\"rtt\"}");
+        }
+    }
+    self.checked_ = true;
+    self.last_status_ = status;
+    self.last_log_position_ = log_position;
+    self.last_rtt_position_ = rtt_position;
+}
+
+esp_err_t WebServer::HandleGetConfig(httpd_req_t* req) {
+    auto* self = Self(req);
+    if (!self->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddNumberToObject(json, "swd_clock_khz", Probe::GetInstance().GetClock());
+    cJSON_AddNumberToObject(json, "swd_clock_default", CONFIG_SWD_CLOCK_KHZ);
+    auto rtt = RttServer::GetInstance().GetStatus();
+    cJSON_AddNumberToObject(json, "rtt_search_start", rtt.search_start);
+    cJSON_AddNumberToObject(json, "rtt_search_size", rtt.search_size);
+    cJSON_AddBoolToObject(json, "has_password", self->HasPassword());
+    return SendJson(req, json);
+}
+
+// Every field is optional: {"swd_clock_khz", "rtt_search_start",
+// "rtt_search_size", "password"}
+esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
+    auto* self = Self(req);
+    if (!self->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    if (json == nullptr) {
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+
+    cJSON* clock = cJSON_GetObjectItem(json, "swd_clock_khz");
+    cJSON* rtt_start = cJSON_GetObjectItem(json, "rtt_search_start");
+    cJSON* rtt_size = cJSON_GetObjectItem(json, "rtt_search_size");
+    cJSON* password = cJSON_GetObjectItem(json, "password");
+
+    // Validate everything before saving anything
+    std::string error;
+    if (clock != nullptr && (!cJSON_IsNumber(clock) || clock->valuedouble < 0 || clock->valuedouble > 20000)) {
+        error = "SWD 时钟必须在 0 到 20000 kHz 之间";
+    }
+    if ((rtt_start != nullptr) != (rtt_size != nullptr) ||
+        (rtt_start != nullptr && (!cJSON_IsNumber(rtt_start) || !cJSON_IsNumber(rtt_size) ||
+                                  rtt_start->valuedouble < 0 || rtt_start->valuedouble > 0xFFFFFFFF ||
+                                  rtt_size->valuedouble < 16 || rtt_size->valuedouble > 0x1000000))) {
+        error = "RTT 搜索范围格式错误";
+    }
+    if (password != nullptr && !cJSON_IsString(password)) {
+        error = "密码格式错误";
+    } else if (password != nullptr && strlen(password->valuestring) > kMaxPasswordLength) {
+        error = "密码最多 " + std::to_string(kMaxPasswordLength) + " 字节（一个汉字占 3 字节）";
+    }
+    if (!error.empty()) {
+        cJSON_Delete(json);
+        return SendError(req, "400 Bad Request", error);
+    }
+
+    if (clock != nullptr) {
+        auto& probe = Probe::GetInstance();
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        probe.SetClock((uint32_t)clock->valuedouble, true);
+    }
+    if (rtt_start != nullptr) {
+        RttServer::GetInstance().SetSearchRange((uint32_t)rtt_start->valuedouble, (uint32_t)rtt_size->valuedouble);
+    }
+    if (password != nullptr) {
+        self->SetPassword(password->valuestring);
+        ESP_LOGI(TAG, "Admin password %s", password->valuestring[0] ? "changed" : "removed");
+    }
+    cJSON_Delete(json);
+    return SendOk(req);
+}
+
+esp_err_t WebServer::HandleTargetConnect(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    probe.Disconnect();  // Connect again even if connected
+    if (!probe.Attach()) {
+        return SendError(req, "409 Conflict", probe.GetStatus().last_error);
+    }
+    return SendOk(req);
+}
+
+// {"halt": bool}
+esp_err_t WebServer::HandleTargetReset(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    bool halt = json != nullptr && cJSON_IsTrue(cJSON_GetObjectItem(json, "halt"));
+    cJSON_Delete(json);
+    if (GdbServer::GetInstance().GetStatus().connected) {
+        return SendError(req, "409 Conflict", "GDB 已连接，请在 GDB 中用 monitor reset 复位");
+    }
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    if (!probe.Reset(halt)) {
+        auto status = probe.GetStatus();
+        return SendError(req, "409 Conflict", status.last_error.empty() ? "复位失败" : status.last_error);
+    }
+    return SendOk(req);
+}
+
+esp_err_t WebServer::HandleReboot(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    ScheduleRestart();
+    return SendOk(req);
+}
+
+esp_err_t WebServer::HandleWifiConfigMode(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    // Entering config mode stops this server, which cannot be done from one of
+    // its own handlers: let the main task do it once the response is out
+    static esp_timer_handle_t timer = nullptr;
+    RunLater(timer, [](void*) {
+        Application::GetInstance().Schedule([]() {
+            WifiService::GetInstance().EnterWifiConfigMode();
+        });
+    }, 500);
+    return SendOk(req);
+}
+
+// Passwords are never sent back, only whether one is set
+esp_err_t WebServer::HandleGetWifi(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    auto& wifi = WifiService::GetInstance();
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddStringToObject(json, "connected", wifi.IsConnected() ? wifi.GetSsid().c_str() : "");
+    cJSON_AddNumberToObject(json, "max", WifiService::kMaxSavedNetworks);
+    cJSON* items = cJSON_AddArrayToObject(json, "items");
+    for (auto& network : wifi.GetSavedNetworks()) {
+        cJSON* item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "ssid", network.ssid.c_str());
+        cJSON_AddBoolToObject(item, "has_password", network.has_password);
+        cJSON_AddNumberToObject(item, "channel", network.channel);
+        cJSON_AddItemToArray(items, item);
+    }
+    return SendJson(req, json);
+}
+
+// {"ssid", "password"}; an empty or missing password means an open network
+esp_err_t WebServer::HandleAddWifi(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    const char* ssid = json ? GetJsonString(json, "ssid") : nullptr;
+    if (ssid == nullptr) {
+        cJSON_Delete(json);
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    const char* password = GetJsonString(json, "password");
+    auto error = WifiService::GetInstance().AddNetwork(ssid, password ? password : "");
+    cJSON_Delete(json);
+    return SendResult(req, error);
+}
+
+// {"ssid", "new_ssid", "password"}; a missing new_ssid / password keeps the current one
+esp_err_t WebServer::HandleUpdateWifi(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    const char* ssid = json ? GetJsonString(json, "ssid") : nullptr;
+    if (ssid == nullptr) {
+        cJSON_Delete(json);
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    const char* new_ssid = GetJsonString(json, "new_ssid");
+    const char* password = GetJsonString(json, "password");
+    std::string password_str = password ? password : "";
+    auto error = WifiService::GetInstance().UpdateNetwork(ssid, new_ssid ? new_ssid : ssid,
+                                                          password ? &password_str : nullptr);
+    cJSON_Delete(json);
+    return SendResult(req, error);
+}
+
+// {"ssid"}
+esp_err_t WebServer::HandleRemoveWifi(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    const char* ssid = json ? GetJsonString(json, "ssid") : nullptr;
+    if (ssid == nullptr) {
+        cJSON_Delete(json);
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    auto error = WifiService::GetInstance().RemoveNetwork(ssid);
+    cJSON_Delete(json);
+    return SendResult(req, error);
+}
+
+// The request body is the raw application image (build/gdb-server-esp32.bin)
+esp_err_t WebServer::HandleOta(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    if (!HasContentType(req, "application/octet-stream")) {
+        return SendError(req, "400 Bad Request", "Content-Type 必须为 application/octet-stream");
+    }
+    std::string error;
+    if (!Self(req)->ReceiveFirmware(req, error)) {
+        ESP_LOGE(TAG, "Firmware update failed: %s", error.c_str());
+        return SendError(req, "400 Bad Request", error);
+    }
+    ScheduleRestart();
+    return SendOk(req);
+}
+
+static bool CheckImageHeader(const char* data, std::string& error) {
+    auto* header = reinterpret_cast<const esp_image_header_t*>(data);
+    if (header->magic != ESP_IMAGE_HEADER_MAGIC) {
+        error = "不是有效的固件文件";
+        return false;
+    }
+    if (header->chip_id != CONFIG_IDF_FIRMWARE_CHIP_ID) {
+        error = "固件的芯片型号与本设备 (" CONFIG_IDF_TARGET ") 不一致";
+        return false;
+    }
+    auto* desc = reinterpret_cast<const esp_app_desc_t*>(
+        data + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t));
+    if (desc->magic_word != ESP_APP_DESC_MAGIC_WORD) {
+        // e.g. bootloader.bin, which has the same image header
+        error = "不是应用程序固件，请上传 build/" + std::string(esp_app_get_description()->project_name) + ".bin";
+        return false;
+    }
+    auto* running = esp_app_get_description();
+    if (strncmp(desc->project_name, running->project_name, sizeof(desc->project_name)) != 0) {
+        error = "固件项目名 \"" + std::string(desc->project_name, strnlen(desc->project_name, sizeof(desc->project_name))) +
+                "\" 与本设备 \"" + running->project_name + "\" 不一致";
+        return false;
+    }
+    ESP_LOGI(TAG, "New firmware: %s v%.32s (running v%s)", desc->project_name, desc->version, running->version);
+    return true;
+}
+
+bool WebServer::ReceiveFirmware(httpd_req_t* req, std::string& error) {
+    const size_t total = req->content_len;
+    const esp_partition_t* partition = esp_ota_get_next_update_partition(nullptr);
+    if (partition == nullptr) {
+        error = "分区表中没有 OTA 分区";
+        return false;
+    }
+    if (total < kMinImageSize) {
+        error = "文件太小，不是有效的固件";
+        return false;
+    }
+    if (total > partition->size) {
+        error = "固件大小超过 OTA 分区 (" + std::to_string(partition->size / 1024) + " KB)";
+        return false;
+    }
+    ESP_LOGI(TAG, "Receiving %u bytes into partition %s", (unsigned)total, partition->label);
+
+    std::unique_ptr<char[]> buffer(new (std::nothrow) char[kOtaBufferSize]);
+    if (!buffer) {
+        error = "内存不足";
+        return false;
+    }
+
+    esp_ota_handle_t handle = 0;
+    bool begun = false;
+    size_t received = 0;
+    int last_percent = 0;
+    esp_err_t err = ESP_OK;
+    while (received < total) {
+        size_t length = std::min(kOtaBufferSize, total - received);
+        if (!RecvExact(req, buffer.get(), length)) {
+            error = "接收数据失败";
+            break;
+        }
+
+        // The first block always holds the whole header (kOtaBufferSize > kMinImageSize)
+        if (!begun) {
+            if (!CheckImageHeader(buffer.get(), error)) {
+                break;
+            }
+            // Sectors are erased as they are written instead of all up front
+            err = esp_ota_begin(partition, OTA_WITH_SEQUENTIAL_WRITES, &handle);
+            if (err != ESP_OK) {
+                error = std::string("esp_ota_begin 失败: ") + esp_err_to_name(err);
+                break;
+            }
+            begun = true;
+        }
+
+        err = esp_ota_write(handle, buffer.get(), length);
+        if (err != ESP_OK) {
+            error = std::string("写入 Flash 失败: ") + esp_err_to_name(err);
+            break;
+        }
+        received += length;
+
+        int percent = received * 100 / total;
+        if (percent / 10 != last_percent / 10) {
+            ESP_LOGI(TAG, "Firmware upload %d%%", percent);
+        }
+        last_percent = percent;
+    }
+
+    if (received < total) {
+        if (begun) {
+            esp_ota_abort(handle);
+        }
+        return false;
+    }
+
+    // Verifies the image (checksum / SHA-256)
+    err = esp_ota_end(handle);
+    if (err != ESP_OK) {
+        error = err == ESP_ERR_OTA_VALIDATE_FAILED ? "固件校验失败，文件可能已损坏"
+                                                   : std::string("esp_ota_end 失败: ") + esp_err_to_name(err);
+        return false;
+    }
+    err = esp_ota_set_boot_partition(partition);
+    if (err != ESP_OK) {
+        error = std::string("设置启动分区失败: ") + esp_err_to_name(err);
+        return false;
+    }
+    ESP_LOGI(TAG, "Firmware written to %s, restarting", partition->label);
+    return true;
+}

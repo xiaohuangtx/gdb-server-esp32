@@ -1,0 +1,145 @@
+menu "GDB Server Configuration"
+
+menu "SWD"
+
+config SWD_SWCLK_GPIO
+    int "SWCLK GPIO"
+    range 0 48
+    default 4
+
+config SWD_SWDIO_GPIO
+    int "SWDIO GPIO"
+    range 0 48
+    default 5
+
+config SWD_NRST_GPIO
+    int "NRST GPIO (-1 to disable)"
+    range -1 48
+    default 6
+    help
+        Drives the target reset pin (open drain). Without it, "monitor reset"
+        resets the target through AIRCR.SYSRESETREQ only, which does not work
+        when the target is locked up or has disabled its debug port.
+
+config SWD_DRIVE_STRENGTH
+    int "SWCLK / SWDIO drive strength (0-3)"
+    range 0 3
+    default 1
+    help
+        GPIO drive capability: 0 ~5 mA, 1 ~10 mA, 2 ~20 mA, 3 ~40 mA.
+        Strong drivers give steep edges that ring on jumper wires; a target
+        that sees the ringing as extra SWCLK edges loses sync (parity
+        errors, no ACK). Measured on an STM32F072 compatible (Cortex-M0+)
+        on jumper wires: 2 failed 2-15% of the transfers, 3 all of them,
+        0 and 1 none up to the highest clock.
+
+config SWD_CLOCK_KHZ
+    int "Default SWD clock (kHz)"
+    range 0 20000
+    default 2000
+    help
+        0 runs as fast as the GPIOs can toggle. Can be changed on the admin
+        page or with "monitor speed <kHz>" (stored in NVS, namespace "swd",
+        key "clock_khz").
+
+endmenu
+
+menu "GDB"
+
+config GDB_SERVER_PORT
+    int "GDB server TCP port"
+    range 1 65535
+    default 3333
+    help
+        In GDB: target extended-remote <device>:3333
+
+endmenu
+
+menu "RTT"
+
+config RTT_SERVER_PORT
+    int "RTT TCP port"
+    range 1 65535
+    default 19021
+    help
+        Channel 0 of SEGGER RTT: up buffer to the client, client to down
+        buffer. Same port as the RTT telnet server of a J-Link.
+
+config RTT_SEARCH_START
+    hex "Control block search start"
+    default 0x20000000
+
+config RTT_SEARCH_SIZE
+    hex "Control block search size"
+    default 0x10000
+    help
+        The RAM is searched for the "SEGGER RTT" ID in this range. Can be
+        changed with "monitor rtt <start> <size>".
+
+config RTT_POLL_INTERVAL_MS
+    int "Poll interval (ms)"
+    range 1 1000
+    default 10
+
+endmenu
+
+menu "USB CMSIS-DAP"
+    depends on SOC_USB_OTG_SUPPORTED
+
+config USB_DAP_ENABLE
+    bool "CMSIS-DAP v2 on the native USB port"
+    default y
+    help
+        OpenOCD, pyOCD, probe-rs and Keil can use the device as a CMSIS-DAP
+        probe over USB. Takes over the USB PHY from the USB-Serial-JTAG:
+        flash and monitor through the UART port of the board.
+
+config USB_DAP_VID
+    hex "USB vendor ID"
+    depends on USB_DAP_ENABLE
+    default 0x303A
+
+config USB_DAP_PID
+    hex "USB product ID"
+    depends on USB_DAP_ENABLE
+    default 0x4010
+    help
+        0x4010 is the TinyUSB test PID for a vendor interface under the
+        Espressif VID: fine for development. Products need a PID of their own
+        (Espressif hands them out for free).
+
+endmenu
+
+menu "Wi-Fi"
+
+config WIFI_AP_SSID_PREFIX
+    string "Device name prefix"
+    default "GDB"
+    help
+        The device is named "<prefix>-XXXXXX" (last 3 bytes of the base MAC
+        address): hostname, mDNS name (<name>.local, lower case) and the name
+        of the provisioning hotspot, which opens when no Wi-Fi is configured.
+
+endmenu
+
+menu "Admin web page"
+
+config WEB_ADMIN_PASSWORD
+    string "Default admin password"
+    default ""
+    help
+        If set, the admin page asks for HTTP Basic auth (user "admin").
+        Leave empty for no password, at most 64 bytes. Can be changed on the page; the value is
+        stored in NVS (namespace "web", key "password").
+
+endmenu
+
+config BOOT_BUTTON_GPIO
+    int "Boot button GPIO (-1 to disable)"
+    range -1 48
+    default 9 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6
+    default 0
+    help
+        Long press: enter Wi-Fi provisioning mode.
+
+endmenu

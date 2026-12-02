@@ -1,0 +1,967 @@
+#include "gdb_server.h"
+#include "probe.h"
+#include "rtt_server.h"
+#include "encoding.h"
+#include "tcp_listener.h"
+
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <lwip/sockets.h>
+#include <lwip/netdb.h>
+#include <fcntl.h>
+
+#include <cstring>
+
+#define TAG "GdbServer"
+
+static constexpr int kTaskStackSize = 8192;
+static constexpr int kTaskPriority = 5;
+// How often a running target is checked for a halt
+static constexpr int kPollIntervalMs = 10;
+static constexpr int kIdleReadTimeoutMs = 200;
+// How often a new client is looked for during a session
+static constexpr int64_t kAcceptCheckIntervalUs = 200 * 1000;
+// Flash data buffered before programming
+static constexpr size_t kFlashBufferSize = 4096;
+
+// Register numbers in target.xml / g packet. 0-18 are also the core register
+// selectors (r0-r12, sp, lr, pc, xpsr, msp, psp).
+static constexpr int kGdbXpsr = 16;
+static constexpr int kGdbPsp = 18;
+static constexpr int kGdbPrimask = 19;
+static constexpr int kGdbControl = 22;
+static constexpr int kGdbD0 = 23;
+static constexpr int kGdbD15 = 38;
+static constexpr int kGdbFpscr = 39;
+static constexpr int kCoreRegisterCount = 23;
+static constexpr int kFpuRegisterCount = 40;
+
+static constexpr uint16_t kBkptInstruction = 0xBE00;
+
+static std::string Hex32(uint32_t value) {
+    return HexEncode(reinterpret_cast<const uint8_t*>(&value), 4);
+}
+
+static uint32_t ParseHex(const char*& p) {
+    uint32_t value = 0;
+    while (HexDigit(*p) >= 0) {
+        value = (value << 4) | HexDigit(*p++);
+    }
+    return value;
+}
+
+// "addr,length" followed by "end" (':' or '\0'). Returns the position after it.
+static const char* ParseAddressLength(const char* p, uint32_t* addr, uint32_t* length) {
+    *addr = ParseHex(p);
+    if (*p != ',') {
+        return nullptr;
+    }
+    p++;
+    *length = ParseHex(p);
+    return p;
+}
+
+void GdbServer::Start() {
+    // Away from Wi-Fi (core 0) on dual-core chips: steadier SWD timing
+    xTaskCreatePinnedToCore([](void* arg) {
+        static_cast<GdbServer*>(arg)->Run();
+    }, "gdb_server", kTaskStackSize, this, kTaskPriority, nullptr, portNUM_PROCESSORS - 1);
+}
+
+GdbServer::Status GdbServer::GetStatus() {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    return status_;
+}
+
+int GdbServer::AcceptPending() {
+    return AcceptTcpClient(listen_fd_, &pending_client_);
+}
+
+void GdbServer::Run() {
+    listen_fd_ = OpenTcpListener(CONFIG_GDB_SERVER_PORT);
+    if (listen_fd_ < 0) {
+        ESP_LOGE(TAG, "Cannot listen on port %d, errno %d", CONFIG_GDB_SERVER_PORT, errno);
+        vTaskDelete(nullptr);
+        return;
+    }
+    ESP_LOGI(TAG, "Listening on port %d", CONFIG_GDB_SERVER_PORT);
+
+    while (true) {
+        int fd = pending_fd_;
+        pending_fd_ = -1;
+        if (fd < 0) {
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(listen_fd_, &fds);
+            if (select(listen_fd_ + 1, &fds, nullptr, nullptr, nullptr) <= 0) {
+                continue;
+            }
+            fd = AcceptPending();
+            if (fd < 0) {
+                continue;
+            }
+        }
+        Serve(fd, pending_client_);
+        close(fd);
+    }
+}
+
+void GdbServer::Serve(int fd, std::string client) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    // Notice a client that went away without closing (Wi-Fi lost)
+    int idle = 10, interval = 5, count = 3;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+
+    ESP_LOGI(TAG, "GDB connected from %s", client.c_str());
+    GdbConnection connection(fd);
+    connection_ = &connection;
+    running_ = false;
+    interrupted_ = false;
+    sw_breakpoints_.clear();
+    flash_buffer_.clear();
+    flash_erased_ = false;
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        status_.connected = true;
+        status_.client = client;
+        status_.running = false;
+    }
+
+    // GDB reads the registers right after connecting: the core must be halted
+    auto& probe = Probe::GetInstance();
+    {
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        has_fpu_ = false;
+        if (probe.Attach()) {
+            if (!probe.GetCore().Halt()) {
+                probe.OnError();
+            }
+            has_fpu_ = probe.GetCore().HasFpu();
+        }
+    }
+
+    std::string packet;
+    packet.reserve(GdbConnection::kMaxPacketSize + 64);
+    int64_t last_accept_check = esp_timer_get_time();
+    bool active = true;
+    while (active) {
+        auto event = connection.Read(packet, running_ ? kPollIntervalMs : kIdleReadTimeoutMs);
+        switch (event) {
+            case GdbConnection::Event::kClosed:
+                active = false;
+                break;
+            case GdbConnection::Event::kInterrupt:
+                if (running_) {
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+                        if (!probe.Attach() || !probe.GetCore().Halt()) {
+                            probe.OnError();
+                        }
+                    }
+                    running_ = false;
+                    interrupted_ = true;
+                    SendStopReply();
+                }
+                break;
+            case GdbConnection::Event::kPacket:
+                if (running_) {
+                    // Only the interrupt is expected while running
+                    ESP_LOGW(TAG, "Ignoring packet while running: %.16s", packet.c_str());
+                } else {
+                    active = HandlePacket(packet);
+                }
+                break;
+            case GdbConnection::Event::kTimeout:
+                if (running_) {
+                    PollTarget();
+                }
+                break;
+        }
+        int64_t now = esp_timer_get_time();
+        if (active && now - last_accept_check > kAcceptCheckIntervalUs) {
+            last_accept_check = now;
+            int new_fd = AcceptPending();
+            if (new_fd >= 0) {
+                ESP_LOGW(TAG, "New GDB connection from %s replaces %s", pending_client_.c_str(), client.c_str());
+                pending_fd_ = new_fd;
+                active = false;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            status_.running = running_;
+        }
+    }
+
+    // Leave the target running, without our breakpoints
+    {
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        if (probe.Attach()) {
+            for (auto& [addr, original] : sw_breakpoints_) {
+                probe.GetDap().WriteMemory(addr, reinterpret_cast<const uint8_t*>(&original), 2);
+            }
+            if (flash_erased_ && probe.GetFlash() != nullptr) {
+                probe.GetFlash()->Finish();
+            }
+            probe.Detach();
+        }
+    }
+    sw_breakpoints_.clear();
+    connection_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        status_ = Status();
+    }
+    ESP_LOGI(TAG, "GDB disconnected");
+}
+
+void GdbServer::Fail() {
+    Probe::GetInstance().OnError();
+    connection_->Send("E01");
+}
+
+void GdbServer::Output(const std::string& text) {
+    connection_->Send("O" + HexEncode(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
+}
+
+bool GdbServer::HandlePacket(std::string& packet) {
+    auto& probe = Probe::GetInstance();
+    const char* p = packet.c_str();
+    switch (packet.empty() ? '\0' : packet[0]) {
+        case '?':
+            SendStopReply();
+            return true;
+
+        case 'g': {
+            std::string registers = ReadAllRegisters();
+            if (registers.empty()) {
+                Fail();
+            } else {
+                connection_->Send(registers);
+            }
+            return true;
+        }
+        case 'G':
+            if (WriteAllRegisters(packet.substr(1))) {
+                connection_->Send("OK");
+            } else {
+                Fail();
+            }
+            return true;
+        case 'p': {
+            p++;
+            std::string value = ReadOneRegister(ParseHex(p));
+            if (value.empty()) {
+                connection_->Send("E01");
+            } else {
+                connection_->Send(value);
+            }
+            return true;
+        }
+        case 'P': {
+            p++;
+            int number = ParseHex(p);
+            if (*p != '=') {
+                connection_->Send("E01");
+            } else if (WriteOneRegister(number, p + 1)) {
+                connection_->Send("OK");
+            } else {
+                Fail();
+            }
+            return true;
+        }
+
+        case 'm': {
+            uint32_t addr, length;
+            if (ParseAddressLength(p + 1, &addr, &length) == nullptr) {
+                connection_->Send("E01");
+                return true;
+            }
+            length = std::min<uint32_t>(length, (GdbConnection::kMaxPacketSize - 4) / 2);
+            std::vector<uint8_t> data(length);
+            std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+            if (!probe.Attach() || !probe.GetDap().ReadMemory(addr, data.data(), length)) {
+                Fail();
+            } else {
+                connection_->Send(HexEncode(data.data(), length));
+            }
+            return true;
+        }
+        case 'M':
+        case 'X': {
+            uint32_t addr, length;
+            const char* end = ParseAddressLength(p + 1, &addr, &length);
+            if (end == nullptr || *end != ':') {
+                connection_->Send("E01");
+                return true;
+            }
+            size_t data_start = end + 1 - packet.c_str();
+            std::vector<uint8_t> data(length);
+            if (packet[0] == 'M') {
+                if (HexDecode(packet.c_str() + data_start, packet.size() - data_start, data.data(), length) != length) {
+                    connection_->Send("E01");
+                    return true;
+                }
+            } else {
+                GdbConnection::Unescape(packet, data_start);
+                if (packet.size() - data_start != length) {
+                    connection_->Send("E01");
+                    return true;
+                }
+                memcpy(data.data(), packet.data() + data_start, length);
+            }
+            if (length == 0) {
+                connection_->Send("OK");  // GDB probing for X support
+                return true;
+            }
+            std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+            if (!probe.Attach() || !probe.GetDap().WriteMemory(addr, data.data(), length)) {
+                Fail();
+            } else {
+                connection_->Send("OK");
+            }
+            return true;
+        }
+
+        case 'c':
+        case 's':
+            Continue(packet[0] == 's', packet.size() > 1 ? p + 1 : nullptr);
+            return true;
+        case 'C':
+        case 'S': {
+            // Signal ignored; optional ";addr" after it
+            const char* address = strchr(p, ';');
+            Continue(packet[0] == 'S', address ? address + 1 : nullptr);
+            return true;
+        }
+
+        case 'Z':
+        case 'z':
+            HandleBreakpoint(packet);
+            return true;
+
+        case 'q':
+        case 'Q':
+            return HandleQuery(packet);
+        case 'v':
+            return HandleV(packet);
+
+        case 'H':
+        case 'T':
+        case '!':
+            connection_->Send("OK");
+            return true;
+        case 'D':
+            connection_->Send("OK");
+            return false;
+        case 'k':
+            return false;
+        case 'R': {
+            std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+            probe.Reset(true);
+            return true;
+        }
+        default:
+            connection_->Send("");
+            return true;
+    }
+}
+
+bool GdbServer::HandleQuery(const std::string& packet) {
+    if (packet.rfind("qSupported", 0) == 0) {
+        char size[16];
+        snprintf(size, sizeof(size), "%x", (unsigned)GdbConnection::kMaxPacketSize);
+        std::string features = std::string("PacketSize=") + size +
+                               ";QStartNoAckMode+;qXfer:features:read+;vContSupported+";
+        std::lock_guard<std::recursive_mutex> lock(Probe::GetInstance().GetMutex());
+        if (Probe::GetInstance().GetFlash() != nullptr) {
+            features += ";qXfer:memory-map:read+";
+        }
+        connection_->Send(features);
+    } else if (packet == "QStartNoAckMode") {
+        connection_->Send("OK");
+        connection_->SetNoAck(true);
+    } else if (packet.rfind("qXfer:features:read:target.xml:", 0) == 0) {
+        SendXfer(TargetXml(), packet.substr(strlen("qXfer:features:read:target.xml:")));
+    } else if (packet.rfind("qXfer:memory-map:read::", 0) == 0) {
+        SendXfer(MemoryMapXml(), packet.substr(strlen("qXfer:memory-map:read::")));
+    } else if (packet.rfind("qRcmd,", 0) == 0) {
+        std::string hex = packet.substr(6);
+        std::string command(hex.size() / 2, '\0');
+        command.resize(HexDecode(hex.data(), hex.size(), reinterpret_cast<uint8_t*>(command.data()), command.size()));
+        HandleMonitor(command);
+    } else if (packet == "qAttached") {
+        connection_->Send("1");
+    } else if (packet.rfind("qSymbol", 0) == 0) {
+        connection_->Send("OK");
+    } else {
+        connection_->Send("");
+    }
+    return true;
+}
+
+bool GdbServer::HandleV(std::string& packet) {
+    if (packet == "vCont?") {
+        connection_->Send("vCont;c;C;s;S;t");
+    } else if (packet.rfind("vCont;", 0) == 0) {
+        // All-stop with one thread: the first action applies
+        char action = packet.size() > 6 ? packet[6] : 'c';
+        if (action == 's' || action == 'S') {
+            Continue(true, nullptr);
+        } else if (action == 'c' || action == 'C') {
+            Continue(false, nullptr);
+        } else {
+            connection_->Send("OK");
+        }
+    } else if (packet.rfind("vFlashErase:", 0) == 0) {
+        uint32_t addr, length;
+        if (ParseAddressLength(packet.c_str() + strlen("vFlashErase:"), &addr, &length) == nullptr) {
+            connection_->Send("E01");
+        } else {
+            connection_->Send(FlashErase(addr, length) ? "OK" : "E01");
+        }
+    } else if (packet.rfind("vFlashWrite:", 0) == 0) {
+        const char* p = packet.c_str() + strlen("vFlashWrite:");
+        uint32_t addr = ParseHex(p);
+        if (*p != ':') {
+            connection_->Send("E01");
+            return true;
+        }
+        size_t data_start = p + 1 - packet.c_str();
+        GdbConnection::Unescape(packet, data_start);
+        bool ok = FlashWrite(addr, reinterpret_cast<const uint8_t*>(packet.data()) + data_start,
+                             packet.size() - data_start);
+        connection_->Send(ok ? "OK" : "E01");
+    } else if (packet == "vFlashDone") {
+        connection_->Send(FlashDone() ? "OK" : "E01");
+    } else if (packet.rfind("vKill", 0) == 0) {
+        connection_->Send("OK");
+    } else {
+        connection_->Send("");
+    }
+    return true;
+}
+
+void GdbServer::HandleBreakpoint(const std::string& packet) {
+    bool insert = packet[0] == 'Z';
+    const char* p = packet.c_str() + 1;
+    int type = ParseHex(p);
+    if (*p != ',') {
+        connection_->Send("E01");
+        return;
+    }
+    uint32_t addr, kind;
+    if (ParseAddressLength(p + 1, &addr, &kind) == nullptr) {
+        connection_->Send("E01");
+        return;
+    }
+
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    if (!probe.Attach()) {
+        Fail();
+        return;
+    }
+    auto& core = probe.GetCore();
+    bool ok = false;
+    switch (type) {
+        case 0:  // Software: hardware when possible, BKPT in RAM otherwise
+        case 1: {
+            auto sw = sw_breakpoints_.find(addr);
+            if (!insert) {
+                if (sw != sw_breakpoints_.end()) {
+                    ok = probe.GetDap().WriteMemory(addr, reinterpret_cast<const uint8_t*>(&sw->second), 2);
+                    sw_breakpoints_.erase(sw);
+                } else {
+                    ok = core.ClearBreakpoint(addr);
+                }
+                break;
+            }
+            if (core.SetBreakpoint(addr)) {
+                ok = true;
+                break;
+            }
+            auto* flash = probe.GetFlash();
+            bool in_flash = flash != nullptr && addr >= flash->GetStart() && addr < flash->GetStart() + flash->GetSize();
+            if (type == 0 && !in_flash && addr >= 0x20000000) {
+                uint16_t original = 0;
+                uint16_t bkpt = kBkptInstruction;
+                uint16_t check = 0;
+                // Read back: fails in ROM or flash not known to us
+                if (probe.GetDap().ReadMemory(addr, reinterpret_cast<uint8_t*>(&original), 2) &&
+                    probe.GetDap().WriteMemory(addr, reinterpret_cast<const uint8_t*>(&bkpt), 2) &&
+                    probe.GetDap().ReadMemory(addr, reinterpret_cast<uint8_t*>(&check), 2) && check == bkpt) {
+                    sw_breakpoints_[addr] = original;
+                    ok = true;
+                }
+            }
+            if (!ok) {
+                ESP_LOGW(TAG, "No breakpoint for 0x%08lx (%d hardware breakpoints in use)", (unsigned long)addr,
+                         core.GetBreakpointCount());
+                connection_->Send("E0E");
+                return;
+            }
+            break;
+        }
+        case 2:
+        case 3:
+        case 4: {
+            WatchType watch = type == 2 ? WatchType::kWrite : type == 3 ? WatchType::kRead : WatchType::kAccess;
+            ok = insert ? core.SetWatchpoint(addr, kind, watch) : core.ClearWatchpoint(addr, kind, watch);
+            if (!ok && insert) {
+                connection_->Send("E0E");
+                return;
+            }
+            break;
+        }
+        default:
+            connection_->Send("");
+            return;
+    }
+    if (ok) {
+        connection_->Send("OK");
+    } else {
+        Fail();
+    }
+}
+
+int GdbServer::GetRegisterCount() const {
+    return has_fpu_ ? kFpuRegisterCount : kCoreRegisterCount;
+}
+
+std::string GdbServer::ReadOneRegister(int number) {
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    if (number >= GetRegisterCount() || !probe.Attach()) {
+        return "";
+    }
+    auto& core = probe.GetCore();
+    uint32_t value = 0;
+    if (number <= kGdbPsp) {
+        return core.ReadRegister(number, &value) ? Hex32(value) : "";
+    }
+    if (number <= kGdbControl) {
+        if (!core.ReadRegister(kRegSpecial, &value)) {
+            return "";
+        }
+        return Hex32((value >> ((number - kGdbPrimask) * 8)) & 0xFF);
+    }
+    if (number <= kGdbD15) {
+        int d = number - kGdbD0;
+        uint32_t low = 0, high = 0;
+        if (!core.ReadRegister(kRegS0 + d * 2, &low) || !core.ReadRegister(kRegS0 + d * 2 + 1, &high)) {
+            return "";
+        }
+        return Hex32(low) + Hex32(high);
+    }
+    return core.ReadRegister(kRegFpscr, &value) ? Hex32(value) : "";
+}
+
+std::string GdbServer::ReadAllRegisters() {
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    std::string out;
+    out.reserve(GetRegisterCount() * 8 + 16 * 8);
+    for (int i = 0; i < GetRegisterCount(); i++) {
+        if (i > kGdbPrimask && i <= kGdbControl) {
+            continue;  // Read along with PRIMASK
+        }
+        if (i == kGdbPrimask) {
+            // PRIMASK, BASEPRI, FAULTMASK and CONTROL share one core register
+            uint32_t special = 0;
+            if (!probe.Attach() || !probe.GetCore().ReadRegister(kRegSpecial, &special)) {
+                return "";
+            }
+            for (int shift = 0; shift < 32; shift += 8) {
+                out += Hex32((special >> shift) & 0xFF);
+            }
+            continue;
+        }
+        std::string value = ReadOneRegister(i);
+        if (value.empty()) {
+            return "";
+        }
+        out += value;
+    }
+    return out;
+}
+
+bool GdbServer::WriteOneRegister(int number, const std::string& hex) {
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    if (number >= GetRegisterCount() || !probe.Attach()) {
+        return false;
+    }
+    auto& core = probe.GetCore();
+    uint32_t value[2] = {0, 0};
+    size_t size = number >= kGdbD0 && number <= kGdbD15 ? 8 : 4;
+    if (HexDecode(hex.data(), hex.size(), reinterpret_cast<uint8_t*>(value), size) != size) {
+        return false;
+    }
+    if (number <= kGdbPsp) {
+        return core.WriteRegister(number, value[0]);
+    }
+    if (number <= kGdbControl) {
+        uint32_t special = 0;
+        int shift = (number - kGdbPrimask) * 8;
+        return core.ReadRegister(kRegSpecial, &special) &&
+               core.WriteRegister(kRegSpecial, (special & ~(0xFFu << shift)) | ((value[0] & 0xFF) << shift));
+    }
+    if (number <= kGdbD15) {
+        int d = number - kGdbD0;
+        return core.WriteRegister(kRegS0 + d * 2, value[0]) && core.WriteRegister(kRegS0 + d * 2 + 1, value[1]);
+    }
+    return core.WriteRegister(kRegFpscr, value[0]);
+}
+
+bool GdbServer::WriteAllRegisters(const std::string& hex) {
+    size_t pos = 0;
+    for (int i = 0; i < GetRegisterCount() && pos < hex.size(); i++) {
+        size_t length = i >= kGdbD0 && i <= kGdbD15 ? 16 : 8;
+        if (!WriteOneRegister(i, hex.substr(pos, length))) {
+            return false;
+        }
+        pos += length;
+    }
+    return true;
+}
+
+void GdbServer::Continue(bool step, const char* address) {
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    if (!probe.Attach()) {
+        Fail();
+        return;
+    }
+    auto& core = probe.GetCore();
+    if (address != nullptr && *address != '\0') {
+        const char* p = address;
+        if (!core.WriteRegister(kRegPc, ParseHex(p))) {
+            Fail();
+            return;
+        }
+    }
+    interrupted_ = false;
+    if (step) {
+        if (!core.Step()) {
+            Fail();
+            return;
+        }
+        SendStopReply();
+        return;
+    }
+    if (!core.Resume()) {
+        Fail();
+        return;
+    }
+    running_ = true;
+}
+
+bool GdbServer::PollTarget() {
+    auto& probe = Probe::GetInstance();
+    bool halted = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        // Lost targets are reconnected here, e.g. after a power cycle
+        if (!probe.Attach()) {
+            return false;
+        }
+        if (!probe.GetCore().IsHalted(&halted)) {
+            probe.OnError();
+            return false;
+        }
+    }
+    if (halted) {
+        running_ = false;
+        SendStopReply();
+    }
+    return true;
+}
+
+std::string GdbServer::StopReply() {
+    int signal = interrupted_ ? 2 : 5;  // SIGINT / SIGTRAP
+    char reply[48];
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    HaltReason reason;
+    if (probe.IsAttached() && probe.GetCore().GetHaltReason(&reason) && reason.watchpoint) {
+        const char* kind = reason.watch_type == WatchType::kWrite  ? "watch"
+                           : reason.watch_type == WatchType::kRead ? "rwatch"
+                                                                   : "awatch";
+        snprintf(reply, sizeof(reply), "T%02x%s:%lx;", signal, kind, (unsigned long)reason.watch_address);
+        return reply;
+    }
+    snprintf(reply, sizeof(reply), "T%02x", signal);
+    return reply;
+}
+
+void GdbServer::SendStopReply() {
+    connection_->Send(StopReply());
+}
+
+std::string GdbServer::TargetXml() {
+    std::string xml =
+        "<?xml version=\"1.0\"?>"
+        "<!DOCTYPE target SYSTEM \"gdb-target.dtd\">"
+        "<target version=\"1.0\"><architecture>arm</architecture>"
+        "<feature name=\"org.gnu.gdb.arm.m-profile\">";
+    for (int i = 0; i <= 12; i++) {
+        xml += "<reg name=\"r" + std::to_string(i) + "\" bitsize=\"32\"/>";
+    }
+    xml +=
+        "<reg name=\"sp\" bitsize=\"32\" type=\"data_ptr\"/>"
+        "<reg name=\"lr\" bitsize=\"32\"/>"
+        "<reg name=\"pc\" bitsize=\"32\" type=\"code_ptr\"/>"
+        "<reg name=\"xpsr\" bitsize=\"32\"/>"
+        "</feature>"
+        "<feature name=\"org.gnu.gdb.arm.m-system\">"
+        "<reg name=\"msp\" bitsize=\"32\" type=\"data_ptr\"/>"
+        "<reg name=\"psp\" bitsize=\"32\" type=\"data_ptr\"/>"
+        "</feature>"
+        "<feature name=\"gdb-server-esp32.special\">"
+        "<reg name=\"primask\" bitsize=\"32\" group=\"system\"/>"
+        "<reg name=\"basepri\" bitsize=\"32\" group=\"system\"/>"
+        "<reg name=\"faultmask\" bitsize=\"32\" group=\"system\"/>"
+        "<reg name=\"control\" bitsize=\"32\" group=\"system\"/>"
+        "</feature>";
+    if (has_fpu_) {
+        xml += "<feature name=\"org.gnu.gdb.arm.vfp\">";
+        for (int i = 0; i <= 15; i++) {
+            xml += "<reg name=\"d" + std::to_string(i) + "\" bitsize=\"64\" type=\"ieee_double\"/>";
+        }
+        xml += "<reg name=\"fpscr\" bitsize=\"32\" group=\"float\"/></feature>";
+    }
+    xml += "</target>";
+    static_assert(kGdbXpsr == 16 && kGdbFpscr == 39, "register numbers must match target.xml");
+    return xml;
+}
+
+std::string GdbServer::MemoryMapXml() {
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    auto* flash = probe.GetFlash();
+    std::string xml =
+        "<?xml version=\"1.0\"?>"
+        "<!DOCTYPE memory-map PUBLIC \"+//IDN gnu.org//DTD GDB Memory Map V1.0//EN\" "
+        "\"http://sourceware.org/gdb/gdb-memory-map.dtd\">"
+        "<memory-map>";
+    char region[160];
+    uint64_t start = flash ? flash->GetStart() : 0;
+    uint64_t end = flash ? start + flash->GetSize() : 0;
+    // Everything else is RAM to GDB, or it would refuse to touch peripherals
+    if (flash != nullptr) {
+        if (start > 0) {
+            snprintf(region, sizeof(region), "<memory type=\"ram\" start=\"0x0\" length=\"0x%llx\"/>",
+                     (unsigned long long)start);
+            xml += region;
+        }
+        snprintf(region, sizeof(region),
+                 "<memory type=\"flash\" start=\"0x%llx\" length=\"0x%llx\">"
+                 "<property name=\"blocksize\">0x%lx</property></memory>",
+                 (unsigned long long)start, (unsigned long long)(end - start), (unsigned long)flash->GetPageSize());
+        xml += region;
+    }
+    snprintf(region, sizeof(region), "<memory type=\"ram\" start=\"0x%llx\" length=\"0x%llx\"/>",
+             (unsigned long long)end, (unsigned long long)(0x100000000ULL - end));
+    xml += region;
+    xml += "</memory-map>";
+    return xml;
+}
+
+void GdbServer::SendXfer(const std::string& data, const std::string& annex) {
+    const char* p = annex.c_str();
+    uint32_t offset, length;
+    if (ParseAddressLength(p, &offset, &length) == nullptr) {
+        connection_->Send("E01");
+        return;
+    }
+    if (offset >= data.size()) {
+        connection_->Send("l");
+        return;
+    }
+    // Escaping may double the size: leave room for it
+    length = std::min<uint32_t>(length, GdbConnection::kMaxPacketSize / 2);
+    size_t n = std::min<size_t>(length, data.size() - offset);
+    bool last = offset + n >= data.size();
+    connection_->Send((last ? "l" : "m") + GdbConnection::Escape(data.data() + offset, n));
+}
+
+bool GdbServer::FlashErase(uint32_t addr, uint32_t length) {
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    if (!probe.Attach() || probe.GetFlash() == nullptr) {
+        return false;
+    }
+    if (!flash_erased_) {
+        // First block of a "load": nothing must run from the flash meanwhile
+        bool halted = false;
+        if (!probe.GetCore().IsHalted(&halted) || (!halted && !probe.GetCore().Halt())) {
+            probe.OnError();
+            return false;
+        }
+        flash_erased_ = true;
+        flash_bytes_ = 0;
+        flash_buffer_.clear();
+        flash_start_us_ = esp_timer_get_time();
+    }
+    ESP_LOGI(TAG, "Erasing 0x%08lx, %lu bytes", (unsigned long)addr, (unsigned long)length);
+    if (!probe.GetFlash()->Erase(addr, length)) {
+        ESP_LOGE(TAG, "Erase failed");
+        return false;
+    }
+    return true;
+}
+
+bool GdbServer::FlashFlush(bool all) {
+    auto& probe = Probe::GetInstance();
+    auto* flash = probe.GetFlash();
+    if (flash == nullptr) {
+        return false;
+    }
+    uint32_t unit = flash->GetWriteSize();
+    if (all) {
+        while (flash_buffer_.size() % unit != 0) {
+            flash_buffer_.push_back(0xFF);
+        }
+    }
+    size_t length = flash_buffer_.size() / unit * unit;
+    if (length == 0) {
+        return true;
+    }
+    if (!flash->Program(flash_buffer_addr_, flash_buffer_.data(), length)) {
+        ESP_LOGE(TAG, "Programming 0x%08lx failed", (unsigned long)flash_buffer_addr_);
+        return false;
+    }
+    flash_bytes_ += length;
+    flash_buffer_.erase(flash_buffer_.begin(), flash_buffer_.begin() + length);
+    flash_buffer_addr_ += length;
+    return true;
+}
+
+bool GdbServer::FlashWrite(uint32_t addr, const uint8_t* data, size_t length) {
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    if (!probe.Attach() || probe.GetFlash() == nullptr) {
+        return false;
+    }
+    // Chunks may end on an odd address: keep the rest for the next one
+    if (!flash_buffer_.empty() && addr != flash_buffer_addr_ + flash_buffer_.size()) {
+        if (!FlashFlush(true)) {
+            return false;
+        }
+    }
+    if (flash_buffer_.empty()) {
+        uint32_t unit = probe.GetFlash()->GetWriteSize();
+        flash_buffer_addr_ = addr - addr % unit;
+        flash_buffer_.assign(addr % unit, 0xFF);
+    }
+    flash_buffer_.insert(flash_buffer_.end(), data, data + length);
+    return flash_buffer_.size() < kFlashBufferSize || FlashFlush(false);
+}
+
+bool GdbServer::FlashDone() {
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    if (probe.GetFlash() == nullptr) {
+        return false;
+    }
+    bool ok = FlashFlush(true) && probe.GetFlash()->Finish();
+    if (flash_erased_) {
+        int ms = (esp_timer_get_time() - flash_start_us_) / 1000;
+        ESP_LOGI(TAG, "Flash %s: %u bytes in %d ms (%d KB/s)", ok ? "done" : "failed", (unsigned)flash_bytes_, ms,
+                 ms > 0 ? (int)(flash_bytes_ * 1000ULL / 1024 / ms) : 0);
+    }
+    flash_erased_ = false;
+    flash_buffer_.clear();
+    return ok;
+}
+
+void GdbServer::HandleMonitor(const std::string& command) {
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    char text[256];
+
+    if (command == "help") {
+        Output(
+            "reset [halt|run]     Reset the target (halt: stop at the reset vector)\n"
+            "halt                 Halt the core\n"
+            "speed [kHz]          Show / set the SWD clock (0 = as fast as possible)\n"
+            "info                 Target information\n"
+            "connect              Connect to the target again\n"
+            "rtt [start size]     Show / set the RTT control block search range\n");
+    } else if (command == "reset" || command == "reset run" || command == "reset halt" || command == "reset init") {
+        bool halt = command == "reset halt" || command == "reset init";
+        if (probe.Reset(halt)) {
+            Output(halt ? "Target reset and halted\n" : "Target reset and running\n");
+            // GDB still believes the core is halted: it stops being so only
+            // with "continue"
+            running_ = false;
+        } else {
+            Output("Reset failed\n");
+        }
+    } else if (command == "halt") {
+        Output(probe.Attach() && probe.GetCore().Halt() ? "Halted\n" : "Halt failed\n");
+    } else if (command.rfind("speed", 0) == 0) {
+        if (command.size() > 6) {
+            probe.SetClock(strtoul(command.c_str() + 6, nullptr, 10), true);
+        }
+        snprintf(text, sizeof(text), "SWD clock: %lu kHz\n", (unsigned long)probe.GetClock());
+        Output(text);
+    } else if (command == "connect") {
+        probe.Disconnect();
+        Output(probe.Attach() ? "Connected\n" : "Connection failed\n");
+    } else if (command == "info") {
+        if (!probe.Attach()) {
+            Output("Target not connected\n");
+        } else {
+            auto& core = probe.GetCore();
+            auto* flash = probe.GetFlash();
+            snprintf(text, sizeof(text),
+                     "IDCODE:      0x%08lx\nCore:        %s%s\nBreakpoints: %d\nWatchpoints: %d\n",
+                     (unsigned long)probe.GetDap().GetIdcode(), core.GetName().c_str(),
+                     core.HasFpu() ? " with FPU" : "", core.GetBreakpointCount(), core.GetWatchpointCount());
+            Output(text);
+            if (flash != nullptr) {
+                snprintf(text, sizeof(text), "Flash:       %s, %lu KB at 0x%08lx, %lu byte pages\n",
+                         flash->GetName().c_str(), (unsigned long)(flash->GetSize() / 1024),
+                         (unsigned long)flash->GetStart(), (unsigned long)flash->GetPageSize());
+            } else {
+                snprintf(text, sizeof(text), "Flash:       no driver for this chip, \"load\" will not work\n");
+            }
+            Output(text);
+            snprintf(text, sizeof(text), "SWD clock:   %lu kHz\n", (unsigned long)probe.GetClock());
+            Output(text);
+        }
+    } else if (command.rfind("rtt", 0) == 0) {
+        auto& rtt = RttServer::GetInstance();
+        if (command.size() > 4) {
+            char* end = nullptr;
+            uint32_t start = strtoul(command.c_str() + 4, &end, 0);
+            uint32_t size = strtoul(end, nullptr, 0);
+            if (size == 0) {
+                Output("Usage: rtt <start> <size>, e.g. rtt 0x20000000 0x4000\n");
+                connection_->Send("OK");
+                return;
+            }
+            rtt.SetSearchRange(start, size);
+        }
+        auto status = rtt.GetStatus();
+        snprintf(text, sizeof(text), "RTT search range: 0x%08lx, 0x%lx bytes\nControl block: %s",
+                 (unsigned long)status.search_start, (unsigned long)status.search_size,
+                 status.found ? "" : "not found\n");
+        Output(text);
+        if (status.found) {
+            snprintf(text, sizeof(text), "0x%08lx\n", (unsigned long)status.address);
+            Output(text);
+        }
+    } else {
+        Output("Unknown command, see \"monitor help\"\n");
+    }
+    connection_->Send("OK");
+}

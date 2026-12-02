@@ -1,0 +1,105 @@
+#ifndef PROBE_H
+#define PROBE_H
+
+#include "swd.h"
+#include "dap.h"
+#include "cortex_m.h"
+#include "flash_driver.h"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+
+/**
+ * The debug probe: SWD pins, the connection to the target and what was
+ * found on it (core, flash). Shared by the GDB server, the RTT server and the
+ * admin page, which hold the mutex for every sequence of target accesses.
+ *
+ * A failed access may mean the target was reset, powered off or unplugged:
+ * callers report it with OnError(), and the next Attach() connects again.
+ */
+class Probe {
+public:
+    static Probe& GetInstance() {
+        static Probe instance;
+        return instance;
+    }
+    Probe(const Probe&) = delete;
+    Probe& operator=(const Probe&) = delete;
+
+    // Pins from Kconfig, clock from NVS
+    void Initialize();
+
+    std::recursive_mutex& GetMutex() { return mutex_; }
+
+    // The methods below need the mutex held
+
+    // Connects if not connected yet (or since OnError). Does not change
+    // whether the core runs or is halted.
+    bool Attach();
+    bool IsAttached() const { return attached_; }
+    // After a failed access: reconnect on the next Attach(), unless the
+    // target answered with FAULT (bad address), which leaves the link intact
+    void OnError();
+    // Connect again from scratch on the next Attach()
+    void Disconnect() { attached_ = false; }
+    // Breakpoints off, core running, debug disabled. Stays connected.
+    void Detach();
+    // halt: stop at the reset vector. Uses NRST when wired, else SYSRESETREQ.
+    bool Reset(bool halt);
+
+    Dap& GetDap() { return dap_; }
+    CortexM& GetCore() { return core_; }
+    // nullptr if the chip has no flash driver
+    FlashDriver* GetFlash() { return flash_.get(); }
+
+    // 0 = as fast as possible
+    void SetClock(uint32_t khz, bool save);
+    uint32_t GetClock() const { return clock_khz_; }
+
+    // A USB CMSIS-DAP host drives the SWD port directly. It keeps its own
+    // view of the debug port (SELECT, CSW, TAR), so nobody else may touch the
+    // target meanwhile: Attach() fails while the host is active, and the next
+    // Attach() after it connects again from scratch.
+    // Called for every packet the host sends; active until EndExternal() or
+    // kExternalTimeoutUs without packets.
+    Swd& BeginExternal();
+    void EndExternal();
+    bool IsExternalActive();
+
+    // For the admin page. Does not wait for the mutex: while another task
+    // uses the target (e.g. flashing), the last known state is returned.
+    enum class CoreState { kUnknown, kRunning, kHalted, kSleeping, kLockup };
+    struct Status {
+        bool attached = false;
+        uint32_t idcode = 0;
+        std::string core;
+        std::string flash;
+        uint32_t flash_size = 0;
+        CoreState state = CoreState::kUnknown;
+        std::string last_error;
+        bool external = false;  // In use by a USB CMSIS-DAP host
+    };
+    Status GetStatus();
+
+private:
+    Probe() : dap_(swd_), core_(dap_) {}
+
+    bool WaitForReset(bool halt, bool* was_reset, bool* halted);
+
+    std::recursive_mutex mutex_;
+    Swd swd_;
+    Dap dap_;
+    CortexM core_;
+    std::unique_ptr<FlashDriver> flash_;
+    bool attached_ = false;
+    uint32_t clock_khz_ = 0;
+    std::atomic<int64_t> external_until_us_ = 0;
+
+    std::mutex status_mutex_;  // Guards status_
+    Status status_;
+};
+
+#endif // PROBE_H

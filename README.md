@@ -1,0 +1,228 @@
+# gdb-server-esp32
+
+把 ESP32-S3 做成 ARM Cortex-M 的调试器，通过 SWD 连接目标芯片：
+
+- **无线**：在 Wi-Fi 上直接提供 **GDB server** 和 **SEGGER RTT** 端口。电脑端只需要 `arm-none-eabi-gdb` 和 `nc`，不用装 OpenOCD、pyOCD 或任何 USB 驱动
+- **有线**：原生 USB 口是一个 **CMSIS-DAP v2** 探针，OpenOCD、pyOCD、probe-rs、Keil 都能直接用，支持的芯片范围由这些工具决定
+
+## 功能
+
+- SWD：GPIO 模拟时序，时钟可调（默认 2 MHz，ESP32-S3 实测最高约 4.3 MHz）；GPIO 驱动强度可调（默认偏弱，避免杜邦线上的振铃）；支持 JTAG→SWD 切换和 dormant 唤醒（SWJ-DP v2）；可选 NRST 硬件复位，没接时自动改用 SYSRESETREQ
+- 调试：所有 Cortex-M（M0 / M0+ / M3 / M4 / M7 / M23 / M33 / M55…）通用。支持暂停 / 继续 / 单步、寄存器（含 FPU 的 d0–d15、fpscr，以及 msp / psp / primask / basepri / faultmask / control）、内存读写、FPB 硬件断点、RAM 中的软件断点（BKPT）、DWT 观察点（watch / rwatch / awatch）
+- 烧录：GDB `load` 通过 `vFlash` 命令写入 Flash，写完逐块读回校验。目前带 **STM32F0 / F1 / F3** 的驱动（及兼容芯片，包括用 Cortex-M0+ 内核、自报 F0 型号的兼容 F072）；其他芯片可以调试，但不能 `load`
+- RTT：TCP 端口 19021（和 J-Link 的 RTT telnet 端口相同）转发通道 0，双向收发。目标运行中也能用，可以和 GDB 同时使用；目标复位或换固件后自动重新查找控制块。管理后台「RTT」页也能直接查看输出
+- USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标
+- 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP；新连接会替换掉断线后残留的旧连接
+- Wi-Fi：保存多个 SSID，没有配置或连接超时就自动开启配网热点
+- 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟和 RTT 搜索范围，管理 Wi-Fi，升级本设备固件（OTA），查看运行日志和 RTT 输出
+- BOOT 按键：长按进入 Wi-Fi 配网
+
+## 目录结构
+
+```
+gdb-server-esp32/
+├── CMakeLists.txt
+├── sdkconfig.defaults[.esp32|.esp32s3|.esp32c3|.esp32c6]
+├── partitions/            # 4m / 8m / 16m 分区表（双 OTA 分区），默认 4m
+└── main/
+    ├── main.cc            # NVS 初始化，启动 Application
+    ├── application.cc/h   # 主事件循环、Schedule()、模块组装、mDNS
+    ├── settings.cc/h      # NVS 封装
+    ├── encoding.cc/h      # Base64（管理后台登录）、十六进制编解码（GDB 协议）
+    ├── text_ring.cc/h     # 文本环形缓冲区，管理后台按位置增量读取（日志、RTT 输出共用）
+    ├── log_buffer.cc/h    # 日志缓存（管理后台查看）
+    ├── Kconfig.projbuild  # menuconfig 配置项
+    ├── idf_component.yml  # 依赖：espressif/button、espressif/cjson、espressif/mdns、espressif/esp_tinyusb
+    ├── debug/
+    │   ├── swd.*          # SWD 线协议：GPIO 时序、请求 / 应答 / 数据、线复位、JTAG→SWD
+    │   ├── dap.*          # ADIv5 调试端口：DP / AP 寄存器、上电、MEM-AP 内存读写（自增、1KB 边界、字节 / 半字）
+    │   ├── cortex_m.*     # Cortex-M 内核：DHCSR 运行控制、DCRSR 寄存器、FPB 断点、DWT 观察点
+    │   ├── flash_driver.h # Flash 驱动接口
+    │   ├── stm32_flash.*  # STM32F0 / F1 / F3 Flash 驱动（按 DBGMCU_IDCODE 识别型号和容量）
+    │   └── probe.*        # 调试器：连接 / 重连目标、复位、共享锁、给管理后台的状态
+    ├── gdb/
+    │   ├── gdb_connection.* # GDB 远程协议的数据包收发：校验和、+/- 应答、no-ack 模式、Ctrl-C、转义
+    │   └── gdb_server.*   # GDB 命令：寄存器、内存、断点、继续 / 单步、target.xml、memory-map、vFlash、monitor
+    ├── rtt/
+    │   └── rtt_server.*   # RTT：查找控制块、轮询上行缓冲区、写入下行缓冲区、缓存上行输出给管理后台
+    ├── usb/
+    │   ├── cmsis_dap.*    # CMSIS-DAP 命令处理（与传输方式无关）
+    │   └── usb_dap.*      # TinyUSB：USB 描述符、MS OS 2.0、收发包任务
+    ├── network/
+    │   ├── wifi_service.* # Wi-Fi 连接（扫描 → 连接最强的已保存 Wi-Fi → 重试）+ 配网模式切换
+    │   ├── wifi_store.*   # 已保存的 Wi-Fi（NVS namespace `wifi`）
+    │   ├── config_portal.* # 配网热点的网页（config_portal.html）+ 强制门户跳转
+    │   └── dns_server.*   # 配网热点的 DNS，所有域名都解析到 192.168.4.1
+    ├── web/
+    │   ├── web_server.*   # 管理后台 HTTP 服务 + OTA
+    │   ├── http_utils.*   # JSON 请求 / 响应工具（管理后台与配网页面共用）
+    │   └── admin.html     # 管理后台页面（编译时嵌入固件）
+    └── peripherals/
+        └── button.*       # 按键封装
+```
+
+## 接线
+
+| ESP32-S3 | 目标板 | 说明 |
+|---|---|---|
+| GPIO4 | SWCLK | |
+| GPIO5 | SWDIO | 内部已上拉 |
+| GPIO6 | NRST | 可选，开漏输出。复位后检查 DHCSR.S_RESET_ST，NRST 没接或没起作用时自动改用 AIRCR.SYSRESETREQ |
+| GND | GND | **必须共地** |
+
+引脚和驱动强度可在 `menuconfig > GDB Server Configuration > SWD` 中修改。
+
+> **驱动强度**：ESP32 默认的 GPIO 驱动（约 20 mA）边沿很陡，在杜邦线上会振铃，有的目标会把振铃当成额外的 SWCLK 边沿而失去同步（表现为校验错、无应答，目标运行时更明显）。实测一颗兼容 STM32F072：驱动强度 2 时 2~15% 的传输出错，3 时全部出错，0 和 1 在所有时钟下都没有错误。所以默认用 1（约 10 mA），连线很长或频繁出错时再试 0。
+
+两边都是 3.3V 电平，可以直接相连；1.8V 的目标需要加电平转换。ESP32 和目标板分别供电时，先给目标上电，或者用 `monitor connect` 重新连接。
+
+## 编译烧录
+
+需要 ESP-IDF v5.4 及以上。已在 ESP-IDF v6.1 + ESP32-S3（16 MB Flash，8 MB PSRAM）上实测，目标是一颗兼容 STM32F072 的芯片（Cortex-M0+，DEV_ID 0x448），见文末[实测](#实测)。
+
+```bash
+idf.py set-target esp32s3
+idf.py menuconfig              # 可选：GDB Server Configuration
+idf.py -p /dev/cu.usbmodemXXXX flash monitor
+```
+
+> 修改 `sdkconfig.defaults` 后需要删除 `sdkconfig` 或重新 `set-target` 才会生效。
+
+默认按 4MB Flash 配置（`partitions/4m.csv`：两个约 2MB 的 OTA 分区），固件约 1.2MB。
+
+> 启用 USB CMSIS-DAP 后，原生 USB 口由 TinyUSB 接管，不再是 USB-Serial-JTAG，所以要通过开发板的 **UART 口**（CH343 / CP2102 等）烧录和看日志。只有原生 USB 口的板子：按住 BOOT 再复位进入下载模式后烧录，或者在 menuconfig 中关闭 `USB CMSIS-DAP`。
+
+## 使用
+
+1. **配网**：首次启动设备会开启热点 `GDB-XXXXXX`（XXXXXX 为 MAC 地址后 3 字节）。手机连上后打开 `http://192.168.4.1` 配置 Wi-Fi。之后长按 BOOT 键可以重新配网。
+2. **找到设备**：串口日志或管理后台会显示主机名，例如 `gdb-a1b2c3.local`。下文都用这个名字，mDNS 不可用时换成 IP 地址。
+3. **GDB 调试**：
+
+```bash
+arm-none-eabi-gdb build/firmware.elf
+(gdb) target extended-remote gdb-a1b2c3.local:3333
+(gdb) monitor reset halt
+(gdb) load
+(gdb) break main
+(gdb) continue
+```
+
+   GDB 连接时会暂停目标；断开或 `detach` 时会清除断点、观察点，让目标继续运行。
+
+4. **只烧录不调试**：
+
+```bash
+arm-none-eabi-gdb -batch -ex "target extended-remote gdb-a1b2c3.local:3333" \
+  -ex "monitor reset halt" -ex load -ex "monitor reset" build/firmware.elf
+```
+
+5. **RTT 日志**：
+
+```bash
+nc gdb-a1b2c3.local 19021
+```
+
+   收到的是上行通道 0 的输出，键入的内容写入下行通道 0。默认在 `0x20000000` 起 64KB 内查找控制块，RAM 不在这里时用 `monitor rtt <起始地址> <长度>` 或管理后台修改（重启后恢复 menuconfig 的默认值）。
+
+   只看输出的话，也可以打开管理后台的「RTT」页：停留在这一页时 ESP32 会读取目标（不需要 `nc`），离开约 15 秒后停止。收到的输出缓存在 ESP32 内存中（有 PSRAM 时 32KB，否则 4KB），可以下载。
+
+6. **VS Code（Cortex-Debug）**：
+
+```json
+{
+    "type": "cortex-debug",
+    "request": "launch",
+    "name": "ESP32 GDB server",
+    "servertype": "external",
+    "gdbTarget": "gdb-a1b2c3.local:3333",
+    "executable": "build/firmware.elf",
+    "overrideLaunchCommands": ["monitor reset halt", "load"],
+    "overrideRestartCommands": ["monitor reset halt"]
+}
+```
+
+### USB CMSIS-DAP
+
+把开发板的原生 USB 口（ESP32-S3 为 GPIO19 / GPIO20）接到电脑，会识别为 `GDB-XXXXXX CMSIS-DAP`：
+
+```bash
+# OpenOCD
+openocd -f interface/cmsis-dap.cfg -c "adapter speed 2000" -f target/stm32f0x.cfg
+# pyOCD
+pyocd list
+pyocd flash -t stm32f072rb firmware.hex
+# probe-rs
+probe-rs run --chip STM32F072RBTx firmware.elf
+```
+
+- 只支持 SWD（没有 JTAG、SWO、串口桥）
+- USB 主机发出连接以外的命令后，GDB 和 RTT 会暂停访问目标，直到主机执行 `DAP_Disconnect`，或者 3 秒没有新命令。之后 GDB 和 RTT 会重新连接目标
+- 默认 VID / PID 为 `0x303A:0x4010`（Espressif VID 下 TinyUSB 的测试 PID），开发用没问题；做成产品时，到 Espressif 免费申请一个 PID，在 menuconfig 中修改
+
+### monitor 命令
+
+| 命令 | 作用 |
+|---|---|
+| `monitor reset [halt\|run]` | 复位目标，`halt` 停在复位向量（有 NRST 时拉低 NRST，否则用 SYSRESETREQ） |
+| `monitor halt` | 暂停内核 |
+| `monitor speed [kHz]` | 查看 / 设置 SWD 时钟，保存到 NVS；`0` 为尽可能快 |
+| `monitor info` | IDCODE、内核、断点 / 观察点数量、Flash 驱动 |
+| `monitor connect` | 重新连接目标（例如目标重新上电后） |
+| `monitor rtt [start size]` | 查看 / 设置 RTT 控制块搜索范围 |
+
+> `monitor reset` 后 GDB 不知道寄存器已经变了，显示的可能还是旧值；`continue` 一次或执行 `flushregs` 即可。
+
+### 端口
+
+| 端口 | 用途 |
+|---|---|
+| 3333 | GDB server（和 OpenOCD 默认端口相同） |
+| 19021 | RTT 通道 0 |
+| 80 | 管理后台 |
+
+端口可在 menuconfig 中修改。GDB 和 RTT 都只接受一个客户端，新连接会替换旧连接（例如 Wi-Fi 断线后残留的旧连接）。
+
+### 烧录速度
+
+STM32 是半字编程：连续写入一整块，每个半字之间留 50 µs 的 SWD 空闲时钟（原版 STM32 编程时会让总线等待，有的兼容芯片不会，写得太快会被丢掉），写完读回校验，个别没写进去的半字再逐个补写。日志里会打印 `Flash done: N bytes in X ms (Y KB/s)`。
+
+实测 48 KB 应用：Wi-Fi GDB `load` 约 4.5 s（约 11 KB/s，含擦除和校验）；USB 上 OpenOCD（用 RAM 里的烧录算法）约 1 s。
+
+OpenOCD 连兼容芯片时，DPIDR 可能和原版不同（例如 0x0BC11477），先覆盖期望值：
+
+```bash
+openocd -f interface/cmsis-dap.cfg -c "transport select swd" -c "set CPUTAPID 0x0bc11477" \
+  -f target/stm32f0x.cfg -c "adapter speed 4000" -c "program firmware.hex verify reset exit"
+```
+
+## 常见问题
+
+- **`目标无响应`**：检查 GND 是否共地、SWDIO / SWCLK 是否接反、目标是否上电。导线较长或用杜邦线时，把 SWD 时钟调到 500 kHz 试试。
+- **偶发校验错 / 无应答，目标暂停时就好了**：多半是 SWCLK 振铃，把 `SWD_DRIVE_STRENGTH` 调到 0（见[接线](#接线)）。
+- **能连上但 `load` 报错**：先用 `monitor info` 看 Flash 一行，显示「no driver」表示这个芯片还没有 Flash 驱动。管理后台「系统」页的日志里出现「Write protected」，表示选项字节开了写保护。目标开了读保护（RDP）时，内存读写都会失败。
+- **RTT 一直找不到控制块**：确认固件已经调用过 `SEGGER_RTT_Init()` 或打印过日志，并用 `monitor rtt` 把搜索范围设到目标 RAM 上。
+- **目标进入低功耗后连接断开**：STOP / STANDBY 模式会关闭调试端口。调试期间可以在固件里打开 `DBGMCU_CR` 的 DBG_STOP / DBG_STANDBY 位。
+- **用 USB 线给 ESP32 供电，又用 USB 线给目标供电**：两边的地会通过电脑连通，一般没问题；目标是电机驱动等噪声大的板子时，建议 ESP32 单独用电池或充电宝供电，靠 Wi-Fi 实现隔离。
+
+## 限制和后续
+
+- Flash 驱动目前只有 STM32F0 / F1 / F3（XL 容量的 F1 只支持第一个 Bank）。其他芯片可以按 `FlashDriver` 接口添加，也可以以后实现 CMSIS-Pack 的 FLM 烧录算法加载器，做到通用
+- 只支持 AP 0（单核 Cortex-M）；ADIv6、SWD multidrop（如 RP2040）、多核芯片暂不支持
+- ARMv8-M 的观察点只支持 1 / 2 / 4 字节
+- 不支持 semihosting
+- 只在有 RTT 客户端连接或打开管理后台「RTT」页时才读取 RTT，其余时间目标的输出留在目标自己的缓冲区里（满了按目标的 RTT 模式丢弃或阻塞）
+- USB 是全速（12 Mbps）、64 字节包，单条命令往返约 0.2 ms；还没有实现 DAP_QueueCommands 和 SWO
+
+## 实测
+
+ESP32-S3 + 兼容 STM32F072（Cortex-M0+，CPUID 0x410CC601，DPIDR 0x0BC11477，DEV_ID 0x448），目标板跑 bootloader（0x08000000）+ 应用（0x08005000），NRST 未接：
+
+| 项目 | 结果 |
+|---|---|
+| Wi-Fi GDB | 连接即暂停；寄存器（含 msp/psp/primask/control）、内存读写、非法地址报错后链路不断；`load` + `compare-sections` 全部一致；`monitor reset halt` 停在 bootloader 复位入口；`break main`、next/step/stepi/finish；`watch`/`awatch`（2 个 DWT）、4 个硬件断点，超出时报错；Ctrl-C 中断；detach 后目标继续运行 |
+| Wi-Fi RTT | 控制块自动找到；上行日志实时到达；下行命令（Atom_motor 的 `0510`）有应答；目标自己复位后启动日志完整 |
+| 管理后台 | 连接 / 复位运行 / 复位暂停 / SWD 时钟 / RTT 范围 / 状态显示 |
+| USB CMSIS-DAP | pyOCD（halt / step / reset halt / 读写内存 / 整片读 85 KB/s）、OpenOCD（烧录 + 校验）；目标运行中各时钟下 2000 次读 0 错误 |
+| 互斥 | USB 主机使用期间 GDB 访问被拒绝、管理后台显示「USB CMSIS-DAP 正在使用」，USB 结束后 GDB、RTT 自动恢复 |
+| mDNS | 用主机名连接：解析约 5 ms，GDB 连接 < 1 s |
+

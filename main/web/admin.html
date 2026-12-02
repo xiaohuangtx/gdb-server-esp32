@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gdb-server-esp32 管理后台</title>
+<style>
+:root { --bg:#f4f5f7; --card:#fff; --text:#1f2329; --muted:#8a919f; --line:#e5e6eb; --primary:#3370ff; --danger:#f54a45; --ok:#34c724; }
+* { box-sizing:border-box; }
+body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); }
+header { background:#1f2329; color:#fff; padding:12px 20px; display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+header h1 { font-size:17px; margin:0; font-weight:600; }
+header .ver { color:#aab; font-size:12px; }
+nav { display:flex; gap:4px; background:var(--card); border-bottom:1px solid var(--line); padding:0 12px; overflow-x:auto; }
+nav a { padding:12px 14px; color:var(--muted); text-decoration:none; border-bottom:2px solid transparent; white-space:nowrap; cursor:pointer; }
+nav a.active { color:var(--primary); border-bottom-color:var(--primary); font-weight:600; }
+main { max-width:960px; margin:0 auto; padding:16px; }
+section { display:none; }
+section.active { display:block; }
+.card { background:var(--card); border-radius:8px; padding:16px 20px; margin-bottom:16px; box-shadow:0 1px 2px rgba(0,0,0,.04); }
+.card h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; gap:8px; }
+.card h2 .spacer { flex:1; }
+.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(200px,1fr)); gap:12px 24px; }
+.kv .k { color:var(--muted); font-size:12px; }
+.kv .v { font-size:15px; word-break:break-all; }
+.kv .v.bad { color:var(--danger); } .kv .v.good { color:#1a8a3a; }
+.group + .group { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
+.group h3 { margin:0 0 10px; font-size:13px; font-weight:600; color:var(--muted); }
+label { display:block; margin:12px 0 4px; color:var(--muted); font-size:13px; }
+input[type=text],input[type=password],input[type=number],input[type=url],textarea,select { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:6px; font-size:14px; font-family:inherit; background:#fff; }
+textarea { resize:vertical; font:13px/1.5 ui-monospace,Menlo,Consolas,monospace; }
+input:focus,textarea:focus,select:focus { outline:none; border-color:var(--primary); }
+.hint { color:var(--muted); font-size:12px; margin-top:4px; }
+button { padding:7px 16px; border-radius:6px; border:1px solid var(--line); background:#fff; cursor:pointer; font-size:14px; }
+button.primary { background:var(--primary); border-color:var(--primary); color:#fff; }
+button.danger { color:var(--danger); border-color:var(--danger); }
+button:disabled { opacity:.5; cursor:not-allowed; }
+.actions { margin-top:16px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.msg { font-size:13px; }
+.msg.ok { color:var(--ok); } .msg.err { color:var(--danger); }
+.badge { display:inline-block; padding:0 8px; border-radius:10px; font-size:12px; background:#eef3ff; color:var(--primary); }
+.badge.gray { background:#f0f1f5; color:var(--muted); }
+.badge.red { background:#fff0f0; color:var(--danger); }
+.log { margin:0; max-height:420px; overflow:auto; padding:10px; background:#f6f7fa; border-radius:6px; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; word-break:break-all; user-select:text; }
+.log .E { color:var(--danger); } .log .W { color:#c76a00; } .log .I { color:#1a8a3a; } .log .D, .log .V { color:var(--muted); }
+.empty { color:var(--muted); text-align:center; padding:32px 0; }
+.progress { height:8px; background:#eef0f4; border-radius:4px; overflow:hidden; margin-top:12px; display:none; }
+.progress div { height:100%; width:0; background:var(--primary); transition:width .2s; }
+.file { border:1px dashed var(--line); border-radius:8px; padding:20px; text-align:center; cursor:pointer; color:var(--muted); }
+.file:hover { border-color:var(--primary); }
+.file input { display:none; }
+.wifi { display:flex; align-items:center; gap:8px; flex-wrap:wrap; border-top:1px solid var(--line); padding:10px 0; }
+.wifi:first-of-type { border-top:none; }
+.wifi .name { font-weight:600; word-break:break-all; }
+.wifi .ops { margin-left:auto; display:flex; gap:8px; }
+.wifi .ops button { padding:4px 12px; font-size:13px; }
+.check { display:flex; align-items:center; gap:6px; margin-top:8px; color:var(--muted); font-size:13px; }
+header .live { margin-left:auto; color:#aab; font-size:12px; }
+header .live::before { content:''; display:inline-block; width:8px; height:8px; border-radius:50%; background:#667; margin-right:6px; }
+header .live.on::before { background:var(--ok); }
+code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-monospace,Menlo,Consolas,monospace; user-select:all; }
+.usage { margin:0; padding:10px; background:#f6f7fa; border-radius:6px; font:12px/1.7 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; word-break:break-all; user-select:text; }
+.state { display:inline-block; width:8px; height:8px; border-radius:50%; background:#c9cdd4; margin-right:6px; vertical-align:middle; }
+.state.on { background:var(--ok); } .state.warn { background:#ff9f0a; } .state.bad { background:var(--danger); }
+</style>
+</head>
+<body>
+<header><h1 id="devname">gdb-server-esp32</h1><span class="ver" id="hdrver"></span><span class="live" id="live"></span></header>
+<nav>
+  <a data-tab="overview" class="active">概览</a>
+  <a data-tab="rtt">RTT</a>
+  <a data-tab="settings">设置</a>
+  <a data-tab="wifi">Wi-Fi</a>
+  <a data-tab="ota">固件升级</a>
+  <a data-tab="system">系统</a>
+</nav>
+<main>
+
+<section id="overview" class="active">
+  <div class="card">
+    <h2>调试目标 <span id="tstate"></span><span class="spacer"></span>
+      <button id="tconnect">重新连接</button><button id="treset">复位运行</button><button id="tresethalt">复位并暂停</button></h2>
+    <div class="grid" id="target"></div>
+    <div class="actions" style="margin-top:8px"><span class="msg" id="tmsg"></span></div>
+  </div>
+  <div class="card"><h2>GDB 与 RTT</h2><div class="grid" id="servers"></div></div>
+  <div class="card">
+    <h2>使用方法</h2>
+    <pre class="usage" id="usage"></pre>
+  </div>
+  <div class="card"><h2>设备</h2><div class="grid" id="dev"></div></div>
+  <div class="card"><h2>网络与内存</h2><div class="grid" id="net"></div></div>
+</section>
+
+<section id="rtt">
+  <div class="card">
+    <h2>RTT 输出 <span id="rttstate"></span><span class="spacer"></span>
+      <button id="rclear">清屏</button><button id="rrefresh">刷新</button><button id="rdownload">下载</button></h2>
+    <pre class="log" id="rttlog"></pre>
+    <div class="hint">目标 RTT 上行通道 0 的输出。打开本页时设备会读取目标（不需要 RTT 客户端），离开本页约 15 秒后停止；有 RTT 客户端连接时收到的也会显示在这里。保存在内存中，本设备重启后清空。</div>
+  </div>
+</section>
+
+<section id="settings">
+  <div class="card">
+    <h2>SWD</h2>
+    <div class="grid" id="pins"></div>
+    <label>SWD 时钟（kHz）</label><input type="number" id="clock" min="0" max="20000" step="100">
+    <div class="hint">0 表示尽可能快。连接不稳定（导线长、杜邦线）时调低，例如 500。也可以在 GDB 里用 <code>monitor speed 1000</code> 修改。</div>
+    <div class="actions"><button class="primary" id="clocksave">保存</button><span class="msg" id="clockmsg"></span></div>
+  </div>
+  <div class="card">
+    <h2>RTT</h2>
+    <label>控制块搜索起始地址</label><input type="text" id="rttstart" placeholder="0x20000000" autocomplete="off">
+    <label>搜索长度（字节）</label><input type="text" id="rttsize" placeholder="0x10000" autocomplete="off">
+    <div class="hint">在这段 RAM 里查找 "SEGGER RTT" 控制块，一般设为目标芯片的 RAM 范围。只在有 RTT 客户端连接或打开「RTT」页时才会读取目标。</div>
+    <div class="actions"><button class="primary" id="rttsave">保存</button><span class="msg" id="rttmsg"></span></div>
+  </div>
+  <div class="card">
+    <h2>管理密码 <span class="badge" id="pwstate"></span></h2>
+    <div class="hint">设置后访问本页面需要登录，用户名为 admin。</div>
+    <label>新密码</label><input type="password" id="pw1" maxlength="64" autocomplete="new-password">
+    <label>确认新密码</label><input type="password" id="pw2" maxlength="64" autocomplete="new-password">
+    <div class="actions"><button class="primary" id="pwsave">设置密码</button><button class="danger" id="pwclear">取消密码</button><span class="msg" id="pwmsg"></span></div>
+  </div>
+</section>
+
+<section id="wifi">
+  <div class="card">
+    <h2>已保存的 Wi-Fi <span class="badge gray" id="wcount"></span><span class="spacer"></span><button id="wrefresh">刷新</button></h2>
+    <div id="wlist"><div class="empty">加载中…</div></div>
+    <div class="hint">设备会自动连接信号最强的已保存 Wi-Fi。修改不影响当前连接，在下次重新扫描连接或重启后生效（短暂断线时会先重试当前网络）。</div>
+  </div>
+  <div class="card">
+    <h2 id="wformtitle">添加 Wi-Fi</h2>
+    <label>Wi-Fi 名称（SSID）</label>
+    <input type="text" id="wssid" maxlength="32" autocomplete="off">
+    <label>密码</label>
+    <input type="password" id="wpass" maxlength="64" autocomplete="new-password">
+    <div class="hint" id="wpasshint">开放网络留空。</div>
+    <label class="check"><input type="checkbox" id="wshow"> 显示密码</label>
+    <div class="actions"><button class="primary" id="wsave">添加</button><button id="wcancel" style="display:none">取消</button><span class="msg" id="wmsg"></span></div>
+  </div>
+</section>
+
+<section id="ota">
+  <div class="card">
+    <h2>固件升级</h2>
+    <div class="grid" id="otainfo"></div>
+    <label class="file" id="drop" style="margin-top:16px">
+      <input type="file" id="fw" accept=".bin">
+      <span id="fwname">点击选择固件文件（build/gdb-server-esp32.bin）</span>
+    </label>
+    <div class="progress" id="prog"><div></div></div>
+    <div class="actions"><button class="primary" id="upload" disabled>开始升级</button><span class="msg" id="otamsg"></span></div>
+    <div class="hint">升级的是本设备（ESP32）的固件，不是调试目标的。升级完成后设备自动重启；新固件连上 Wi-Fi 后才会被确认，若新固件启动失败会自动回滚到当前版本。</div>
+  </div>
+</section>
+
+<section id="system">
+  <div class="card">
+    <h2>运行日志<span class="spacer"></span><button id="lrefresh">刷新</button><button id="ldownload">下载</button></h2>
+    <pre class="log" id="logs"></pre>
+    <div class="hint">设备上最近的日志（保存在内存中，重启后清空），排查问题时不用接串口。</div>
+  </div>
+  <div class="card">
+    <h2>系统操作</h2>
+    <div class="actions">
+      <button id="reboot">重启设备</button>
+      <button class="danger" id="wificfg">重新配网</button>
+      <span class="msg" id="sysmsg"></span>
+    </div>
+    <div class="hint">重新配网会断开当前 Wi-Fi 并开启配网热点，本页面将无法访问。</div>
+  </div>
+</section>
+
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let status = null, timer = null, currentTab = null;
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, opts);
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  return data;
+}
+function postJson(path, body) {
+  return api(path, { method:'POST', headers:{'Content-Type':'application/json'}, body: body ? JSON.stringify(body) : '' });
+}
+// One request at a time, plus one more for whatever came meanwhile.
+// load.started is when the last request went out, for the polling in switchTab.
+function single(fn) {
+  let running = false, again = false;
+  const load = async () => {
+    if (running) { again = true; return; }
+    running = true;
+    load.started = Date.now();
+    try { await fn(); } finally {
+      running = false;
+      if (again) { again = false; load(); }
+    }
+  };
+  load.started = 0;
+  return load;
+}
+function show(id, text, ok) { const e = $(id); e.textContent = text; e.className = 'msg ' + (ok ? 'ok' : 'err'); }
+function kv(items) {
+  return items.map(([k, v]) => `<div class="kv"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`).join('');
+}
+function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+function kb(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.round(n / 1024) + ' KB'; }
+function bytes(n) { return n >= 1024 ? kb(n) : n + ' B'; }
+function hex(n, digits = 8) { return '0x' + (n >>> 0).toString(16).padStart(digits, '0'); }
+function duration(s) {
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return (d ? d + ' 天 ' : '') + (d || h ? h + ' 小时 ' : '') + m + ' 分钟';
+}
+function rssi(v) { return v ? v + ' dBm' + (v > -60 ? '（强）' : v > -75 ? '（中）' : '（弱）') : '-'; }
+function gpio(n) { return n >= 0 ? 'GPIO' + n : '未使用'; }
+
+// What each tab shows: [load, device signal that it changed, polling interval
+// in ms without the WebSocket]. While the WebSocket is open the signals
+// trigger the loads, and polling every LIVE_POLL_MS only keeps what changes
+// with time current (uptime, memory, Wi-Fi signal, RTT counters).
+const LIVE_POLL_MS = 5000;
+function tabLoads(name) {
+  return { overview: [[loadStatus, 'status', 3000]], ota: [[loadStatus, 'status', 10000]],
+           rtt: [[rttLog.load, 'rtt', 1000], [loadStatus, 'status', 3000]],
+           system: [[sysLog.load, 'logs', 3000]] }[name] || [];
+}
+function switchTab(name) {
+  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('active', a.dataset.tab === name));
+  document.querySelectorAll('section').forEach(s => s.classList.toggle('active', s.id === name));
+  clearInterval(timer);
+  currentTab = name;
+  if (name === 'system') sysLog.follow = true;
+  if (name === 'rtt') rttLog.follow = true;
+  if (name === 'settings') loadConfig();
+  if (name === 'wifi') loadWifi();
+  const loads = tabLoads(name);
+  loads.forEach(([load]) => load());
+  if (loads.length) {
+    timer = setInterval(() => {
+      for (const [load, , ms] of loads) {
+        if (Date.now() - load.started >= (eventsOpen() ? LIVE_POLL_MS : ms)) load();
+      }
+    }, 1000);
+  }
+}
+document.querySelectorAll('nav a').forEach(a => a.onclick = () => switchTab(a.dataset.tab));
+
+const STATE = { running:['运行中', 'on'], halted:['已暂停', 'warn'], sleeping:['睡眠', 'on'], lockup:['锁死（Lockup）', 'bad'], unknown:['未知', ''] };
+const RESET = { power_on:'上电', software:'软件重启', panic:'崩溃', interrupt_watchdog:'中断看门狗', task_watchdog:'任务看门狗',
+  watchdog:'看门狗', brownout:'电压过低', deep_sleep:'深度睡眠唤醒', external:'外部复位', other:'其他' };
+function dot(cls, text) { return `<span class="state ${cls}"></span>${esc(text)}`; }
+
+const loadStatus = single(async () => {
+  try { status = await api('/api/status'); } catch (e) { return; }
+  const s = status, t = s.target, g = s.gdb, r = s.rtt;
+  $('hdrver').textContent = 'v' + s.version;
+  $('devname').textContent = s.device; document.title = s.device + ' 管理后台';
+
+  if (t.attached) {
+    const [text, cls] = STATE[t.state] || STATE.unknown;
+    $('tstate').innerHTML = `<span class="badge${cls === 'bad' ? ' red' : ''}">${dot(cls, text)}</span>`;
+  } else if (t.external) {
+    $('tstate').innerHTML = '<span class="badge">USB CMSIS-DAP 使用中</span>';
+  } else {
+    $('tstate').innerHTML = '<span class="badge gray">未连接</span>';
+  }
+  const target = [['IDCODE', t.attached ? hex(t.idcode) : '-'], ['内核', t.core || '-'],
+    ['Flash', t.flash ? `${t.flash}，${kb(t.flash_size)}` : (t.attached ? '无烧录驱动（不能 load）' : '-')],
+    ['SWD', `SWCLK ${gpio(s.swd.swclk)}，SWDIO ${gpio(s.swd.swdio)}，NRST ${gpio(s.swd.nrst)}，${s.swd.clock_khz ? s.swd.clock_khz + ' kHz' : '最快'}`]];
+  if (!t.attached && t.error) target.push(['状态', t.error]);
+  $('target').innerHTML = kv(target);
+  $('tconnect').textContent = t.attached ? '重新连接' : '连接';
+
+  $('servers').innerHTML = kv([
+    ['GDB（端口 ' + g.port + '）', g.connected ? `${g.client} 已连接，目标${g.running ? '运行中' : '已暂停'}` : '未连接'],
+    ['RTT（端口 ' + r.port + '）', r.connected ? r.client + ' 已连接' : '未连接'],
+    ['RTT 控制块', !r.active ? '有客户端连接或打开「RTT」页时查找' : r.found ? `${hex(r.address)}（上行 ${bytes(r.up_size)}，下行 ${bytes(r.down_size)}）`
+      : `在 ${hex(r.search_start)} 起 ${bytes(r.search_size)} 内查找中…`],
+    ['RTT 收发', r.active ? `收 ${bytes(r.up_bytes)}，发 ${bytes(r.down_bytes)}` : '-'],
+    ['USB CMSIS-DAP', !s.usb.enabled ? '本芯片不支持' : !s.usb.mounted ? '未连接电脑' :
+      s.usb.connected ? `主机使用中（${s.usb.packets} 个包）` : '已连接电脑，空闲']]);
+  $('rttstate').innerHTML = t.external ? '<span class="badge gray">USB CMSIS-DAP 使用中</span>' :
+    !t.attached ? '<span class="badge gray">目标未连接</span>' : !r.active ? '<span class="badge gray">未读取</span>' :
+    r.found ? `<span class="badge">控制块 ${hex(r.address)}</span>` : '<span class="badge gray">查找控制块…</span>';
+
+  const host = s.hostname, ip = s.wifi.ip;
+  $('usage').textContent =
+`# GDB（arm-none-eabi-gdb firmware.elf）
+target extended-remote ${host}:${g.port}
+monitor reset halt
+load
+continue
+
+# 只烧录
+arm-none-eabi-gdb -batch -ex "target extended-remote ${host}:${g.port}" \\
+  -ex "monitor reset halt" -ex load -ex "monitor reset" firmware.elf
+
+# RTT 日志（通道 0，输入的内容发到下行缓冲区；只看输出也可以打开「RTT」页）
+nc ${host} ${r.port}
+` + (s.usb.enabled ? `
+# USB CMSIS-DAP（接开发板的原生 USB 口）
+openocd -f interface/cmsis-dap.cfg -f target/stm32f0x.cfg
+pyocd commander
+` : '') + (ip ? `\n# mDNS 不可用时改用 IP：${ip}` : '');
+
+  $('dev').innerHTML = kv([['固件版本', s.version], ['编译时间', s.build_time], ['ESP-IDF', s.idf_version],
+    ['芯片', s.chip], ['MAC', s.mac], ['运行时间', duration(s.uptime)], ['上次重启原因', RESET[s.reset_reason] || s.reset_reason]]);
+  const net = [['主机名', s.hostname], ['Wi-Fi', s.wifi.ssid || '-'], ['IP 地址', s.wifi.ip || '-'], ['信号', rssi(s.wifi.rssi)],
+    ['内部 RAM 可用', kb(s.heap.internal_free) + ' / ' + kb(s.heap.internal_total)], ['内部 RAM 最低', kb(s.heap.internal_min)]];
+  if (s.heap.psram_total) net.push(['PSRAM 可用', kb(s.heap.psram_free) + ' / ' + kb(s.heap.psram_total)]);
+  $('net').innerHTML = kv(net);
+  $('otainfo').innerHTML = kv([['当前版本', s.version], ['当前分区', s.ota.running], ['写入分区', s.ota.next || '无'],
+    ['最大固件大小', kb(s.ota.max_size)]]);
+});
+
+async function targetAction(path, body, button, done) {
+  button.disabled = true;
+  try { await postJson(path, body); show('tmsg', done, true); }
+  catch (e) { show('tmsg', e.message); }
+  button.disabled = false;
+  loadStatus();
+}
+$('tconnect').onclick = () => targetAction('/api/target/connect', null, $('tconnect'), '已连接');
+$('treset').onclick = () => targetAction('/api/target/reset', { halt:false }, $('treset'), '已复位，目标运行中');
+$('tresethalt').onclick = () => targetAction('/api/target/reset', { halt:true }, $('tresethalt'), '已复位并暂停在复位向量');
+
+async function loadConfig() {
+  let c;
+  try { c = await api('/api/config'); } catch (e) { return; }
+  $('clock').value = c.swd_clock_khz;
+  $('rttstart').value = hex(c.rtt_search_start);
+  $('rttsize').value = '0x' + c.rtt_search_size.toString(16);
+  $('pwstate').textContent = c.has_password ? '已设置' : '未设置';
+  $('pwstate').className = 'badge' + (c.has_password ? '' : ' gray');
+  const s = status;
+  if (s) $('pins').innerHTML = kv([['SWCLK', gpio(s.swd.swclk)], ['SWDIO', gpio(s.swd.swdio)], ['NRST', gpio(s.swd.nrst)]]);
+}
+$('clocksave').onclick = async () => {
+  const v = Number($('clock').value);
+  if (!Number.isInteger(v) || v < 0 || v > 20000) return show('clockmsg', '请输入 0 到 20000 之间的整数');
+  try { await postJson('/api/config', { swd_clock_khz: v }); show('clockmsg', '已保存', true); }
+  catch (e) { show('clockmsg', e.message); }
+};
+$('rttsave').onclick = async () => {
+  const start = Number($('rttstart').value.trim()), size = Number($('rttsize').value.trim());
+  if (!Number.isInteger(start) || !Number.isInteger(size) || size < 16) return show('rttmsg', '请输入数字，例如 0x20000000 和 0x10000');
+  try { await postJson('/api/config', { rtt_search_start: start, rtt_search_size: size }); show('rttmsg', '已保存，重启后恢复默认值', true); }
+  catch (e) { show('rttmsg', e.message); }
+};
+async function setPassword(pw) {
+  try {
+    await postJson('/api/config', { password: pw });
+    $('pw1').value = $('pw2').value = '';
+    show('pwmsg', pw ? '密码已设置，请使用 admin / 新密码重新登录' : '密码已取消', true);
+    if (pw) setTimeout(() => location.reload(), 1500); else loadConfig();
+  } catch (e) { show('pwmsg', e.message); }
+}
+$('pwsave').onclick = () => {
+  const p1 = $('pw1').value, p2 = $('pw2').value;
+  if (!p1) return show('pwmsg', '请输入新密码');
+  if (p1 !== p2) return show('pwmsg', '两次输入的密码不一致');
+  // The device counts UTF-8 bytes, maxlength counts characters
+  if (new TextEncoder().encode(p1).length > 64) return show('pwmsg', '密码最多 64 字节（一个汉字占 3 字节）');
+  setPassword(p1);
+};
+$('pwclear').onclick = () => { if (confirm('取消密码后任何人都能访问本页面，确定？')) setPassword(''); };
+
+// Text kept on the device (/api/logs, /api/rtt) shown in a <pre>. Each load
+// only fetches what is new since the last one.
+const LOG_KEEP = 65536;  // Characters kept on the page
+function logView(id, url, file, empty) {
+  const el = $(id);
+  // Position in the device buffer
+  let boot = '', next = 0;
+  // Bytes, so a character split between two responses is decoded whole
+  let decoder = new TextDecoder();
+  let shown = false;  // v.text is on the page
+  const v = { text:'', follow:true };
+  // Keep showing the newest lines, unless scrolled up to read older ones
+  el.onscroll = () => { v.follow = el.scrollTop + el.clientHeight >= el.scrollHeight - 8; };
+  v.render = () => {
+    // Same colors as idf.py monitor: by the level letter of "E (1234) tag: ..."
+    el.innerHTML = v.text ? v.text.split('\n').map(line => {
+      const m = /^([EWIDV]) \(\d+\)/.exec(line);
+      return m ? `<span class="${m[1]}">${esc(line)}</span>` : esc(line);
+    }).join('\n') : empty;
+    if (v.follow) el.scrollTop = el.scrollHeight;
+    shown = true;
+  };
+  v.load = single(async () => {
+    let text, reset;
+    try {
+      const r = await fetch(`${url}?boot=${boot}&since=${next}`, { cache:'no-store' });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const data = await r.arrayBuffer();
+      // Everything from the oldest line when rebooted or when we fell behind
+      reset = r.headers.get('X-Log-Reset') === '1';
+      boot = r.headers.get('X-Log-Boot') || '';
+      next = r.headers.get('X-Log-Next') || 0;
+      if (reset) decoder = new TextDecoder();
+      text = decoder.decode(data, { stream:true });
+    } catch (e) {
+      if (!v.text) { el.textContent = '读取失败：' + e.message; shown = false; }
+      return;
+    }
+    if (!reset && !text && shown) return;  // Nothing new: keep the page (and any selection) as it is
+    v.text = reset ? text : v.text + text;
+    if (v.text.length > LOG_KEEP) {
+      const cut = v.text.indexOf('\n', v.text.length - LOG_KEEP);
+      v.text = v.text.slice(cut < 0 ? v.text.length - LOG_KEEP : cut + 1);
+    }
+    v.render();
+  });
+  v.download = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([v.text], { type:'text/plain' }));
+    a.download = ($('devname').textContent || 'gdb-server') + '-' + file + '.txt';
+    a.click(); URL.revokeObjectURL(a.href);
+  };
+  // Only on the page: the next load continues after what was there
+  v.clear = () => { v.text = ''; v.follow = true; v.render(); };
+  return v;
+}
+const sysLog = logView('logs', '/api/logs', 'log', '（暂无日志）');
+$('lrefresh').onclick = sysLog.load;
+$('ldownload').onclick = sysLog.download;
+const rttLog = logView('rttlog', '/api/rtt', 'rtt', '（暂无输出）');
+$('rrefresh').onclick = rttLog.load;
+$('rdownload').onclick = rttLog.download;
+$('rclear').onclick = rttLog.clear;
+
+let wifiList = [], wifiConnected = '', wifiEditing = null;
+async function loadWifi() {
+  let data;
+  try { data = await api('/api/wifi'); } catch (e) { $('wlist').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  wifiList = data.items; wifiConnected = data.connected;
+  $('wcount').textContent = data.items.length + ' / ' + data.max;
+  if (!data.items.length) { $('wlist').innerHTML = '<div class="empty">没有已保存的 Wi-Fi</div>'; return; }
+  $('wlist').innerHTML = data.items.map((w, i) => {
+    const badges = [];
+    if (w.ssid === data.connected) badges.push('<span class="badge">当前连接</span>');
+    if (!w.has_password) badges.push('<span class="badge gray">开放网络</span>');
+    if (w.channel) badges.push(`<span class="badge gray">信道 ${w.channel}</span>`);
+    return `<div class="wifi"><span class="name">${esc(w.ssid)}</span>${badges.join('')}
+      <span class="ops"><button data-edit="${i}">编辑</button><button class="danger" data-del="${i}">删除</button></span></div>`;
+  }).join('');
+  $('wlist').querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editWifi(wifiList[b.dataset.edit]));
+  $('wlist').querySelectorAll('[data-del]').forEach(b => b.onclick = () => removeWifi(wifiList[b.dataset.del]));
+}
+function resetWifiForm() {
+  wifiEditing = null;
+  $('wformtitle').textContent = '添加 Wi-Fi';
+  $('wssid').value = $('wpass').value = '';
+  $('wpass').placeholder = '';
+  $('wpasshint').textContent = '开放网络留空。';
+  $('wsave').textContent = '添加';
+  $('wcancel').style.display = 'none';
+}
+function editWifi(w) {
+  wifiEditing = w.ssid;
+  $('wformtitle').textContent = '编辑 ' + w.ssid;
+  $('wssid').value = w.ssid;
+  $('wpass').value = '';
+  $('wpass').placeholder = '留空则不修改';
+  $('wpasshint').textContent = '留空则保留原密码。要改为开放网络，请删除后重新添加。';
+  $('wsave').textContent = '保存';
+  $('wcancel').style.display = '';
+  $('wmsg').textContent = '';
+  $('wssid').focus();
+}
+async function removeWifi(w) {
+  let warn = `确定删除 ${w.ssid}？`;
+  if (w.ssid === wifiConnected) warn += '\n这是当前连接的 Wi-Fi，删除后当前连接不受影响，重启后不会再连接。';
+  if (wifiList.length === 1) warn += '\n这是最后一个 Wi-Fi，删除后设备重启会进入配网模式。';
+  if (!confirm(warn)) return;
+  try {
+    await api('/api/wifi', { method:'DELETE', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ ssid: w.ssid }) });
+    if (wifiEditing === w.ssid) resetWifiForm();
+    show('wmsg', '已删除 ' + w.ssid, true);
+  } catch (e) { show('wmsg', e.message); }
+  loadWifi();
+}
+$('wsave').onclick = async () => {
+  const ssid = $('wssid').value, pass = $('wpass').value;
+  if (!ssid) return show('wmsg', '请输入 Wi-Fi 名称');
+  try {
+    if (wifiEditing === null) {
+      await postJson('/api/wifi', { ssid, password: pass });
+      show('wmsg', '已添加 ' + ssid, true);
+    } else {
+      const body = { ssid: wifiEditing, new_ssid: ssid };
+      if (pass) body.password = pass;
+      await api('/api/wifi', { method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+      show('wmsg', '已保存 ' + ssid, true);
+    }
+    resetWifiForm();
+  } catch (e) { show('wmsg', e.message); }
+  loadWifi();
+};
+$('wcancel').onclick = () => { resetWifiForm(); $('wmsg').textContent = ''; };
+$('wshow').onchange = () => { $('wpass').type = $('wshow').checked ? 'text' : 'password'; };
+$('wrefresh').onclick = loadWifi;
+
+let fwFile = null;
+$('fw').onchange = () => {
+  fwFile = $('fw').files[0] || null;
+  $('fwname').textContent = fwFile ? `${fwFile.name}（${kb(fwFile.size)}）` : '点击选择固件文件';
+  $('upload').disabled = !fwFile;
+  $('otamsg').textContent = '';
+  if (fwFile && status && fwFile.size > status.ota.max_size) show('otamsg', '文件超过 OTA 分区大小');
+};
+$('upload').onclick = () => {
+  if (!fwFile || !confirm(`确定使用 ${fwFile.name} 升级固件？`)) return;
+  clearInterval(timer);
+  const oldVersion = status && status.version, oldPartition = status && status.ota.running;
+  const bar = $('prog'), fill = bar.firstElementChild;
+  bar.style.display = 'block'; fill.style.width = '0';
+  $('upload').disabled = true; $('fw').disabled = true;
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/ota');
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+  xhr.upload.onprogress = e => {
+    if (!e.lengthComputable) return;
+    const p = Math.round(e.loaded * 100 / e.total);
+    fill.style.width = p + '%';
+    show('otamsg', p < 100 ? `上传中 ${p}%` : '校验固件…', true);
+  };
+  const fail = msg => { show('otamsg', msg); $('upload').disabled = false; $('fw').disabled = false; };
+  xhr.onload = () => {
+    let r = {};
+    try { r = JSON.parse(xhr.responseText); } catch (e) {}
+    if (xhr.status !== 200) return fail('升级失败：' + (r.error || 'HTTP ' + xhr.status));
+    // A proxy in between (e.g. frp) may answer 200 by itself without the request reaching the device
+    if (r.success !== true) return fail('升级失败：设备没有返回升级结果，请求可能被中间的代理拦截');
+    show('otamsg', '升级成功，设备正在重启…', true);
+    waitForReboot(oldVersion, oldPartition);
+  };
+  xhr.onerror = () => fail('上传失败，连接中断');
+  xhr.send(fwFile);
+};
+function waitForReboot(oldVersion, oldPartition) {
+  const start = Date.now();
+  const poll = async () => {
+    try {
+      const s = await api('/api/status');
+      if (s.uptime < (Date.now() - start) / 1000 + 5) {
+        // The bootloader goes back to the old partition when the new firmware fails to start
+        if (oldPartition && s.ota.running === oldPartition) {
+          show('otamsg', `新固件启动失败，已回滚到原来的固件（v${s.version}，${s.build_time}）`);
+        } else {
+          show('otamsg', `升级完成，当前版本 v${s.version}，编译时间 ${s.build_time}` + (oldVersion && s.version === oldVersion ? '（版本号未变化）' : ''), true);
+        }
+        $('fw').disabled = false;
+        return loadStatus();
+      }
+    } catch (e) {}
+    if (Date.now() - start > 90000) return show('otamsg', '等待设备重启超时，请稍后手动刷新页面');
+    setTimeout(poll, 2000);
+  };
+  setTimeout(poll, 3000);
+}
+
+$('reboot').onclick = async () => {
+  if (!confirm('确定重启设备？正在进行的调试会断开。')) return;
+  try { await postJson('/api/reboot'); show('sysmsg', '设备正在重启，稍后刷新页面', true); } catch (e) { show('sysmsg', e.message); }
+};
+$('wificfg').onclick = async () => {
+  if (!confirm('确定重新配网？设备会断开 Wi-Fi 并开启配网热点，本页面将无法访问。')) return;
+  try { await postJson('/api/wifi/config-mode'); show('sysmsg', '已进入配网模式，请连接设备热点并打开 http://192.168.4.1', true); }
+  catch (e) { show('sysmsg', e.message); }
+};
+
+// Live updates: the device only signals that something changed, the page
+// fetches the data itself. Without the WebSocket (e.g. blocked by a proxy, or
+// not connected yet) the tabs fall back to polling, see switchTab.
+let events = null, eventsRetry = 1000;
+function eventsOpen() { return events !== null && events.readyState === WebSocket.OPEN; }
+function setLive(on) {
+  $('live').className = 'live' + (on ? ' on' : '');
+  $('live').textContent = on ? '实时' : '定时刷新';
+  $('live').title = on ? '状态、日志和 RTT 输出会立即显示' : '实时连接已断开，正在重连；当前页面每隔几秒刷新';
+}
+// After the signal of that type, or everything when type is null
+function reloadChanged(type) {
+  const loads = new Set(tabLoads(currentTab).filter(([, t]) => type === null || t === type).map(([load]) => load));
+  loads.forEach(load => load());
+}
+function retryEvents() {
+  setTimeout(connectEvents, eventsRetry);
+  eventsRetry = Math.min(eventsRetry * 2, 30000);
+}
+// Browsers do not reliably send the login to a WebSocket and would ask for it
+// again, so the handshake carries a token fetched with the login instead
+async function connectEvents() {
+  let token;
+  try { token = (await api('/api/events/token', { cache:'no-store' })).token; }
+  catch (e) { retryEvents(); return; }
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host +
+    '/api/events?token=' + encodeURIComponent(token));
+  let ping = null;
+  events = ws;
+  ws.onopen = () => {
+    eventsRetry = 1000;
+    setLive(true);
+    // Keeps the device from closing the socket as idle when it runs out of sockets
+    ping = setInterval(() => ws.send('ping'), 20000);
+    reloadChanged(null);  // Whatever changed while disconnected
+  };
+  ws.onmessage = e => {
+    let m = {};
+    try { m = JSON.parse(e.data); } catch (err) {}
+    if (m.type) reloadChanged(m.type);
+  };
+  ws.onclose = () => {
+    clearInterval(ping);
+    events = null;
+    setLive(false);
+    retryEvents();
+  };
+}
+
+setLive(false);
+connectEvents();
+switchTab('overview');
+</script>
+</body>
+</html>

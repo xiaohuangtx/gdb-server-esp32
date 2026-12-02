@@ -1,0 +1,117 @@
+#ifndef RTT_SERVER_H
+#define RTT_SERVER_H
+
+#include "text_ring.h"
+
+#include <sdkconfig.h>
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+/**
+ * SEGGER RTT channel 0 on TCP (CONFIG_RTT_SERVER_PORT): what the target
+ * writes to up buffer 0 goes to the client, what the client sends goes to
+ * down buffer 0. Works while the target runs, and alongside GDB. Up buffer 0
+ * is also kept in RAM for the admin page (GetLog).
+ *
+ * The target is only touched while a client is connected or the admin page
+ * shows the RTT output (Watch): the RAM search range is scanned for the
+ * control block, which is then polled every CONFIG_RTT_POLL_INTERVAL_MS. If
+ * its ID disappears (target reset into other firmware) it is searched for
+ * again. One client at a time; a new connection replaces the current one.
+ */
+class RttServer {
+public:
+    static RttServer& GetInstance() {
+        static RttServer instance;
+        return instance;
+    }
+    RttServer(const RttServer&) = delete;
+    RttServer& operator=(const RttServer&) = delete;
+
+    void Start();
+    // Takes effect with the next search
+    void SetSearchRange(uint32_t start, uint32_t size);
+
+    // The admin page shows the RTT output: poll the target for a while even
+    // without a client. Call on every request of the page.
+    void Watch();
+    // Up buffer 0 output received so far (by a client or for the page)
+    TextRing& GetLog() { return log_; }
+    // Called in the RTT task whenever GetLog() has new output. Set before Start().
+    void SetOutputCallback(std::function<void()> callback) { output_callback_ = std::move(callback); }
+
+    struct Status {
+        bool active = false;     // The target is being polled (client or page)
+        bool connected = false;  // TCP client
+        std::string client;
+        bool found = false;
+        uint32_t address = 0;  // Control block
+        uint32_t up_size = 0;
+        uint32_t down_size = 0;
+        uint64_t up_bytes = 0;    // Target to client
+        uint64_t down_bytes = 0;  // Client to target
+        uint32_t search_start = 0;
+        uint32_t search_size = 0;
+    };
+    Status GetStatus();
+
+private:
+    // Up / down buffer descriptor in the control block
+    struct Channel {
+        uint32_t descriptor = 0;  // Address of the descriptor
+        uint32_t buffer = 0;
+        uint32_t size = 0;
+    };
+
+    RttServer() = default;
+
+    void Run();
+    // Polls the target while there is a client (fd >= 0) or the page watches
+    void Serve(int fd, std::string client);
+    void Connected(int fd, const std::string& client);
+    void Disconnected(int& fd);
+    bool IsWatched() const;
+    // Appends to log_, with a note when the control block is (found) again
+    void Log(const char* data, size_t length);
+
+    // Scans part of the search range per call, so the probe is not held for
+    // long; returns true once the control block is found
+    bool Search();
+    bool ReadControlBlock(uint32_t address);
+    // Whether the control block still has its ID
+    bool CheckControlBlock();
+    // Moves new data of up buffer 0 to "data". False on a target access error.
+    bool PollUp(std::string& data);
+    // Writes what fits of down_pending_ to down buffer 0
+    bool PollDown();
+    void Lost();
+
+    int listen_fd_ = -1;
+    std::atomic<int64_t> watch_until_us_ = 0;
+    TextRing log_;
+    std::function<void()> output_callback_;
+    bool log_line_start_ = true;  // The last byte in log_ ends a line
+
+    // Only used by the server task
+    uint32_t search_pos_ = 0;
+    int64_t next_search_us_ = 0;  // A whole pass found nothing: pause until then
+    bool found_ = false;
+    uint32_t address_ = 0;
+    uint32_t noted_address_ = 0;  // Of the last note in log_
+    Channel up_;
+    Channel down_;
+    std::vector<uint8_t> down_pending_;  // From the client, not written yet
+
+    std::mutex mutex_;  // Guards the fields below
+    uint32_t search_start_ = CONFIG_RTT_SEARCH_START;
+    uint32_t search_size_ = CONFIG_RTT_SEARCH_SIZE;
+    bool search_changed_ = false;
+    Status status_;
+};
+
+#endif // RTT_SERVER_H

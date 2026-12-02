@@ -1,0 +1,122 @@
+#ifndef WEB_SERVER_H
+#define WEB_SERVER_H
+
+#include <esp_http_server.h>
+#include <esp_timer.h>
+
+#include <cstddef>
+#include <cstdint>
+
+#include <string>
+#include <mutex>
+#include <atomic>
+
+/**
+ * Admin web page on port 80, served while the station is connected:
+ * device and target status, GDB / RTT connections, SWD clock, saved Wi-Fi
+ * networks, firmware upload (OTA), logs, RTT output, reboot.
+ *
+ * If an admin password is set (NVS namespace "web", key "password", falling
+ * back to CONFIG_WEB_ADMIN_PASSWORD), every request needs HTTP Basic auth
+ * with user "admin".
+ *
+ * The page keeps a WebSocket open on /api/events. It only carries change
+ * signals, the page then fetches the data itself over HTTP:
+ *   {"type": "status"}  something in /api/status changed, other than what
+ *                       changes with time (uptime, heap, RSSI, RTT counters)
+ *   {"type": "logs"}    new output for /api/logs
+ *   {"type": "rtt"}     new output for /api/rtt (RTT up buffer 0)
+ * Without the WebSocket the page polls the same endpoints instead.
+ * The handshake is authorized by a token from /api/events/token instead of
+ * Basic auth, which browsers do not reliably send on WebSockets.
+ *
+ * The provisioning hotspot runs its own server (ConfigPortal) on the same
+ * port, so this one must be stopped before entering Wi-Fi config mode.
+ */
+class WebServer {
+public:
+    static WebServer& GetInstance() {
+        static WebServer instance;
+        return instance;
+    }
+    WebServer(const WebServer&) = delete;
+    WebServer& operator=(const WebServer&) = delete;
+
+    // Thread-safe, but must not be called from a request handler
+    void Start();
+    void Stop();
+
+    // In bytes (UTF-8). Longer passwords would not fit in the Authorization
+    // header CheckAuth accepts, which would lock the admin out.
+    static constexpr size_t kMaxPasswordLength = 64;
+
+    // Something the page shows changed: check for changes shortly instead of
+    // on the next periodic check. Calls within the delay share one check.
+    // Thread-safe.
+    void CheckSoon();
+
+private:
+    WebServer() = default;
+
+    // Whether the request has the right Basic credentials (or no password is set)
+    bool IsAuthorized(httpd_req_t* req);
+    // Sends the 401 response and returns false if the password is wrong
+    bool CheckAuth(httpd_req_t* req);
+    // Whether the query has ?token= matching events_token_
+    bool HasEventsToken(httpd_req_t* req);
+    // Caller holds mutex_
+    void RenewEventsToken();
+    void SetPassword(const std::string& password);
+    bool HasPassword();
+    bool ReceiveFirmware(httpd_req_t* req, std::string& error);
+
+    static esp_err_t HandleIndex(httpd_req_t* req);
+    static esp_err_t HandleStatus(httpd_req_t* req);
+    static esp_err_t HandleLogs(httpd_req_t* req);
+    static esp_err_t HandleRtt(httpd_req_t* req);
+    static esp_err_t HandleGetEventsToken(httpd_req_t* req);
+    static esp_err_t HandleEventsHandshake(httpd_req_t* req);
+    static esp_err_t HandleEvents(httpd_req_t* req);
+    // Every second, and shortly after CheckSoon: queues CheckForChanges, which
+    // compares status, log and RTT position with the last check and signals
+    // what differs
+    static void OnCheckTimer(void* arg);
+    static void CheckForChanges(void* arg);
+    static esp_err_t HandleGetConfig(httpd_req_t* req);
+    static esp_err_t HandleSetConfig(httpd_req_t* req);
+    static esp_err_t HandleTargetConnect(httpd_req_t* req);
+    static esp_err_t HandleTargetReset(httpd_req_t* req);
+    static esp_err_t HandleOta(httpd_req_t* req);
+    static esp_err_t HandleReboot(httpd_req_t* req);
+    static esp_err_t HandleWifiConfigMode(httpd_req_t* req);
+    static esp_err_t HandleGetWifi(httpd_req_t* req);
+    static esp_err_t HandleAddWifi(httpd_req_t* req);
+    static esp_err_t HandleUpdateWifi(httpd_req_t* req);
+    static esp_err_t HandleRemoveWifi(httpd_req_t* req);
+
+    std::mutex server_mutex_;   // Guards server_ (Start / Stop)
+    httpd_handle_t server_ = nullptr;
+
+    std::mutex mutex_;          // Guards password_ and events_token_ (used by handlers)
+    std::string password_;
+    // Lets the page open /api/events without Basic auth, see HandleGetEventsToken.
+    // Random, renewed on every start and password change.
+    std::string events_token_;
+
+    // Separate from server_mutex_: Stop() holds that one while waiting for the
+    // server task, which may be in a handler
+    std::mutex events_mutex_;   // Guards events_server_
+    httpd_handle_t events_server_ = nullptr;
+    std::atomic<bool> check_queued_ = false;
+    esp_timer_handle_t check_timer_ = nullptr;
+    esp_timer_handle_t soon_timer_ = nullptr;   // One-shot, for CheckSoon
+
+    // Only used in the server task, by CheckForChanges. Not valid while no
+    // page is connected: a page fetches everything itself when it connects.
+    bool checked_ = false;
+    size_t last_status_ = 0;
+    uint64_t last_log_position_ = 0;
+    uint64_t last_rtt_position_ = 0;
+};
+
+#endif // WEB_SERVER_H
