@@ -9,13 +9,13 @@
 
 - SWD：GPIO 模拟时序，时钟可调（默认 2 MHz，ESP32-S3 实测最高约 4.3 MHz）；GPIO 驱动强度可调（默认偏弱，避免杜邦线上的振铃）；支持 JTAG→SWD 切换和 dormant 唤醒（SWJ-DP v2）；可选 NRST 硬件复位，没接时自动改用 SYSRESETREQ
 - 调试：所有 Cortex-M（M0 / M0+ / M3 / M4 / M7 / M23 / M33 / M55…）通用。支持暂停 / 继续 / 单步、寄存器（含 FPU 的 d0–d15、fpscr，以及 msp / psp / primask / basepri / faultmask / control）、内存读写、FPB 硬件断点、RAM 中的软件断点（BKPT）、DWT 观察点（watch / rwatch / awatch）
-- 烧录：GDB `load` 通过 `vFlash` 命令写入 Flash，写完逐块读回校验。内置 **STM32F0 / F1 / F3** 的驱动（及兼容芯片，包括用 Cortex-M0+ 内核、自报 F0 型号的兼容 F072）；其他芯片在管理后台上传芯片 CMSIS-Pack 里的 **FLM 烧录算法**即可 `load`，见[上传 FLM 烧录算法](#上传-flm-烧录算法)
+- 烧录：GDB `load` 通过 `vFlash` 命令写入 Flash，写完逐块读回校验。内置 **STM32F0 / F1 / F3** 的驱动（及兼容芯片，包括用 Cortex-M0+ 内核、自报 F0 型号的兼容 F072）；其他芯片在管理后台上传芯片 CMSIS-Pack 里的 **FLM 烧录算法**即可 `load`，见[上传 FLM 烧录算法](#上传-flm-烧录算法)。不用 GDB 时也可以在管理后台直接烧录 `.hex` / `.bin` 文件，见[在管理后台烧录 hex / bin](#在管理后台烧录-hex--bin)
 - RTT：TCP 端口 19021（和 J-Link 的 RTT telnet 端口相同）转发通道 0，双向收发。目标运行中也能用，可以和 GDB 同时使用；目标复位或换固件后自动重新查找控制块。管理后台「RTT」页也能直接查看输出
 - USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标
 - 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP
 - Wi-Fi：保存多个 SSID，没有配置或连接超时就自动开启配网热点
 - 多个 GDB 连接：第一个连接控制目标；之后的连接是只读监视连接，不暂停目标，目标运行中也能读写内存，可用于 Cortex-Debug 的 Live Watch。监视连接一旦发出运行控制、断点、写寄存器、烧录或 `monitor` 命令，就接管为控制连接，替换掉旧的（例如 Wi-Fi 断线后残留的旧连接）
-- 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟和 RTT 搜索范围，上传 FLM 烧录算法，管理 Wi-Fi，升级本设备固件（OTA），查看运行日志和 RTT 输出
+- 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟和 RTT 搜索范围，烧录 hex / bin 文件，上传 FLM 烧录算法，管理 Wi-Fi，升级本设备固件（OTA），查看运行日志和 RTT 输出
 - BOOT 按键：长按进入 Wi-Fi 配网
 
 ## 目录结构
@@ -39,9 +39,11 @@ gdb-server-esp32/
     │   ├── dap.*          # ADIv5 调试端口：DP / AP 寄存器、上电、MEM-AP 内存读写（自增、1KB 边界、字节 / 半字）
     │   ├── cortex_m.*     # Cortex-M 内核：DHCSR 运行控制、DCRSR 寄存器、FPB 断点、DWT 观察点
     │   ├── flash_driver.* # Flash 驱动接口（扇区布局、写入单位、擦除值）
+    │   ├── stm32_protect.* # STM32F0 / F1 / F3 读保护：读取等级和唯一 ID、烧录前解除、烧录后开启
     │   ├── stm32_flash.*  # STM32F0 / F1 / F3 Flash 驱动（按 DBGMCU_IDCODE 识别型号和容量）
     │   ├── flm_store.*    # 上传的 FLM 烧录算法：存在 flm 分区（每个 64 KB 槽位），按规则为目标选择
     │   ├── flm_flash.*    # 用 FLM 算法烧录：载入目标 RAM，调用 Init / EraseSector / ProgramPage / UnInit
+    │   ├── flash_programmer.* # 管理后台烧录文件：按扇区擦除、按写入单位缓冲数据再编程
     │   └── probe.*        # 调试器：连接 / 重连目标、复位、共享锁、给管理后台的状态
     ├── gdb/
     │   ├── gdb_connection.* # GDB 远程协议的数据包收发：校验和、+/- 应答、no-ack 模式、Ctrl-C、转义
@@ -57,7 +59,7 @@ gdb-server-esp32/
     │   ├── config_portal.* # 配网热点的网页（config_portal.html）+ 强制门户跳转
     │   └── dns_server.*   # 配网热点的 DNS，所有域名都解析到 192.168.4.1
     ├── web/
-    │   ├── web_server.*   # 管理后台 HTTP 服务 + OTA + FLM 算法管理
+    │   ├── web_server.*   # 管理后台 HTTP 服务 + OTA + FLM 算法管理 + 烧录 hex / bin
     │   ├── http_utils.*   # JSON 请求 / 响应工具（管理后台与配网页面共用）
     │   └── admin.html     # 管理后台页面（编译时嵌入固件）
     └── peripherals/
@@ -215,6 +217,35 @@ probe-rs run --chip STM32F072RBTx firmware.elf
 烧录时设备把算法和一个 BKPT 返回地址写进目标 RAM，按 CMSIS 的顺序调用 `Init(1)` → `EraseSector`… → `UnInit(1)` → `Init(2)` → `ProgramPage`… → `UnInit(2)`，每次调用前关中断（PRIMASK）、用这段 RAM 末尾作栈；`load` 结束后恢复内核寄存器。每页编程后读回校验，所以 Flash 要能直接读（片外 SPI Flash 要映射到地址空间）。超时取 FLM 里的 `toProg` / `toErase` 的两倍。
 
 最多存 32 个算法，每个算法（代码 + 扇区表）不超过 64 KB。
+
+### 在管理后台烧录 hex / bin
+
+不开 GDB 也能烧录：管理后台「烧录」页选择本地的 `.hex`（Intel HEX）或 `.bin` 文件，再选 Flash 算法，点「开始烧录」。
+
+- **Flash 算法**：「自动」用目标当前的烧录驱动（内置驱动或按规则选中的 FLM，和 GDB `load` 用的一样）；也可以手动选一个已上传的 FLM，只用于这一次烧录，不改变目标的绑定
+- **`.bin`** 不含地址，要填烧录起始地址，默认是所选算法的 Flash 起始地址；**`.hex`** 按文件里的地址烧录，有间隔的数据分段写入（最多 256 段）
+- 默认只擦除文件用到的扇区，其余内容保留；勾选「整片擦除」则擦除整个 Flash（FLM 有 `EraseChip` 时用它）
+- 烧录前先复位并暂停目标，每页写入后读回校验；默认烧录完成后复位运行
+- 点「开始烧录」（不再弹确认框）后设备反复检测目标，连上并连续两次检测成功后自动开始，适合先点开始、再用探针顶住烧录口的用法；目标已经连着时立即开始，等待中可以停止
+- **连续烧录**：烧完一片（或失败）后，要先检测到它被取下（SWD 连续两次无响应），再等下一片连上自动烧录，页面统计成功 / 失败 / 跳过的片数。新连上的芯片和上一片是同一颗（松开又顶上、或者芯片休眠一阵没响应）时跳过不烧：STM32F0 / F1 / F3 及兼容芯片按 96 位唯一 ID 判断；其他芯片按 4 KB 块比对 Flash 的 CRC，和文件完全一致就当作同一片，空片或其他内容在第一个块就比出不同，几乎不耗时
+- **读保护**：可选烧录前解除、烧录后开启，见[读保护](#读保护stm32f0--f1--f3-及兼容芯片)
+- 文件在浏览器里解析，设备边接收边烧录，不需要把整个文件放进 ESP32 内存。GDB 连接时不能在这里烧录；烧录期间 RTT 和 GDB 只读监视连接暂停访问目标，管理后台也不响应其他请求
+
+### 读保护（STM32F0 / F1 / F3 及兼容芯片）
+
+芯片开了读保护（RDP Level 1）时调试口还能连上，但 Flash 读不出、擦不掉也写不进。概览页显示当前芯片的读保护等级；「烧录」页有两个选项：
+
+- **烧录前解除读保护**：芯片是 Level 1 时先解除再烧录；不勾选时遇到 Level 1 直接报错。解除时芯片自己擦除整片 Flash（读保护的作用就是这个）
+- **烧录后开启读保护**：烧录并校验完后写入 Level 1。开启后调试器连着时目标不能从 Flash 运行，所以不再复位运行；取下、重新上电后正常运行
+
+规则：
+
+- 只支持 STM32F0 / F1 / F3 和报告相同 DEV_ID 的兼容芯片（APM32、GD32 等）。其他芯片勾选「开启读保护」会报错，不写任何东西
+- 「无保护」的值各家不同：ST 原厂和 F0 兼容芯片（APM32F0）是 0xAA，F1 兼容芯片（GD32F10x、APM32F1 等）多数是 0xA5。设备先按 ROM 表厂商和内核选最可能的，重新加载后仍是 Level 1 就换另一个再试
+- 开启时 RDP 写 0xBB（对两种约定都是 Level 1），USER、DATA0 / DATA1、写保护（WRP）原样保留；解除时 USER、DATA 保留，WRP 清除
+- 从不写 0xCC（Level 2，永久锁死）；0xAA、0xA5、0xBB 的 bit 5 都是 1，编程只会把 1 写成 0，写到一半断电也不会变成 0xCC（此时芯片是 Level 1，可以再解除）。Level 2 的芯片调试口已关闭，无法解除
+- F0 / F3 由设备触发重新加载选项字节，立即生效并确认；F1 没有这个功能，要给目标重新上电才生效
+- 连续烧录时按芯片的 96 位唯一 ID 判断是不是同一片，开了读保护也能读，所以「开启读保护」和「解除读保护」一起勾选时，刚烧好并加了保护的那片不会被当成新芯片再解除、再烧一遍
 
 ### 烧录速度
 

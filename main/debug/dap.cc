@@ -84,7 +84,13 @@ bool Dap::Connect() {
     if (!Transfer(DpRequest(kDpIdcode, true), &idcode)) {
         swd_.DormantToSwd();
         if (!Transfer(DpRequest(kDpIdcode, true), &idcode)) {
-            ESP_LOGW(TAG, "No response to IDCODE (ack %d)", last_ack_);
+            // No target is the usual case (e.g. the admin page waiting for
+            // one to be plugged in) and Probe reports it once: not every try
+            if (last_ack_ == kSwdAckNoResponse) {
+                ESP_LOGD(TAG, "No response to IDCODE");
+            } else {
+                ESP_LOGW(TAG, "No response to IDCODE (ack %d)", last_ack_);
+            }
             return false;
         }
     }

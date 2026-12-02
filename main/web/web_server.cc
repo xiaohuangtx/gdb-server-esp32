@@ -2,6 +2,9 @@
 #include "application.h"
 #include "probe.h"
 #include "flm_store.h"
+#include "flm_flash.h"
+#include "flash_programmer.h"
+#include "stm32_protect.h"
 #include "gdb_server.h"
 #include "rtt_server.h"
 #include "cmsis_dap.h"
@@ -22,6 +25,9 @@
 #include <esp_mac.h>
 #include <esp_heap_caps.h>
 #include <esp_random.h>
+#include <esp_rom_crc.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 #include <algorithm>
 #include <cstring>
@@ -113,8 +119,9 @@ void WebServer::Start() {
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.stack_size = 6144;
-    config.max_uri_handlers = 28;
+    // Programming the target runs the flash drivers here, as the GDB server task does
+    config.stack_size = 8192;
+    config.max_uri_handlers = 32;
     config.max_open_sockets = kMaxOpenSockets;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 10;
@@ -147,6 +154,10 @@ void WebServer::Start() {
         {"/api/wifi", HTTP_PUT, HandleUpdateWifi, this},
         {"/api/wifi", HTTP_DELETE, HandleRemoveWifi, this},
         {"/api/target/read", HTTP_POST, HandleTargetRead, this},
+        {"/api/target/program", HTTP_POST, HandleTargetProgram, this},
+        {"/api/target/present", HTTP_POST, HandleTargetPresent, this},
+        {"/api/target/verify", HTTP_POST, HandleTargetVerify, this},
+        {"/api/target/protection", HTTP_GET, HandleGetProtection, this},
         {"/api/flm", HTTP_GET, HandleGetFlm, this},
         {"/api/flm", HTTP_POST, HandleAddFlm, this},
         {"/api/flm", HTTP_PUT, HandleUpdateFlm, this},
@@ -312,9 +323,11 @@ static void AddTargetStatus(cJSON* json) {
     cJSON_AddNumberToObject(target_json, "idcode", target.idcode);
     cJSON_AddStringToObject(target_json, "core", target.core.c_str());
     cJSON_AddStringToObject(target_json, "flash", target.flash.c_str());
+    cJSON_AddNumberToObject(target_json, "flash_start", target.flash_start);
     cJSON_AddNumberToObject(target_json, "flash_size", target.flash_size);
     cJSON_AddNumberToObject(target_json, "flm_id", target.flm_id);
     cJSON_AddStringToObject(target_json, "state", CoreStateName(target.state));
+    cJSON_AddNumberToObject(target_json, "rdp_level", target.attached ? target.rdp_level : -1);
     cJSON_AddStringToObject(target_json, "error", target.last_error.c_str());
     cJSON_AddBoolToObject(target_json, "external", target.external);
 
@@ -561,7 +574,7 @@ static size_t StatusFingerprint() {
     key += wifi.GetIpAddress();
     double values[] = {
         (double)target.attached, (double)target.idcode, (double)target.state, (double)target.external,
-        (double)target.flm_id,
+        (double)target.flm_id, (double)target.rdp_level,
         (double)CmsisDap::GetInstance().IsConnected(),
 #if CONFIG_USB_DAP_ENABLE
         (double)UsbDap::IsMounted(),
@@ -861,6 +874,408 @@ esp_err_t WebServer::HandleTargetRead(httpd_req_t* req) {
     cJSON* result = cJSON_CreateObject();
     cJSON_AddNumberToObject(result, "value", value);
     return SendJson(req, result);
+}
+
+/*
+ * Body of /api/target/program, little endian: this header, the segments,
+ * then the data of the segments one after the other. The page takes the
+ * .hex / .bin file apart into the segments: in ascending address order, not
+ * overlapping.
+ */
+struct ProgramHeader {
+    uint32_t magic;
+    int32_t algorithm;  // FlmStore id, -1: the flash driver of the target
+    uint32_t flags;
+    uint32_t segment_count;
+};
+struct ProgramSegment {
+    uint32_t addr;
+    uint32_t size;
+};
+static constexpr uint32_t kProgramMagic = 0x4D475250;  // "PRGM"
+static constexpr uint32_t kProgramChipErase = 1 << 0;  // Else only the sectors with data
+static constexpr uint32_t kProgramReset = 1 << 1;      // Reset and run afterwards (not with kProgramProtect)
+static constexpr uint32_t kProgramUnlock = 1 << 2;     // Remove read protection first (erases the whole flash)
+static constexpr uint32_t kProgramProtect = 1 << 3;    // Read protection Level 1 afterwards
+static constexpr uint32_t kMaxProgramSegments = 256;
+static constexpr size_t kProgramChunkSize = 4096;
+
+struct ProgramResult {
+    std::string flash;  // Name of the driver
+    int ms = 0;
+    bool reset = false;
+    bool unlocked = false;     // The read protection was removed first
+    bool protect = false;      // Level 1 written afterwards
+    bool power_cycle = false;  // It takes a power cycle to take effect (F1)
+};
+
+// Connects again after the option bytes were reloaded (target reset);
+// level: read protection then, -1 if not connected
+static int Reconnect() {
+    auto& probe = Probe::GetInstance();
+    probe.Disconnect();
+    for (int i = 0; i < 10 && !probe.Attach(); i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (!probe.IsAttached()) {
+        return -1;
+    }
+    return Stm32Protection::Read(probe.GetDap(), probe.GetCore().GetCpuid(), probe.GetChip().rom_id).level;
+}
+
+// Removes the read protection (Level 1), which erases the whole flash.
+// Compatibles differ in the "no protection" value: if the likely one does
+// not take, the other one. Probe locked.
+static std::string UnlockTarget(Stm32Protection::Info info, ProgramResult* result) {
+    auto& probe = Probe::GetInstance();
+    const uint8_t values[2] = {info.unlock_value, (uint8_t)(info.unlock_value == 0xAA ? 0xA5 : 0xAA)};
+    for (uint8_t value : values) {
+        ESP_LOGW(TAG, "Removing the read protection of %s with 0x%02x (erases the flash)", info.family.c_str(), value);
+        bool reloaded = false;
+        std::string error = Stm32Protection::Unlock(probe.GetDap(), probe.GetCore(), info, value, &reloaded);
+        if (!error.empty()) {
+            probe.Disconnect();
+            return "解除读保护失败：" + error;
+        }
+        if (!reloaded) {
+            probe.Disconnect();
+            result->power_cycle = true;
+            char text[128];
+            snprintf(text, sizeof(text), "已解除读保护（写入 0x%02x），这个芯片要重新上电才生效：给目标重新上电后再烧录",
+                     value);
+            return text;
+        }
+        int level = Reconnect();
+        if (level == 0) {
+            result->unlocked = true;
+            return "";
+        }
+        ESP_LOGW(TAG, "Read protection Level %d after writing 0x%02x", level, value);
+        if (level < 0) {
+            return "解除读保护后连不上目标，请给目标重新上电后再试";
+        }
+        info = Stm32Protection::Read(probe.GetDap(), probe.GetCore().GetCpuid(), probe.GetChip().rom_id);
+    }
+    return "写入 0xAA 和 0xA5 后芯片仍有读保护，请给目标重新上电后再试";
+}
+
+// Read protection Level 1 after programming. Probe locked.
+static std::string ProtectTarget(ProgramResult* result) {
+    auto& probe = Probe::GetInstance();
+    auto info = Stm32Protection::Read(probe.GetDap(), probe.GetCore().GetCpuid(), probe.GetChip().rom_id);
+    bool reloaded = false;
+    std::string error = Stm32Protection::Protect(probe.GetDap(), probe.GetCore(), info, &reloaded);
+    if (!error.empty()) {
+        probe.Disconnect();
+        return "已烧录，但开启读保护失败：" + error;
+    }
+    result->protect = true;
+    if (!reloaded) {
+        probe.Disconnect();
+        result->power_cycle = true;
+        return "";
+    }
+    int level = Reconnect();
+    if (level != 1) {
+        char text[96];
+        snprintf(text, sizeof(text), "已烧录并写入读保护，但芯片报告%s", level < 0 ? "连不上" : level == 0 ? " Level 0" : " Level 2");
+        return text;
+    }
+    ESP_LOGI(TAG, "Read protection Level 1 on");
+    return "";
+}
+
+// Receives the data of the segments and programs it as it comes in. The
+// probe stays locked meanwhile (GDB watchers and RTT wait).
+static std::string ProgramTarget(httpd_req_t* req, const ProgramHeader& header,
+                                 const std::vector<ProgramSegment>& segments, ProgramResult* result) {
+    std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[kProgramChunkSize]);
+    if (!buffer) {
+        return "内存不足";
+    }
+    std::vector<uint8_t> record;
+    if (header.algorithm >= 0 && !FlmStore::GetInstance().Read(header.algorithm, &record)) {
+        return "找不到选择的 Flash 算法，可能已被删除";
+    }
+
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    if (!probe.Attach()) {
+        std::string error = probe.GetStatus().last_error;
+        return "目标未连接" + (error.empty() ? "" : "：" + error);
+    }
+    auto protection = Stm32Protection::Read(probe.GetDap(), probe.GetCore().GetCpuid(), probe.GetChip().rom_id);
+    if ((header.flags & kProgramProtect) && !protection.supported) {
+        return "这个芯片不能开启读保护：只支持 STM32F0 / F1 / F3 及兼容芯片";
+    }
+    if (protection.level == 2) {
+        return "芯片是读保护 Level 2（永久锁死），无法烧录";
+    }
+    if (protection.level == 1) {
+        if (!(header.flags & kProgramUnlock)) {
+            return "芯片开启了读保护（Level 1），不能烧录；勾选「烧录前解除读保护」可以先解除（会擦除整片 Flash）";
+        }
+        std::string error = UnlockTarget(protection, result);
+        if (!error.empty()) {
+            return error;
+        }
+    }
+    std::unique_ptr<FlashDriver> chosen;
+    FlashDriver* flash = probe.GetFlash();
+    if (!record.empty()) {
+        chosen.reset(new FlmFlash(probe.GetDap(), probe.GetCore(), std::move(record)));
+        flash = chosen.get();
+    } else if (flash == nullptr) {
+        return "当前目标没有烧录驱动，请选择一个 Flash 算法";
+    }
+    result->flash = flash->GetName();
+
+    FlashProgrammer programmer(*flash);
+    std::vector<FlashSpan> spans;
+    size_t total = 0;
+    for (const auto& segment : segments) {
+        if (!programmer.Contains(segment.addr, segment.size)) {
+            char text[160];
+            snprintf(text, sizeof(text), "0x%08lx 起 %lu 字节的数据超出 Flash 范围（0x%08lx - 0x%08lx）",
+                     (unsigned long)segment.addr, (unsigned long)segment.size, (unsigned long)flash->GetStart(),
+                     (unsigned long)(flash->GetStart() + flash->GetSize() - 1));
+            return text;
+        }
+        spans.push_back({segment.addr, segment.size});
+        total += segment.size;
+    }
+    // Nothing may run from the flash meanwhile: start from reset, as with
+    // "monitor reset halt" before "load". Keeps the flash driver (only
+    // Attach() after a failure replaces it).
+    if (!probe.Reset(true)) {
+        std::string error = probe.GetStatus().last_error;
+        return "复位并暂停目标失败" + (error.empty() ? "" : "：" + error);
+    }
+    ESP_LOGI(TAG, "Programming %u bytes in %u segments with %s", (unsigned)total, (unsigned)segments.size(),
+             result->flash.c_str());
+
+    int64_t start = esp_timer_get_time();
+    bool erased = header.flags & kProgramChipErase ? programmer.EraseAll() : programmer.Erase(spans);
+    if (!erased) {
+        programmer.Abort();
+        probe.OnError();
+        return "擦除失败（写保护？算法的 RAM 设置不对？），详见「系统」页的运行日志";
+    }
+    size_t done = 0;
+    int last_percent = 0;
+    for (const auto& segment : segments) {
+        for (uint32_t offset = 0; offset < segment.size;) {
+            size_t length = std::min<size_t>(kProgramChunkSize, segment.size - offset);
+            if (!RecvExact(req, reinterpret_cast<char*>(buffer.get()), length)) {
+                programmer.Abort();
+                return "接收数据失败";
+            }
+            if (!programmer.Write(segment.addr + offset, buffer.get(), length)) {
+                programmer.Abort();
+                probe.OnError();
+                char text[128];
+                snprintf(text, sizeof(text), "烧录 0x%08lx 附近失败，详见「系统」页的运行日志",
+                         (unsigned long)(segment.addr + offset));
+                return text;
+            }
+            offset += length;
+            done += length;
+            int percent = done * 100 / total;
+            if (percent / 10 != last_percent / 10) {
+                ESP_LOGI(TAG, "Programming %d%%", percent);
+            }
+            last_percent = percent;
+        }
+    }
+    if (!programmer.Finish()) {
+        probe.OnError();
+        return "烧录失败，详见「系统」页的运行日志";
+    }
+    result->ms = (esp_timer_get_time() - start) / 1000;
+    ESP_LOGI(TAG, "Programmed %u bytes in %d ms (%d KB/s)", (unsigned)total, result->ms,
+             result->ms > 0 ? (int)(total * 1000ULL / 1024 / result->ms) : 0);
+    if (header.flags & kProgramProtect) {
+        // A protected chip does not run while the debugger is connected: no reset
+        return ProtectTarget(result);
+    }
+    if (header.flags & kProgramReset) {
+        result->reset = probe.Reset(false);
+    }
+    return "";
+}
+
+// Programs a .hex / .bin file into the flash of the target, see ProgramHeader
+esp_err_t WebServer::HandleTargetProgram(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    if (!HasContentType(req, "application/octet-stream")) {
+        return SendError(req, "400 Bad Request", "Content-Type 必须为 application/octet-stream");
+    }
+    if (GdbServer::GetInstance().GetStatus().connected) {
+        return SendError(req, "409 Conflict", "GDB 已连接：请先断开 GDB，或在 GDB 中用 load 烧录");
+    }
+    const size_t total = req->content_len;
+    ProgramHeader header = {};
+    if (total < sizeof(header) || !RecvExact(req, reinterpret_cast<char*>(&header), sizeof(header)) ||
+        header.magic != kProgramMagic || header.algorithm < -1 || header.segment_count == 0 ||
+        header.segment_count > kMaxProgramSegments) {
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    std::vector<ProgramSegment> segments(header.segment_count);
+    size_t table_size = segments.size() * sizeof(ProgramSegment);
+    if (total < sizeof(header) + table_size ||
+        !RecvExact(req, reinterpret_cast<char*>(segments.data()), table_size)) {
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    uint64_t data_size = 0;
+    uint64_t previous_end = 0;
+    for (const auto& segment : segments) {
+        uint64_t end = (uint64_t)segment.addr + segment.size;
+        if (segment.size == 0 || end > 0x100000000ULL || segment.addr < previous_end) {
+            return SendError(req, "400 Bad Request", "数据段必须按地址升序排列且不重叠");
+        }
+        previous_end = end;
+        data_size += segment.size;
+    }
+    if (sizeof(header) + table_size + data_size != total) {
+        return SendError(req, "400 Bad Request", "数据长度与数据段不符");
+    }
+
+    ProgramResult result;
+    std::string error = ProgramTarget(req, header, segments, &result);
+    Self(req)->CheckSoon();
+    if (!error.empty()) {
+        ESP_LOGE(TAG, "Programming failed: %s", error.c_str());
+        return SendError(req, "409 Conflict", error);
+    }
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddBoolToObject(json, "success", true);
+    cJSON_AddNumberToObject(json, "bytes", (double)data_size);
+    cJSON_AddNumberToObject(json, "ms", result.ms);
+    cJSON_AddStringToObject(json, "flash", result.flash.c_str());
+    cJSON_AddBoolToObject(json, "reset", result.reset);
+    cJSON_AddBoolToObject(json, "unlocked", result.unlocked);
+    cJSON_AddBoolToObject(json, "protect", result.protect);
+    cJSON_AddBoolToObject(json, "power_cycle", result.power_cycle);
+    return SendJson(req, json);
+}
+
+// {"present": bool, "error"}: whether a target answers, see
+// Probe::CheckPresent. Polled by the page while it waits for a board to be
+// taken away or put on.
+esp_err_t WebServer::HandleTargetPresent(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    auto& probe = Probe::GetInstance();
+    bool present = false;
+    bool external = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        present = probe.CheckPresent();
+        external = !present && probe.IsExternalActive();
+    }
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddBoolToObject(json, "present", present);
+    cJSON_AddStringToObject(json, "error", present ? "" : external ? "USB CMSIS-DAP 正在使用" : "目标无响应");
+    return SendJson(req, json);
+}
+
+// Body: blocks of {u32 addr, u32 size, u32 crc} (little endian), crc as
+// zlib's crc32 of what the block should hold. {"match": bool, "addr"}: whether
+// the target memory holds it; addr: the first block that differs. Stops there,
+// so a different (e.g. blank) chip is told quickly.
+struct VerifyBlock {
+    uint32_t addr;
+    uint32_t size;
+    uint32_t crc;
+};
+static constexpr size_t kMaxVerifyBlockSize = 4096;
+static constexpr size_t kMaxVerifyBlocks = 1024;
+
+esp_err_t WebServer::HandleTargetVerify(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    if (!HasContentType(req, "application/octet-stream")) {
+        return SendError(req, "400 Bad Request", "Content-Type 必须为 application/octet-stream");
+    }
+    size_t length = req->content_len;
+    if (length == 0 || length % sizeof(VerifyBlock) != 0 || length / sizeof(VerifyBlock) > kMaxVerifyBlocks) {
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    std::vector<VerifyBlock> blocks(length / sizeof(VerifyBlock));
+    if (!RecvExact(req, reinterpret_cast<char*>(blocks.data()), length)) {
+        return SendError(req, "400 Bad Request", "接收数据失败");
+    }
+    for (const auto& block : blocks) {
+        if (block.size == 0 || block.size > kMaxVerifyBlockSize || (uint64_t)block.addr + block.size > 0x100000000ULL) {
+            return SendError(req, "400 Bad Request", "请求格式错误");
+        }
+    }
+    std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[kMaxVerifyBlockSize]);
+    if (!buffer) {
+        return SendError(req, "500 Internal Server Error", "内存不足");
+    }
+    bool match = true;
+    uint32_t mismatch = 0;
+    {
+        auto& probe = Probe::GetInstance();
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        if (!probe.Attach()) {
+            std::string error = probe.GetStatus().last_error;
+            return SendError(req, "409 Conflict", error.empty() ? "目标未连接" : error);
+        }
+        for (const auto& block : blocks) {
+            if (!probe.GetDap().ReadMemory(block.addr, buffer.get(), block.size)) {
+                probe.OnError();
+                char text[96];
+                snprintf(text, sizeof(text), "读取 0x%08lx 失败（读保护？）", (unsigned long)block.addr);
+                return SendError(req, "409 Conflict", text);
+            }
+            if (esp_rom_crc32_le(0, buffer.get(), block.size) != block.crc) {
+                match = false;
+                mismatch = block.addr;
+                break;
+            }
+        }
+    }
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddBoolToObject(json, "match", match);
+    cJSON_AddNumberToObject(json, "addr", mismatch);
+    return SendJson(req, json);
+}
+
+static cJSON* ProtectionToJson(const Stm32Protection::Info& info) {
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddBoolToObject(json, "supported", info.supported);
+    cJSON_AddStringToObject(json, "family", info.family.c_str());
+    cJSON_AddBoolToObject(json, "genuine_st", info.genuine_st);
+    cJSON_AddBoolToObject(json, "f1", info.f1);
+    cJSON_AddNumberToObject(json, "level", info.level);
+    cJSON_AddNumberToObject(json, "unlock_value", info.unlock_value);
+    cJSON_AddStringToObject(json, "uid", info.uid.c_str());
+    return json;
+}
+
+// Connects and reads the read protection and unique ID, see
+// Stm32Protection::Info
+esp_err_t WebServer::HandleGetProtection(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    auto& probe = Probe::GetInstance();
+    Stm32Protection::Info info;
+    {
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        if (!probe.Attach()) {
+            std::string error = probe.GetStatus().last_error;
+            return SendError(req, "409 Conflict", error.empty() ? "目标未连接" : error);
+        }
+        info = Stm32Protection::Read(probe.GetDap(), probe.GetCore().GetCpuid(), probe.GetChip().rom_id);
+    }
+    return SendJson(req, ProtectionToJson(info));
 }
 
 // The uploaded algorithms changed: the target may need another one

@@ -49,6 +49,11 @@ public:
     // After the uploaded flash algorithms changed: choose the flash driver
     // again (a connected GDB sees it after reconnecting)
     void RedetectFlash();
+    // Whether a target answers on the SWD port (line reset, IDCODE), without
+    // attaching or changing anything on it. Cheap enough to poll, e.g. while
+    // waiting for a board to be taken away. If not, the next Attach()
+    // connects again from scratch.
+    bool CheckPresent();
     // Breakpoints off, core running, debug disabled. Stays connected.
     void Detach();
     // halt: stop at the reset vector. Uses NRST when wired, else SYSRESETREQ.
@@ -85,9 +90,11 @@ public:
         uint32_t idcode = 0;
         std::string core;
         std::string flash;
+        uint32_t flash_start = 0;
         uint32_t flash_size = 0;
         int flm_id = -1;  // GetFlmId()
         FlmRule chip = {};  // GetChip(), valid while attached
+        int rdp_level = -1;  // Read protection of an STM32F0 / F1 / F3 (or compatible), -1 if not one
         CoreState state = CoreState::kUnknown;
         std::string last_error;
         bool external = false;  // In use by a USB CMSIS-DAP host

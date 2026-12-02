@@ -70,7 +70,10 @@ static const Family kFamilies[] = {
     {0xE0042000, 0x1FFFF7CC, 0x446, "STM32F303xD/E", 2048, 0},
 };
 
-std::unique_ptr<FlashDriver> Stm32Flash::Detect(Dap& dap, uint32_t cpuid) {
+// nullptr if the chip is not one of kFamilies. idcode: DBGMCU_IDCODE, 0 if
+// not read.
+static const Family* FindFamily(Dap& dap, uint32_t cpuid, uint32_t* idcode) {
+    *idcode = 0;
     uint32_t partno = (cpuid >> 4) & 0xFFF;
     uint32_t idcode_addr;
     // Cortex-M0, or M0+ on some compatibles that report an STM32F0 DEV_ID
@@ -81,15 +84,31 @@ std::unique_ptr<FlashDriver> Stm32Flash::Detect(Dap& dap, uint32_t cpuid) {
     } else {
         return nullptr;
     }
-    uint32_t idcode = 0;
-    if (!dap.Read32(idcode_addr, &idcode)) {
+    if (!dap.Read32(idcode_addr, idcode)) {
+        *idcode = 0;
         return nullptr;
     }
-    uint16_t dev_id = idcode & 0xFFF;
     for (const auto& family : kFamilies) {
-        if (family.dbgmcu_idcode != idcode_addr || family.dev_id != dev_id) {
-            continue;
+        if (family.dbgmcu_idcode == idcode_addr && family.dev_id == (*idcode & 0xFFF)) {
+            return &family;
         }
+    }
+    return nullptr;
+}
+
+std::string Stm32Flash::Identify(Dap& dap, uint32_t cpuid) {
+    uint32_t idcode = 0;
+    const Family* family = FindFamily(dap, cpuid, &idcode);
+    return family ? family->name : "";
+}
+
+std::unique_ptr<FlashDriver> Stm32Flash::Detect(Dap& dap, uint32_t cpuid) {
+    uint32_t partno = (cpuid >> 4) & 0xFFF;
+    uint32_t idcode = 0;
+    const Family* found = FindFamily(dap, cpuid, &idcode);
+    uint16_t dev_id = idcode & 0xFFF;
+    if (found != nullptr) {
+        const Family& family = *found;
         uint32_t size_word = 0;
         uint32_t size_kb = 0;
         // 16-bit register, read through the word that holds it
@@ -115,7 +134,9 @@ std::unique_ptr<FlashDriver> Stm32Flash::Detect(Dap& dap, uint32_t cpuid) {
                  (unsigned long)(idcode >> 16), (unsigned long)(size / 1024), (unsigned long)family.page_size);
         return std::unique_ptr<FlashDriver>(new Stm32Flash(dap, name, size, family.page_size));
     }
-    ESP_LOGI(TAG, "Unknown DBGMCU_IDCODE 0x%08lx: no flash driver", (unsigned long)idcode);
+    if (idcode != 0) {
+        ESP_LOGI(TAG, "Unknown DBGMCU_IDCODE 0x%08lx: no flash driver", (unsigned long)idcode);
+    }
     return nullptr;
 }
 

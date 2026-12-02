@@ -15,6 +15,8 @@ class Stm32Flash : public FlashDriver {
 public:
     // nullptr if the chip is not one of these. cpuid: CortexM::GetCpuid()
     static std::unique_ptr<FlashDriver> Detect(Dap& dap, uint32_t cpuid);
+    // Family name (e.g. "STM32F07x") of a chip Detect knows, "" otherwise
+    static std::string Identify(Dap& dap, uint32_t cpuid);
 
     std::string GetName() const override { return name_; }
     uint32_t GetStart() const override { return 0x08000000; }

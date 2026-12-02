@@ -1,5 +1,6 @@
 #include "probe.h"
 #include "stm32_flash.h"
+#include "stm32_protect.h"
 #include "flm_flash.h"
 #include "flm_store.h"
 #include "settings.h"
@@ -114,6 +115,10 @@ bool Probe::Attach() {
     }
 
     DetectFlash();
+    int rdp_level = Stm32Protection::Read(dap_, core_.GetCpuid(), chip_.rom_id).level;
+    if (rdp_level > 0) {
+        ESP_LOGW(TAG, "Read protection Level %d: the flash cannot be read or programmed", rdp_level);
+    }
     attached_ = true;
     ESP_LOGI(TAG, "Attached: IDCODE 0x%08lx, %s, %s", (unsigned long)dap_.GetIdcode(), core_.GetName().c_str(),
              flash_ ? flash_->GetName().c_str() : "no flash driver");
@@ -125,10 +130,12 @@ bool Probe::Attach() {
     status_.core = core_.GetName();
     if (flash_) {
         status_.flash = flash_->GetName();
+        status_.flash_start = flash_->GetStart();
         status_.flash_size = flash_->GetSize();
     }
     status_.flm_id = flm_id_;
     status_.chip = chip_;
+    status_.rdp_level = rdp_level;
     return true;
 }
 
@@ -165,6 +172,7 @@ void Probe::RedetectFlash() {
     ESP_LOGI(TAG, "Flash driver: %s", flash_ ? flash_->GetName().c_str() : "none");
     std::lock_guard<std::mutex> lock(status_mutex_);
     status_.flash = flash_ ? flash_->GetName() : "";
+    status_.flash_start = flash_ ? flash_->GetStart() : 0;
     status_.flash_size = flash_ ? flash_->GetSize() : 0;
     status_.flm_id = flm_id_;
     status_.chip = chip_;
@@ -180,6 +188,20 @@ void Probe::OnError() {
     status_.attached = false;
     status_.state = CoreState::kUnknown;
     status_.last_error = "访问目标失败，下次访问时重新连接";
+}
+
+bool Probe::CheckPresent() {
+    if (IsExternalActive()) {
+        return false;
+    }
+    // The host may have changed these
+    swd_.SetClock(clock_khz_);
+    swd_.Configure(1, false);
+    if (dap_.Connect()) {
+        return true;
+    }
+    OnError();
+    return false;
 }
 
 void Probe::Detach() {

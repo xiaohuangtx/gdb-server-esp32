@@ -14,7 +14,8 @@
 /**
  * Admin web page on port 80, served while the station is connected:
  * device and target status, GDB / RTT connections, SWD clock, saved Wi-Fi
- * networks, flash algorithms (.FLM) for the target, firmware upload (OTA),
+ * networks, flash algorithms (.FLM) for the target, programming .hex / .bin
+ * files into the target, firmware upload (OTA),
  * logs, RTT output, reboot.
  *
  * If an admin password is set (NVS namespace "web", key "password", falling
@@ -95,6 +96,10 @@ private:
     static esp_err_t HandleUpdateWifi(httpd_req_t* req);
     static esp_err_t HandleRemoveWifi(httpd_req_t* req);
     static esp_err_t HandleTargetRead(httpd_req_t* req);
+    static esp_err_t HandleTargetProgram(httpd_req_t* req);
+    static esp_err_t HandleTargetPresent(httpd_req_t* req);
+    static esp_err_t HandleTargetVerify(httpd_req_t* req);
+    static esp_err_t HandleGetProtection(httpd_req_t* req);
     static esp_err_t HandleGetFlm(httpd_req_t* req);
     static esp_err_t HandleAddFlm(httpd_req_t* req);
     static esp_err_t HandleUpdateFlm(httpd_req_t* req);

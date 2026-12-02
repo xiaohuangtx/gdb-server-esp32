@@ -80,6 +80,7 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
   <a data-tab="overview" class="active">概览</a>
   <a data-tab="rtt">RTT</a>
   <a data-tab="settings">设置</a>
+  <a data-tab="program">烧录</a>
   <a data-tab="flm">Flash 算法</a>
   <a data-tab="wifi">Wi-Fi</a>
   <a data-tab="ota">固件升级</a>
@@ -133,6 +134,33 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
     <label>新密码</label><input type="password" id="pw1" maxlength="64" autocomplete="new-password">
     <label>确认新密码</label><input type="password" id="pw2" maxlength="64" autocomplete="new-password">
     <div class="actions"><button class="primary" id="pwsave">设置密码</button><button class="danger" id="pwclear">取消密码</button><span class="msg" id="pwmsg"></span></div>
+  </div>
+</section>
+
+<section id="program">
+  <div class="card">
+    <h2>烧录文件到目标 <span id="pstate"></span></h2>
+    <label class="file" id="pdrop"><input type="file" id="pfile" accept=".hex,.ihex,.ihx,.bin">
+      <span id="pfilename">点击选择待烧录文件（.hex / .bin）</span></label>
+    <div class="grid" id="pinfo" style="margin-top:12px"></div>
+    <label>Flash 算法</label><select id="palgo"></select>
+    <div class="hint" id="palgohint"></div>
+    <div id="paddrrow" style="display:none">
+      <label>烧录起始地址（.bin 文件）</label><input type="text" id="paddr" placeholder="留空：连上目标后用它的 Flash 起始地址" autocomplete="off">
+      <div class="hint">.bin 文件不含地址，从这里开始写入。默认是所选算法的 Flash 起始地址；选「自动」而目标还没连上时留空，连上后自动取目标的 Flash 起始地址。</div>
+    </div>
+    <label class="check"><input type="checkbox" id="pchip"> 整片擦除（不勾选时只擦除文件用到的扇区，其余内容保留）</label>
+    <label class="check"><input type="checkbox" id="preset" checked> 烧录完成后复位运行（不勾选则停在复位向量）</label>
+    <label class="check"><input type="checkbox" id="punlock"> 烧录前解除读保护：芯片开了读保护（Level 1）时先解除再烧录，解除会擦除整片 Flash</label>
+    <label class="check"><input type="checkbox" id="pprotect"> 烧录后开启读保护（Level 1）：开启后调试器连着时目标不运行，重新上电后正常运行</label>
+    <label class="check"><input type="checkbox" id="ploop"> 连续烧录：烧完一片后等它取下，再等下一片连上自动烧录</label>
+    <div class="progress" id="pprog"><div></div></div>
+    <div class="actions"><button class="primary" id="pstart" disabled>开始烧录</button><button id="pstop" style="display:none">停止</button><span class="msg" id="pmsg"></span></div>
+    <div class="hint" id="ptally"></div>
+    <div class="hint">点「开始烧录」后设备反复检测目标，连上目标（例如用探针顶住烧录口）并稳定后自动开始烧录；目标已经连着时立即开始。烧录完成前不要松开探针。</div>
+    <div class="hint">连续烧录时，一片烧完（或失败）后要先检测到它被取下，才会等下一片。新连上的芯片和上一片是同一颗（例如松开后又顶上）时跳过不烧：STM32F0 / F1 / F3 及兼容芯片按 96 位唯一 ID 判断，开了读保护也能读；其他芯片比对 Flash 内容（CRC），和文件完全一致就当作同一片。烧录中点「停止」会在当前这片烧完后停止。</div>
+    <div class="hint">读保护只支持 STM32F0 / F1 / F3 及兼容芯片（APM32、GD32 等）；其他芯片勾选「开启读保护」会报错，不会写入任何东西。解除时芯片自己擦除整片 Flash；「无保护」的值 ST 原厂和 F0 兼容芯片是 0xAA，F1 兼容芯片（GD32F10x、APM32F1）多数是 0xA5，设备先试最可能的，不行再试另一个。开启时写入 0xBB（Level 1），保留 USER、DATA、写保护选项字节。设备从不写 0xCC（Level 2，永久锁死），写到一半断电也不会变成 0xCC。F1 系列的读保护变化要给目标重新上电才生效。</div>
+    <div class="hint">文件在浏览器里解析，设备边接收边烧录：先复位并暂停目标，擦除，再逐页写入并读回校验。GDB 连接时不能在这里烧录。烧录期间设备不响应本页面的其他请求；进度条是已发出的数据，文件小时会一下子到头，之后等设备写完。</div>
   </div>
 </section>
 
@@ -221,6 +249,8 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
 <script>
 const $ = id => document.getElementById(id);
 let status = null, timer = null, currentTab = null;
+// While a file is programmed into the target: the device answers nothing else
+let programming = false;
 
 async function api(path, opts = {}) {
   const r = await fetch(path, opts);
@@ -249,6 +279,8 @@ function single(fn) {
   return load;
 }
 function show(id, text, ok) { const e = $(id); e.textContent = text; e.className = 'msg ' + (ok ? 'ok' : 'err'); }
+// Neither success nor failure, e.g. waiting
+function note(id, text) { const e = $(id); e.textContent = text; e.className = 'msg'; }
 function kv(items) {
   return items.map(([k, v]) => `<div class="kv"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`).join('');
 }
@@ -272,6 +304,7 @@ function tabLoads(name) {
   return { overview: [[loadStatus, 'status', 3000]], ota: [[loadStatus, 'status', 10000]],
            rtt: [[rttLog.load, 'rtt', 1000], [loadStatus, 'status', 3000]],
            flm: [[loadFlm, 'status', 5000]],
+           program: [[loadStatus, 'status', 3000], [loadFlm, 'status', 5000]],
            system: [[sysLog.load, 'logs', 3000]] }[name] || [];
 }
 function switchTab(name) {
@@ -287,6 +320,7 @@ function switchTab(name) {
   loads.forEach(([load]) => load());
   if (loads.length) {
     timer = setInterval(() => {
+      if (programming) return;
       for (const [load, , ms] of loads) {
         if (Date.now() - load.started >= (eventsOpen() ? LIVE_POLL_MS : ms)) load();
       }
@@ -295,6 +329,7 @@ function switchTab(name) {
 }
 document.querySelectorAll('nav a').forEach(a => a.onclick = () => switchTab(a.dataset.tab));
 
+const RDP_LEVEL = { 0:'Level 0（无保护）', 1:'Level 1（Flash 不能读写；「烧录」页勾选「烧录前解除读保护」后烧录）', 2:'Level 2（永久锁死）', [-1]:'读不到' };
 const STATE = { running:['运行中', 'on'], halted:['已暂停', 'warn'], sleeping:['睡眠', 'on'], lockup:['锁死（Lockup）', 'bad'], unknown:['未知', ''] };
 const RESET = { power_on:'上电', software:'软件重启', panic:'崩溃', interrupt_watchdog:'中断看门狗', task_watchdog:'任务看门狗',
   watchdog:'看门狗', brownout:'电压过低', deep_sleep:'深度睡眠唤醒', external:'外部复位', other:'其他' };
@@ -317,6 +352,7 @@ const loadStatus = single(async () => {
   const target = [['IDCODE', t.attached ? hex(t.idcode) : '-'], ['内核', t.core || '-'],
     ['Flash', t.flash ? `${t.flash}，${kb(t.flash_size)}` : (t.attached ? '无烧录驱动（不能 load，可在「Flash 算法」页上传 FLM）' : '-')],
     ['SWD', `SWCLK ${gpio(s.swd.swclk)}，SWDIO ${gpio(s.swd.swdio)}，NRST ${gpio(s.swd.nrst)}，${s.swd.clock_khz ? s.swd.clock_khz + ' kHz' : '最快'}`]];
+  if (t.attached && t.rdp_level >= 0) target.push(['读保护', RDP_LEVEL[t.rdp_level] || RDP_LEVEL[-1]]);
   if (!t.attached && t.error) target.push(['状态', t.error]);
   $('target').innerHTML = kv(target);
   $('tconnect').textContent = t.attached ? '重新连接' : '连接';
@@ -362,6 +398,7 @@ pyocd commander
   $('net').innerHTML = kv(net);
   $('otainfo').innerHTML = kv([['当前版本', s.version], ['当前分区', s.ota.running], ['写入分区', s.ota.next || '无'],
     ['最大固件大小', kb(s.ota.max_size)]]);
+  renderProgramAlgos();
 });
 
 async function targetAction(path, body, button, done) {
@@ -693,6 +730,7 @@ const loadFlm = single(async () => {
   $('fcount').textContent = data.items.length + ' / ' + data.capacity;
   $('fchip').textContent = data.chip ? '当前芯片：' + ruleText(data.chip) + (data.chip.mask ? '' : '（没找到 ID 寄存器，只能按内核和 ROM 表区分）') : '目标未连接';
   updateBindRow();
+  renderProgramAlgos();
   if (!data.available) {
     $('flist').innerHTML = '<div class="empty">分区表中没有 flm 分区：需要用串口烧录 16MB 版本的固件（含分区表），OTA 升级不会更新分区表</div>';
     return;
@@ -881,6 +919,337 @@ async function removeFlm(f) {
 }
 $('frefresh').onclick = loadFlm;
 resetFlmForm();
+
+// Programming a .hex / .bin file into the target. The file is taken apart
+// here into segments (address, data) and sent as HandleTargetProgram in
+// main/web/web_server.cc expects it.
+const PROGRAM_MAGIC = 0x4D475250, PROGRAM_CHIP_ERASE = 1, PROGRAM_RESET = 2, PROGRAM_UNLOCK = 4, PROGRAM_PROTECT = 8, PROGRAM_MAX_SEGMENTS = 256;
+// Intel HEX: segments in address order, adjacent records joined
+function parseHex(text) {
+  const fail = m => { throw new Error(m); };
+  const chunks = [];
+  let base = 0, lineNo = 0;
+  for (const raw of text.split('\n')) {
+    lineNo++;
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.length < 11 || !/^:(?:[0-9A-Fa-f]{2})+$/.test(line)) fail(`第 ${lineNo} 行不是 Intel HEX 记录`);
+    const b = new Uint8Array((line.length - 1) / 2);
+    let sum = 0;
+    for (let i = 0; i < b.length; i++) { b[i] = parseInt(line.substr(1 + i * 2, 2), 16); sum += b[i]; }
+    if (b.length !== b[0] + 5) fail(`第 ${lineNo} 行长度不对`);
+    if (sum & 0xFF) fail(`第 ${lineNo} 行校验和错误`);
+    const type = b[3], data = b.subarray(4, 4 + b[0]);
+    if (type === 0) {
+      const addr = base + (b[1] << 8 | b[2]);
+      if (addr + data.length > 0x100000000) fail(`第 ${lineNo} 行地址超出 32 位`);
+      if (data.length) chunks.push({ addr, data, i:chunks.length });
+    } else if (type === 1) {
+      break;
+    } else if (type === 2 || type === 4) {
+      if (data.length !== 2) fail(`第 ${lineNo} 行扩展地址记录格式错误`);
+      base = (data[0] << 8 | data[1]) * (type === 2 ? 16 : 65536);
+    } else if (type !== 3 && type !== 5) {
+      fail(`第 ${lineNo} 行的记录类型 ${type} 不支持`);
+    }
+  }
+  if (!chunks.length) fail('文件里没有数据');
+  const ranges = [];
+  for (const c of chunks.slice().sort((a, b) => a.addr - b.addr || a.i - b.i)) {
+    const last = ranges[ranges.length - 1], end = c.addr + c.data.length;
+    if (last && c.addr <= last.end) { last.end = Math.max(last.end, end); last.chunks.push(c); }
+    else ranges.push({ start:c.addr, end, chunks:[c] });
+  }
+  // Where records overlap, the later one in the file wins
+  return ranges.map(r => {
+    const data = new Uint8Array(r.end - r.start);
+    r.chunks.sort((a, b) => a.i - b.i).forEach(c => data.set(c.data, c.addr - r.start));
+    return { addr:r.start, data };
+  });
+}
+let progFile = null, progAlgos = [], progAlgosHtml = '', progAddrAuto = true;
+// progBusy: waiting for the target or programming. progCancelled: the wait was cancelled.
+let progBusy = false, progCancelled = false;
+function selectedAlgo() { return progAlgos.find(a => String(a.id) === $('palgo').value) || progAlgos[0]; }
+// The choice of flash algorithm: the target's own driver, or an uploaded one
+function renderProgramAlgos() {
+  const t = status && status.target;
+  const items = flmData && flmData.available ? flmData.items : [];
+  const own = t && t.attached && t.flash;
+  progAlgos = [{ id:-1, text:'自动：目标当前的烧录驱动' + (own ? `（${t.flash}）` : t && t.attached ? '（当前目标没有，请选择算法）' : '（连接目标时确定）'),
+                 start:own ? t.flash_start : 0, size:own ? t.flash_size : 0 }]
+    .concat(items.map(f => ({ id:f.id, text:`${f.name}（${f.device}，${hex(f.flash_start)} 起 ${kb(f.flash_size)}）`, start:f.flash_start, size:f.flash_size })));
+  const html = progAlgos.map(a => `<option value="${a.id}">${esc(a.text)}</option>`).join('');
+  // Rebuilding the list would close it while open
+  if (html !== progAlgosHtml) {
+    const sel = $('palgo'), value = sel.value;
+    sel.innerHTML = progAlgosHtml = html;
+    if (progAlgos.some(a => String(a.id) === value)) sel.value = value;
+  }
+  updateProgramForm();
+}
+function updateProgramForm() {
+  const a = selectedAlgo(), t = status && status.target;
+  $('palgohint').textContent = a && a.size ? `Flash 范围 ${hex(a.start)} - ${hex(a.start + a.size - 1)}；文件中超出这个范围的数据不能烧录。`
+    : '烧录时连接目标再确定 Flash 范围。';
+  const bin = !!(progFile && progFile.bin);
+  $('paddrrow').style.display = bin ? '' : 'none';
+  if (bin && progAddrAuto && a && a.size) $('paddr').value = hex(a.start);
+  $('pstart').disabled = !progFile || progBusy;
+  // A protected chip does not run while the debugger is connected
+  $('preset').disabled = $('pprotect').checked;
+  $('pstate').innerHTML = !t ? '' : status.gdb.connected ? '<span class="badge red">GDB 已连接</span>'
+    : t.attached ? `<span class="badge">${esc(t.core)}</span>` : t.external ? '<span class="badge gray">USB CMSIS-DAP 使用中</span>'
+    : '<span class="badge gray">目标未连接</span>';
+}
+$('palgo').onchange = updateProgramForm;
+$('pprotect').onchange = updateProgramForm;
+$('paddr').oninput = () => { progAddrAuto = !$('paddr').value.trim(); };
+$('pfile').onchange = async () => {
+  const file = $('pfile').files[0];
+  progFile = null; $('pinfo').innerHTML = ''; $('pmsg').textContent = ''; $('pprog').style.display = 'none';
+  $('pfilename').textContent = file ? `${file.name}（${bytes(file.size)}）` : '点击选择待烧录文件（.hex / .bin）';
+  if (file) {
+    const size = n => n >= 1024 ? `${bytes(n)}（${n} 字节）` : n + ' 字节';
+    try {
+      if (/\.bin$/i.test(file.name)) {
+        if (!file.size) throw new Error('文件是空的');
+        progFile = { name:file.name, bin:new Uint8Array(await file.arrayBuffer()) };
+        $('pinfo').innerHTML = kv([['格式', '二进制（.bin）'], ['数据大小', size(file.size)]]);
+      } else {
+        const segments = parseHex(await file.text());
+        const total = segments.reduce((n, s) => n + s.data.length, 0), last = segments[segments.length - 1];
+        progFile = { name:file.name, segments };
+        const info = [['格式', 'Intel HEX'], ['数据大小', size(total)], ['地址范围', `${hex(segments[0].addr)} - ${hex(last.addr + last.data.length - 1)}`],
+          ['数据段', segments.length <= 4 ? segments.map(s => `${hex(s.addr)}（${bytes(s.data.length)}）`).join('，') : segments.length + ' 段']];
+        $('pinfo').innerHTML = kv(info);
+      }
+    } catch (e) { show('pmsg', '无法解析：' + e.message); }
+  }
+  updateProgramForm();
+};
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const PROGRAM_POLL_MS = 200;
+class Stopped extends Error {}
+function checkStopped() { if (progCancelled) throw new Stopped('已停止'); }
+// Until a target answers twice in a row (a probe pressed onto the board may
+// bounce), then connects to it
+async function waitForTarget(what) {
+  const start = Date.now();
+  let seen = 0;
+  for (;;) {
+    checkStopped();
+    let r;
+    try { r = await postJson('/api/target/present'); } catch (e) { r = { present:false, error:e.message }; }
+    if (!r.present) {
+      seen = 0;
+      note('pmsg', `${what}（${Math.round((Date.now() - start) / 1000)} 秒，${r.error}）`);
+    } else if (++seen >= 2) {
+      try { await postJson('/api/target/connect'); return; }
+      catch (e) { seen = 0; note('pmsg', `${what}（连接失败：${e.message}）`); }
+    } else {
+      note('pmsg', '检测到目标，确认连接稳定…');
+    }
+    await sleep(PROGRAM_POLL_MS);
+  }
+}
+// Until the target stops answering twice in a row, i.e. was taken away
+async function waitForRemoval(what) {
+  let gone = 0;
+  for (;;) {
+    checkStopped();
+    note('pmsg', what);
+    let present = true;
+    try { present = (await postJson('/api/target/present')).present; } catch (e) {}
+    gone = present ? 0 : gone + 1;
+    if (gone >= 2) return;
+    await sleep(PROGRAM_POLL_MS);
+  }
+}
+// zlib's crc32, as esp_rom_crc32_le(0, ...) on the device
+const CRC_TABLE = Array.from({ length:256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+function crc32(data) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+// The verify request for the segments: blocks of 4 KB with their CRC
+function verifyRequest(segments) {
+  const blocks = [];
+  for (const s of segments) {
+    for (let o = 0; o < s.data.length; o += 4096) blocks.push([s.addr + o, s.data.subarray(o, o + 4096)]);
+  }
+  const dv = new DataView(new ArrayBuffer(blocks.length * 12));
+  blocks.forEach(([addr, data], i) => { dv.setUint32(i * 12, addr, true); dv.setUint32(i * 12 + 4, data.length, true); dv.setUint32(i * 12 + 8, crc32(data), true); });
+  return blocks.length <= 1024 ? dv.buffer : null;  // The device takes up to 1024 blocks
+}
+// Whether the connected chip already holds the file: then it is the one just
+// programmed. A read error (e.g. read protection) counts as no.
+async function holdsFile(request) {
+  if (!request) return false;
+  try { return (await api('/api/target/verify', { method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:request })).match; }
+  catch (e) { return false; }
+}
+// The data to program: [segments] or throws. bin: the start address, null if
+// still unknown (the target's flash, once it is connected).
+function programSegments(a, binAddr) {
+  let segments = progFile.segments;
+  if (progFile.bin) {
+    if (binAddr === null) throw new Error('目标没有烧录驱动，无法确定 .bin 的烧录地址，请选择 Flash 算法或填写地址');
+    if (binAddr + progFile.bin.length > 0x100000000) throw new Error('文件超出 32 位地址范围');
+    segments = [{ addr:binAddr, data:progFile.bin }];
+  }
+  if (segments.length > PROGRAM_MAX_SEGMENTS) throw new Error(`数据段太多（${segments.length} 段，最多 ${PROGRAM_MAX_SEGMENTS} 段）`);
+  if (a.size) {
+    const bad = segments.find(s => s.addr < a.start || s.addr + s.data.length > a.start + a.size);
+    if (bad) throw new Error(`${hex(bad.addr)} 起 ${bytes(bad.data.length)} 的数据超出 Flash 范围（${hex(a.start)} - ${hex(a.start + a.size - 1)}）`);
+  }
+  return segments;
+}
+// One chip: resolves to the device's answer, rejects with the error
+function sendProgram(body) {
+  const bar = $('pprog'), fill = bar.firstElementChild;
+  bar.style.display = 'block'; fill.style.width = '0';
+  show('pmsg', '复位目标并擦除…', true);
+  // The upload progress is what left the computer: a small file is all in its
+  // send buffer at once, while the device is still programming
+  const start = Date.now();
+  let sent = 0;
+  const update = () => {
+    const sec = Math.floor((Date.now() - start) / 1000);
+    show('pmsg', (sent < 100 ? `烧录中，已发送 ${sent}%` : '烧录中，数据已发完，等待设备写完') + `… ${sec} 秒` +
+      (progCancelled ? '（烧完这片后停止）' : ''), true);
+  };
+  const timer = setInterval(update, 1000);
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/target/program');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = e => {
+      if (!e.lengthComputable) return;
+      sent = Math.round(e.loaded * 100 / e.total);
+      fill.style.width = sent + '%';
+      update();
+    };
+    xhr.onloadend = () => clearInterval(timer);
+    xhr.onload = () => {
+      let r = {};
+      try { r = JSON.parse(xhr.responseText); } catch (e) {}
+      if (xhr.status !== 200) reject(new Error(r.error || 'HTTP ' + xhr.status));
+      // A proxy in between (e.g. frp) may answer by itself without the request reaching the device
+      else if (r.success !== true) reject(new Error('设备没有返回结果，请求可能被中间的代理拦截'));
+      else resolve(r);
+    };
+    xhr.onerror = () => reject(new Error('连接中断，烧录结果未知'));
+    xhr.send(body);
+  });
+}
+// Unique ID of an STM32F0 / F1 / F3 (or compatible), readable even with read
+// protection; "" for other chips or if not readable
+async function chipUid() {
+  try { return (await api('/api/target/protection')).uid || ''; } catch (e) { return ''; }
+}
+$('pstop').onclick = () => {
+  progCancelled = true; $('pstop').disabled = true;
+  if (programming) show('pmsg', '烧完这片后停止…', true);
+};
+$('pstart').onclick = async () => {
+  if (!progFile || progBusy) return;
+  let a = selectedAlgo();
+  // Empty: the start of the flash, known once the target is connected
+  let binAddr = progFile.bin ? parseU32($('paddr').value, null) : 0;
+  if (Number.isNaN(binAddr)) return show('pmsg', '烧录起始地址请输入数字，例如 0x08000000');
+  try { programSegments(a, binAddr === null ? (a.size ? a.start : 0) : binAddr); }
+  catch (e) { return show('pmsg', e.message); }
+  if (status && status.gdb.connected) return show('pmsg', 'GDB 已连接：请先断开 GDB，或在 GDB 中用 load 烧录');
+  const chip = $('pchip').checked, unlock = $('punlock').checked, protect = $('pprotect').checked;
+  // A protected chip does not run while the debugger is connected
+  const reset = $('preset').checked && !protect;
+
+  progBusy = true; progCancelled = false;
+  $('pfile').disabled = $('palgo').disabled = true;
+  $('pstop').style.display = ''; $('pstop').disabled = false;
+  $('pprog').style.display = 'none';
+  updateProgramForm();
+  const tally = { ok:0, failed:0, skipped:0 };
+  const showTally = () => {
+    $('ptally').textContent = tally.ok + tally.failed + tally.skipped ? `本轮：成功 ${tally.ok} 片，失败 ${tally.failed} 片，跳过 ${tally.skipped} 片` : '';
+  };
+  showTally();
+  let body = null, verify = null, last = null;  // last: [text, ok] of the previous chip
+  let lastUid = '';  // Of the previous chip
+  try {
+    for (let first = true; ; first = false) {
+      if (!first) {
+        if (!$('ploop').checked) break;
+        await waitForRemoval(`${last[0]}。请取下这片，放上下一片…`);
+      }
+      await waitForTarget(first ? '等待目标连接…' : `${last[0]}。等待下一片连接…`);
+      if (!body) {
+        // The target that is connected now: its flash for "auto"
+        status = await api('/api/status');
+        renderProgramAlgos();
+        a = progAlgos.find(x => x.id === a.id);
+        if (!a) throw new Error('选择的 Flash 算法已被删除');
+        if (a.id < 0 && !status.target.flash) throw new Error('当前目标没有烧录驱动，请选择一个 Flash 算法');
+        if (binAddr === null) binAddr = a.size ? a.start : null;
+        const segments = programSegments(a, binAddr);
+        const head = new DataView(new ArrayBuffer(16 + segments.length * 8));
+        let o = 0;
+        const put = v => { head.setUint32(o, v >>> 0, true); o += 4; };
+        put(PROGRAM_MAGIC); put(a.id); put((chip ? PROGRAM_CHIP_ERASE : 0) | (reset ? PROGRAM_RESET : 0) | (unlock ? PROGRAM_UNLOCK : 0) | (protect ? PROGRAM_PROTECT : 0));
+        put(segments.length);
+        segments.forEach(s => { put(s.addr); put(s.data.length); });
+        body = new Blob([head.buffer, ...segments.map(s => s.data)]);
+        verify = verifyRequest(segments);
+      }
+      // Not the first: the chip that was just programmed may be back (pressed
+      // again, or it did not answer for a while). By its unique ID, else by
+      // its content (which read protection hides).
+      const uid = await chipUid();
+      if (!first) {
+        let same;
+        if (uid && lastUid) {
+          same = uid === lastUid;
+        } else {
+          note('pmsg', '比对芯片内容…');
+          same = await holdsFile(verify);
+        }
+        if (same) {
+          tally.skipped++; showTally();
+          last = [uid && lastUid ? '还是上一片芯片（唯一 ID 相同），已跳过' : '这片的内容和文件一致（刚烧过的同一片？），已跳过', true];
+          continue;
+        }
+      }
+      lastUid = uid;
+      checkStopped();
+      programming = true;
+      try {
+        const r = await sendProgram(body);
+        tally.ok++;
+        const after = r.protect ? (r.power_cycle ? '；已写入读保护，目标重新上电后生效' : '；已开启读保护（Level 1），目标重新上电后运行')
+          : !reset ? '；目标停在复位向量' : r.reset ? '；已复位运行' : '；但复位失败，目标未运行';
+        last = [`第 ${tally.ok} 片烧录完成：${bytes(r.bytes)}，用时 ${(r.ms / 1000).toFixed(1)} 秒` + (r.ms > 0 ? `（${(r.bytes / 1.024 / r.ms).toFixed(1)} KB/s）` : '') +
+          `，驱动 ${r.flash}` + (r.unlocked ? '；烧录前已解除读保护' : '') + after, r.protect || !reset || r.reset];
+      } catch (e) {
+        tally.failed++;
+        last = ['烧录失败：' + e.message, false];
+      } finally { programming = false; }
+      showTally();
+      show('pmsg', last[0], last[1]);
+      checkStopped();
+    }
+    show('pmsg', last[0], last[1]);
+  } catch (e) {
+    // Stopped while waiting: what happened to the last chip still counts
+    show('pmsg', e instanceof Stopped && last ? `${last[0]}。已停止` : e.message, e instanceof Stopped && last ? last[1] : false);
+  }
+  progBusy = false;
+  $('pfile').disabled = $('palgo').disabled = false;
+  $('pstop').style.display = 'none';
+  updateProgramForm(); loadStatus();
+};
+renderProgramAlgos();
 
 let fwFile = null;
 $('fw').onchange = () => {
