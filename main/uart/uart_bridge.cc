@@ -1,6 +1,7 @@
 #include "uart_bridge.h"
 #include "settings.h"
 #include "tcp_listener.h"
+#include "access_control.h"
 #if CONFIG_USB_SERIAL_ENABLE
 #include "usb_dap.h"
 #endif
@@ -271,8 +272,18 @@ void UartBridge::Run() {
     int fd = -1;
     std::string client;
     uint8_t buffer[1024];
+    uint32_t access_generation = 0;
     while (true) {
         ApplyLineCoding();
+        // After a change of the access settings
+        auto& access = AccessControl::GetInstance();
+        if (access.GetGeneration() != access_generation) {
+            access_generation = access.GetGeneration();
+            if (fd >= 0 && !access.IsAllowed(AccessControl::Service::kUart, client)) {
+                ESP_LOGW(TAG, "Client %s no longer allowed, closing", client.c_str());
+                Disconnected(fd);
+            }
+        }
 
         // Data from the client, or a new client, or the next look at the UART
         fd_set fds;
@@ -294,6 +305,10 @@ void UartBridge::Run() {
         if (ready > 0 && FD_ISSET(listen_fd_, &fds)) {
             std::string new_client;
             int new_fd = AcceptTcpClient(listen_fd_, &new_client);
+            if (new_fd >= 0 && !AccessControl::GetInstance().Admit(AccessControl::Service::kUart, new_client)) {
+                close(new_fd);
+                new_fd = -1;
+            }
             if (new_fd >= 0) {
                 if (fd >= 0) {
                     ESP_LOGW(TAG, "New client %s replaces %s", new_client.c_str(), client.c_str());

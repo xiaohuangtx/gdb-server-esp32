@@ -11,6 +11,8 @@
 #include "uart_bridge.h"
 #endif
 #include "cmsis_dap.h"
+#include "access_control.h"
+#include "tcp_listener.h"
 #if CONFIG_ELAPHURELINK_ENABLE
 #include "elaphure_link.h"
 #endif
@@ -147,6 +149,9 @@ void WebServer::Start() {
         {"/api/rtt", HTTP_GET, HandleRtt, this},
         {"/api/uart", HTTP_GET, HandleUart, this},
         {"/api/uart/send", HTTP_POST, HandleUartSend, this},
+        {"/api/access", HTTP_GET, HandleGetAccess, this},
+        {"/api/access", HTTP_POST, HandleSetAccess, this},
+        {"/api/access/revoke", HTTP_POST, HandleRevokeAccess, this},
         {"/api/events/token", HTTP_GET, HandleGetEventsToken, this},
         {.uri = "/api/events", .method = HTTP_GET, .handler = HandleEvents, .user_ctx = this,
          .is_websocket = true, .ws_pre_handshake_cb = HandleEventsHandshake},
@@ -238,12 +243,15 @@ bool WebServer::HasPassword() {
 }
 
 void WebServer::SetPassword(const std::string& password) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    password_ = password;
-    // Pages that knew the old password must not keep opening /api/events
-    RenewEventsToken();
-    Settings settings("web", true);
-    settings.SetString("password", password);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        password_ = password;
+        // Pages that knew the old password must not keep opening /api/events
+        RenewEventsToken();
+        Settings settings("web", true);
+        settings.SetString("password", password);
+    }
+    AccessControl::GetInstance().SetPasswordSet(!password.empty());
 }
 
 void WebServer::RenewEventsToken() {
@@ -289,6 +297,10 @@ bool WebServer::IsAuthorized(httpd_req_t* req) {
 
 bool WebServer::CheckAuth(httpd_req_t* req) {
     if (IsAuthorized(req)) {
+        // Logged in: the debug ports let this computer in for a while
+        if (HasPassword()) {
+            AccessControl::GetInstance().Grant(GetPeerAddress(httpd_req_to_sockfd(req)));
+        }
         return true;
     }
 
@@ -350,6 +362,18 @@ static void AddTargetStatus(cJSON* json) {
 #endif
     cJSON_AddBoolToObject(usb_json, "connected", CmsisDap::Usb().IsConnected());
     cJSON_AddNumberToObject(usb_json, "packets", CmsisDap::Usb().GetPacketCount());
+
+    auto access = AccessControl::GetInstance().GetState();
+    cJSON* access_json = cJSON_AddObjectToObject(json, "access");
+    cJSON_AddBoolToObject(access_json, "password", access.password_set);
+    cJSON_AddNumberToObject(access_json, "whitelist", access.whitelist.size());
+    int64_t now = esp_timer_get_time();
+    cJSON_AddNumberToObject(access_json, "grants", std::count_if(access.grants.begin(), access.grants.end(),
+                                                                 [now](const auto& g) { return g.expires_us > now; }));
+    cJSON* services_json = cJSON_AddObjectToObject(access_json, "services");
+    for (int i = 0; i < (int)AccessControl::Service::kCount; i++) {
+        cJSON_AddBoolToObject(services_json, AccessControl::GetServiceKey((AccessControl::Service)i), access.services[i]);
+    }
 
     cJSON* el_json = cJSON_AddObjectToObject(json, "elaphurelink");
 #if CONFIG_ELAPHURELINK_ENABLE
@@ -568,6 +592,169 @@ esp_err_t WebServer::HandleUartSend(httpd_req_t* req) {
 #endif
 }
 
+// Debug services on the network that AccessControl guards, with their ports
+struct AccessService {
+    AccessControl::Service service;
+    int port;
+};
+static const AccessService kAccessServices[] = {
+    {AccessControl::Service::kGdb, CONFIG_GDB_SERVER_PORT},
+    {AccessControl::Service::kRtt, CONFIG_RTT_SERVER_PORT},
+#if CONFIG_UART_BRIDGE_ENABLE
+    {AccessControl::Service::kUart, CONFIG_UART_BRIDGE_PORT},
+#endif
+#if CONFIG_ELAPHURELINK_ENABLE
+    {AccessControl::Service::kElaphureLink, CONFIG_ELAPHURELINK_PORT},
+#endif
+};
+
+// {"password", "hours", "max_hours", "whitelist": [...],
+//  "services": [{"key", "port", "enabled"}], "grants": [{"ip", "mac", "remaining" (s, <= 0: run out)}],
+//  "refused": [{"ip", "mac", "service", "ago" (s), "count"}], "you": {"ip", "mac"}}
+esp_err_t WebServer::HandleGetAccess(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    auto state = AccessControl::GetInstance().GetState();
+    int64_t now = esp_timer_get_time();
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddBoolToObject(json, "password", state.password_set);
+    cJSON_AddNumberToObject(json, "hours", state.grant_hours);
+    cJSON_AddNumberToObject(json, "max_hours", AccessControl::kMaxGrantHours);
+    cJSON* whitelist = cJSON_AddArrayToObject(json, "whitelist");
+    for (const auto& entry : state.whitelist) {
+        cJSON_AddItemToArray(whitelist, cJSON_CreateString(entry.c_str()));
+    }
+    cJSON* services = cJSON_AddArrayToObject(json, "services");
+    for (const auto& service : kAccessServices) {
+        cJSON* item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "key", AccessControl::GetServiceKey(service.service));
+        cJSON_AddNumberToObject(item, "port", service.port);
+        cJSON_AddBoolToObject(item, "enabled", state.services[(int)service.service]);
+        cJSON_AddItemToArray(services, item);
+    }
+    cJSON* grants = cJSON_AddArrayToObject(json, "grants");
+    for (const auto& grant : state.grants) {
+        cJSON* item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "ip", grant.ip.c_str());
+        cJSON_AddStringToObject(item, "mac", grant.mac.c_str());
+        cJSON_AddNumberToObject(item, "remaining", (double)((grant.expires_us - now) / 1000000));
+        cJSON_AddItemToArray(grants, item);
+    }
+    cJSON* refused = cJSON_AddArrayToObject(json, "refused");
+    for (const auto& refusal : state.refusals) {
+        cJSON* item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "ip", refusal.ip.c_str());
+        cJSON_AddStringToObject(item, "mac", refusal.mac.c_str());
+        cJSON_AddStringToObject(item, "service", AccessControl::GetServiceKey(refusal.service));
+        cJSON_AddNumberToObject(item, "ago", (double)((now - refusal.time_us) / 1000000));
+        cJSON_AddNumberToObject(item, "count", refusal.count);
+        cJSON_AddItemToArray(refused, item);
+    }
+    std::string ip = GetPeerAddress(httpd_req_to_sockfd(req));
+    cJSON* you = cJSON_AddObjectToObject(json, "you");
+    cJSON_AddStringToObject(you, "ip", ip.c_str());
+    cJSON_AddStringToObject(you, "mac", AccessControl::LookupMac(ip).c_str());
+    return SendJson(req, json);
+}
+
+// Every field is optional: {"hours", "whitelist": [...], "services": {"gdb": true, ...}}
+esp_err_t WebServer::HandleSetAccess(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    if (json == nullptr) {
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    auto& access = AccessControl::GetInstance();
+    cJSON* hours = cJSON_GetObjectItem(json, "hours");
+    cJSON* whitelist = cJSON_GetObjectItem(json, "whitelist");
+    cJSON* services = cJSON_GetObjectItem(json, "services");
+
+    // Validate everything before saving anything
+    std::string error;
+    if (hours != nullptr && (!cJSON_IsNumber(hours) || hours->valuedouble != hours->valueint || hours->valueint < 1 ||
+                             hours->valueint > AccessControl::kMaxGrantHours)) {
+        error = "放行时长必须是 1 到 " + std::to_string(AccessControl::kMaxGrantHours) + " 之间的整数（小时）";
+    }
+    std::vector<std::pair<AccessControl::Service, bool>> switches;
+    if (services != nullptr) {
+        if (!cJSON_IsObject(services)) {
+            error = "服务开关格式错误";
+        }
+        cJSON* item = nullptr;
+        cJSON* list = cJSON_IsObject(services) ? services : nullptr;
+        cJSON_ArrayForEach(item, list) {
+            const AccessService* found = nullptr;
+            for (const auto& service : kAccessServices) {
+                if (strcmp(item->string, AccessControl::GetServiceKey(service.service)) == 0) {
+                    found = &service;
+                }
+            }
+            if (found == nullptr || !cJSON_IsBool(item)) {
+                error = std::string("未知的服务：") + item->string;
+                break;
+            }
+            switches.emplace_back(found->service, cJSON_IsTrue(item));
+        }
+    }
+    std::vector<std::string> entries;
+    if (whitelist != nullptr) {
+        cJSON* item = nullptr;
+        if (!cJSON_IsArray(whitelist)) {
+            error = "白名单格式错误";
+        }
+        cJSON* list = cJSON_IsArray(whitelist) ? whitelist : nullptr;
+        cJSON_ArrayForEach(item, list) {
+            if (!cJSON_IsString(item)) {
+                error = "白名单格式错误";
+                break;
+            }
+            entries.push_back(item->valuestring);
+        }
+    }
+    if (error.empty() && whitelist != nullptr) {
+        // Checks every entry before changing anything
+        std::string bad;
+        if (!access.SetWhitelist(entries, &bad)) {
+            error = bad.empty() ? "白名单最多 " + std::to_string(AccessControl::kMaxWhitelist) + " 条"
+                                : "白名单这一条格式不对：" + bad + "（应为 IP、网段如 192.168.1.0/24、IPv6 或 MAC 地址）";
+        }
+    }
+    cJSON_Delete(json);
+    if (!error.empty()) {
+        return SendError(req, "400 Bad Request", error);
+    }
+    if (hours != nullptr) {
+        access.SetGrantHours(hours->valueint);
+    }
+    for (const auto& [service, enabled] : switches) {
+        access.SetServiceEnabled(service, enabled);
+    }
+    Self(req)->CheckSoon();
+    return SendOk(req);
+}
+
+// {"ip"}: ends that computer's grant (it gets a new one by logging in again)
+esp_err_t WebServer::HandleRevokeAccess(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    if (json == nullptr) {
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    const char* ip = GetJsonString(json, "ip");
+    if (ip == nullptr) {
+        cJSON_Delete(json);
+        return SendError(req, "400 Bad Request", "缺少 IP 地址");
+    }
+    AccessControl::GetInstance().Revoke(ip);
+    cJSON_Delete(json);
+    return SendOk(req);
+}
+
 // Before the WebSocket upgrade. Any site can open a WebSocket to the device
 // (there is no CORS for them), so check that the admin page itself asks.
 // Browsers do not reliably attach the cached Basic credentials to a WebSocket
@@ -707,6 +894,7 @@ static size_t StatusFingerprint() {
         (double)rtt.active, (double)rtt.connected, (double)rtt.found, (double)rtt.address,
         (double)rtt.search_start, (double)rtt.search_size,
         (double)Probe::GetInstance().GetClock(),
+        (double)AccessControl::GetInstance().GetGeneration(),
 #if CONFIG_UART_BRIDGE_ENABLE
         (double)uart.running, (double)uart.connected, (double)uart.baud, (double)uart.usb_open,
 #endif
@@ -908,6 +1096,10 @@ esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
     }
 #endif
     if (password != nullptr) {
+        // Whoever sets the password keeps the debug ports
+        if (password->valuestring[0]) {
+            AccessControl::GetInstance().Grant(GetPeerAddress(httpd_req_to_sockfd(req)));
+        }
         self->SetPassword(password->valuestring);
         ESP_LOGI(TAG, "Admin password %s", password->valuestring[0] ? "changed" : "removed");
     }

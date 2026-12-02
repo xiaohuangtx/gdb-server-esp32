@@ -12,4 +12,8 @@ int OpenTcpListener(int port);
 // peer: the client address ("192.168.1.10", or an IPv6 address).
 int AcceptTcpClient(int listen_fd, std::string* peer);
 
+// The address of the other end of a connected socket, as AcceptTcpClient
+// gives it (IPv4 clients of the dual stack socket as plain IPv4). "" if unknown.
+std::string GetPeerAddress(int fd);
+
 #endif // TCP_LISTENER_H

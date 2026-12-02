@@ -1,6 +1,7 @@
 #include "elaphure_link.h"
 #include "cmsis_dap.h"
 #include "tcp_listener.h"
+#include "access_control.h"
 
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
@@ -86,6 +87,7 @@ void ElaphureLink::Run() {
     std::vector<uint8_t> out;      // Responses to send
     std::vector<uint8_t> response(dap.GetPacketSize());
     uint8_t buffer[1460];
+    uint32_t access_generation = 0;
     while (true) {
         fd_set fds;
         FD_ZERO(&fds);
@@ -93,13 +95,31 @@ void ElaphureLink::Run() {
         if (fd >= 0) {
             FD_SET(fd, &fds);
         }
-        if (select(std::max(fd, listen_fd_) + 1, &fds, nullptr, nullptr, nullptr) <= 0) {
+        // At least once a second, for changes of the access settings
+        struct timeval tv = {.tv_sec = 1, .tv_usec = 0};
+        int ready = select(std::max(fd, listen_fd_) + 1, &fds, nullptr, nullptr, &tv);
+        auto& access = AccessControl::GetInstance();
+        if (access.GetGeneration() != access_generation) {
+            access_generation = access.GetGeneration();
+            if (fd >= 0 && !access.IsAllowed(AccessControl::Service::kElaphureLink, client)) {
+                ESP_LOGW(TAG, "Client %s no longer allowed, closing", client.c_str());
+                Disconnected(fd);
+            }
+        }
+        if (ready < 0) {
             vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        if (ready == 0) {
             continue;
         }
         if (FD_ISSET(listen_fd_, &fds)) {
             std::string new_client;
             int new_fd = AcceptTcpClient(listen_fd_, &new_client);
+            if (new_fd >= 0 && !access.Admit(AccessControl::Service::kElaphureLink, new_client)) {
+                close(new_fd);
+                new_fd = -1;
+            }
             if (new_fd >= 0) {
                 if (fd >= 0) {
                     ESP_LOGW(TAG, "New client %s replaces %s", new_client.c_str(), client.c_str());

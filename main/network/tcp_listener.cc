@@ -33,14 +33,7 @@ int OpenTcpListener(int port) {
     return fd;
 }
 
-int AcceptTcpClient(int listen_fd, std::string* peer) {
-    struct sockaddr_storage addr = {};
-    socklen_t addr_length = sizeof(addr);
-    int fd = accept(listen_fd, (struct sockaddr*)&addr, &addr_length);
-    if (fd < 0) {
-        return -1;
-    }
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
+static std::string AddressText(const struct sockaddr_storage& addr) {
     char text[48] = "";
     if (addr.ss_family == AF_INET) {
         inet_ntoa_r(((struct sockaddr_in*)&addr)->sin_addr, text, sizeof(text));
@@ -56,6 +49,26 @@ int AcceptTcpClient(int listen_fd, std::string* peer) {
         }
 #endif
     }
-    *peer = text;
+    return text;
+}
+
+int AcceptTcpClient(int listen_fd, std::string* peer) {
+    struct sockaddr_storage addr = {};
+    socklen_t addr_length = sizeof(addr);
+    int fd = accept(listen_fd, (struct sockaddr*)&addr, &addr_length);
+    if (fd < 0) {
+        return -1;
+    }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
+    *peer = AddressText(addr);
     return fd;
+}
+
+std::string GetPeerAddress(int fd) {
+    struct sockaddr_storage addr = {};
+    socklen_t addr_length = sizeof(addr);
+    if (getpeername(fd, (struct sockaddr*)&addr, &addr_length) != 0) {
+        return "";
+    }
+    return AddressText(addr);
 }

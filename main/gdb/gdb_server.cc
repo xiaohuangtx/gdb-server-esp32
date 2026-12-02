@@ -4,6 +4,7 @@
 #include "encoding.h"
 #include "settings.h"
 #include "tcp_listener.h"
+#include "access_control.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -102,9 +103,13 @@ void GdbServer::Run() {
             max_fd = std::max(max_fd, fd);
             buffered = buffered || session->connection.HasBufferedData();
         }
-        // A running target is checked for a halt every kPollIntervalMs
+        // A running target is checked for a halt every kPollIntervalMs;
+        // otherwise once a second, for changes of the access settings
         struct timeval tv = {.tv_sec = 0, .tv_usec = buffered ? 0 : kPollIntervalMs * 1000};
-        int ready = select(max_fd + 1, &fds, nullptr, nullptr, buffered || running_ ? &tv : nullptr);
+        if (!buffered && !running_) {
+            tv = {.tv_sec = 1, .tv_usec = 0};
+        }
+        int ready = select(max_fd + 1, &fds, nullptr, nullptr, &tv);
         if (ready < 0) {
             ESP_LOGW(TAG, "select failed, errno %d", errno);
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -128,6 +133,8 @@ void GdbServer::Run() {
             }
         }
 
+        CheckAccess();
+
         int64_t now = esp_timer_get_time();
         if (running_ && now - last_poll >= kPollIntervalMs * 1000) {
             last_poll = now;
@@ -144,6 +151,10 @@ void GdbServer::AcceptClients() {
         int fd = AcceptTcpClient(listen_fd_, &client);
         if (fd < 0) {
             return;
+        }
+        if (!AccessControl::GetInstance().Admit(AccessControl::Service::kGdb, client)) {
+            close(fd);
+            continue;
         }
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -231,6 +242,25 @@ void GdbServer::CloseSession(Session* session) {
             sessions_.erase(it);
             break;
         }
+    }
+}
+
+void GdbServer::CheckAccess() {
+    auto& access = AccessControl::GetInstance();
+    uint32_t generation = access.GetGeneration();
+    if (generation == access_generation_) {
+        return;
+    }
+    access_generation_ = generation;
+    std::vector<Session*> refused;
+    for (auto& session : sessions_) {
+        if (!access.IsAllowed(AccessControl::Service::kGdb, session->client)) {
+            refused.push_back(session.get());
+        }
+    }
+    for (Session* session : refused) {
+        ESP_LOGW(TAG, "GDB from %s no longer allowed, closing", session->client.c_str());
+        CloseSession(session);
     }
 }
 

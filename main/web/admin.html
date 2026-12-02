@@ -170,6 +170,19 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
     <label>确认新密码</label><input type="password" id="pw2" maxlength="64" autocomplete="new-password">
     <div class="actions"><button class="primary" id="pwsave">设置密码</button><button class="danger" id="pwclear">取消密码</button><span class="msg" id="pwmsg"></span></div>
   </div>
+  <div class="card">
+    <h2>访问控制 <span id="acstate"></span><span class="spacer"></span><button id="acrefresh">刷新</button></h2>
+    <div class="hint" id="achint"></div>
+    <label>开放的服务</label>
+    <div class="actions" style="margin-top:4px" id="acservices"></div>
+    <label>登录后台后放行（小时）</label><input type="number" id="achours" min="1" max="720" step="1">
+    <label>白名单（每行一个，不用登录就能连接）</label>
+    <textarea id="acwhite" rows="4" placeholder="192.168.1.50&#10;192.168.1.0/24&#10;fe80::1c2b:3cff:fe4d:5e6f&#10;aa:bb:cc:dd:ee:ff"></textarea>
+    <div class="hint">可以写 IP 地址、网段（如 192.168.1.0/24）、IPv6 地址或 MAC 地址。MAC 地址同时匹配这台电脑的 IPv4 和 IPv6 地址，但只在同一个局域网内有效（经过路由器的连接看不到 MAC）。<span id="acyou"></span></div>
+    <div class="actions"><button class="primary" id="acsave">保存</button><span class="msg" id="acmsg"></span></div>
+    <div class="group"><h3>已放行（登录过后台）</h3><div id="acgrants"></div></div>
+    <div class="group"><h3>最近被拒绝的连接</h3><div id="acrefused"></div></div>
+  </div>
 </section>
 
 <section id="program">
@@ -342,6 +355,7 @@ function tabLoads(name) {
            uart: [[uartLog.load, 'uart', 1000], [loadStatus, 'status', 3000]],
            flm: [[loadFlm, 'status', 5000]],
            program: [[loadStatus, 'status', 3000], [loadFlm, 'status', 5000]],
+           settings: [[loadAccess, 'status', 5000]],
            system: [[sysLog.load, 'logs', 3000]] }[name] || [];
 }
 function switchTab(name) {
@@ -352,7 +366,7 @@ function switchTab(name) {
   if (name === 'system') sysLog.follow = true;
   if (name === 'rtt') rttLog.follow = true;
   if (name === 'uart') uartLog.follow = true;
-  if (name === 'settings') loadConfig();
+  if (name === 'settings') { loadConfig(); acEdited = false; }
   if (name === 'wifi') loadWifi();
   const loads = tabLoads(name);
   loads.forEach(([load]) => load());
@@ -395,19 +409,24 @@ const loadStatus = single(async () => {
   $('target').innerHTML = kv(target);
   $('tconnect').textContent = t.attached ? '重新连接' : '连接';
 
+  // Services switched off in the access settings
+  const ac = s.access, on = key => ac.services[key] !== false, off = '已关闭（「设置」页访问控制）';
   $('servers').innerHTML = kv([
-    ['GDB（端口 ' + g.port + '）', (g.connected ? `${g.client} 已连接，目标${g.running ? '运行中' : '已暂停'}` : '未连接')
+    ['GDB（端口 ' + g.port + '）', !on('gdb') ? off : (g.connected ? `${g.client} 已连接，目标${g.running ? '运行中' : '已暂停'}` : '未连接')
       + (g.watchers ? `；另有 ${g.watchers} 个只读连接（Live Watch）` : '')],
-    ['RTT（端口 ' + r.port + '）', r.connected ? r.client + ' 已连接' : '未连接'],
+    ['RTT（端口 ' + r.port + '）', !on('rtt') ? off : r.connected ? r.client + ' 已连接' : '未连接'],
     ['RTT 控制块', !r.active ? '有客户端连接或打开「RTT」页时查找' : r.found ? `${hex(r.address)}（上行 ${bytes(r.up_size)}，下行 ${bytes(r.down_size)}）`
       : `在 ${hex(r.search_start)} 起 ${bytes(r.search_size)} 内查找中…`],
     ['RTT 收发', r.active ? `收 ${bytes(r.up_bytes)}，发 ${bytes(r.down_bytes)}` : '-'],
     ...(u.enabled ? [['串口（端口 ' + u.port + '）', !u.running ? '启动失败，见「系统」页日志' :
+      !on('uart') ? '网络端口已关闭' + (u.usb ? '，USB ' + usbSerial(s, u) : '') :
       `${u.connected ? u.client + ' 已连接' : '未连接'}${u.usb ? '，USB ' + usbSerial(s, u) : ''}；${u.baud} ${u.format}，收 ${bytes(u.rx_bytes)}，发 ${bytes(u.tx_bytes)}`]] : []),
     ['USB CMSIS-DAP', !s.usb.enabled ? '本芯片不支持' : !s.usb.mounted ? '未连接电脑' :
       s.usb.connected ? `主机使用中（${s.usb.packets} 个包）` : '已连接电脑，空闲'],
-    ...(s.elaphurelink.enabled ? [['elaphureLink（端口 ' + s.elaphurelink.port + '）', !s.elaphurelink.connected ? '未连接' :
-      `${s.elaphurelink.client} 已连接，` + (s.elaphurelink.dap_connected ? `调试中（${s.elaphurelink.packets} 个包）` : '空闲')]] : [])]);
+    ...(s.elaphurelink.enabled ? [['elaphureLink（端口 ' + s.elaphurelink.port + '）', !on('elaphurelink') ? off : !s.elaphurelink.connected ? '未连接' :
+      `${s.elaphurelink.client} 已连接，` + (s.elaphurelink.dap_connected ? `调试中（${s.elaphurelink.packets} 个包）` : '空闲')]] : []),
+    ['访问控制', !ac.password ? '未启用：没有设置管理密码，局域网内都能连接调试端口' :
+      `已启用：白名单 ${ac.whitelist} 条，已放行 ${ac.grants} 台登录过后台的电脑`]]);
   $('rttstate').innerHTML = t.external ? `<span class="badge gray">${esc(t.external_host)} 使用中</span>` :
     !t.attached ? '<span class="badge gray">目标未连接</span>' : !r.active ? '<span class="badge gray">未读取</span>' :
     r.found ? `<span class="badge">控制块 ${hex(r.address)}</span>` : '<span class="badge gray">查找控制块…</span>';
@@ -495,6 +514,69 @@ $('rttsave').onclick = async () => {
   try { await postJson('/api/config', { rtt_search_start: start, rtt_search_size: size }); show('rttmsg', '已保存，重启后恢复默认值', true); }
   catch (e) { show('rttmsg', e.message); }
 };
+// Access control (settings tab). The inputs are only filled in while the user
+// has not changed them.
+const AC_SERVICES = { gdb:'GDB', rtt:'RTT', uart:'串口透传', elaphurelink:'elaphureLink' };
+let acEdited = false, acYou = null;
+function ago(seconds) {
+  return seconds < 60 ? seconds + ' 秒前' : seconds < 3600 ? Math.floor(seconds / 60) + ' 分钟前' : Math.floor(seconds / 3600) + ' 小时前';
+}
+function remaining(seconds) {
+  if (seconds <= 0) return '已过期（已连接的不断开，新连接不再放行）';
+  const h = Math.floor(seconds / 3600), m = Math.floor(seconds % 3600 / 60);
+  return '还剩 ' + (h ? h + ' 小时 ' : '') + m + ' 分钟';
+}
+const loadAccess = single(async () => {
+  let a;
+  try { a = await api('/api/access', { cache:'no-store' }); } catch (e) { return; }
+  $('acstate').innerHTML = a.password ? '<span class="badge">已启用</span>' : '<span class="badge gray">未启用</span>';
+  $('achint').textContent = a.password
+    ? '调试端口（GDB、RTT、串口透传、elaphureLink）只接受白名单里的电脑，以及最近登录过本页面的电脑。打开本页面并登录即放行当前电脑。'
+    : '没有设置管理密码，局域网内所有人都能连接调试端口。设置管理密码后启用：只接受白名单里的电脑和登录过本页面的电脑。下面的白名单和时长现在就可以设置。';
+  if (!acEdited) {
+    $('acservices').innerHTML = a.services.map(svc =>
+      `<label class="check" style="margin:0 12px 0 0"><input type="checkbox" data-svc="${svc.key}"${svc.enabled ? ' checked' : ''}>${AC_SERVICES[svc.key] || svc.key}（${svc.port}）</label>`).join('');
+    $('acservices').querySelectorAll('input').forEach(i => i.onchange = () => { acEdited = true; });
+    $('achours').value = a.hours;
+    $('achours').max = a.max_hours;
+    $('acwhite').value = a.whitelist.join('\n');
+  }
+  acYou = a.you;
+  $('acyou').innerHTML = a.you.ip ? ` 本机：${esc(a.you.ip)}${a.you.mac ? '，MAC ' + esc(a.you.mac) : ''} <button id="acaddme" style="padding:2px 10px;font-size:12px">把本机加入白名单</button>` : '';
+  if ($('acaddme')) $('acaddme').onclick = () => {
+    const line = acYou.mac || acYou.ip, lines = $('acwhite').value.split('\n').map(l => l.trim()).filter(Boolean);
+    if (!lines.includes(line)) $('acwhite').value = [...lines, line].join('\n');
+    acEdited = true;
+    note('acmsg', '已加入，点「保存」生效');
+  };
+  $('acgrants').innerHTML = a.grants.length ? a.grants.map(g =>
+    `<div class="rule"><span>${esc(g.ip)}${g.mac ? '（' + esc(g.mac) + '）' : ''}${acYou && g.ip === acYou.ip ? ' <span class="badge">本机</span>' : ''}，${remaining(g.remaining)}</span>` +
+    `<button data-ip="${esc(g.ip)}">撤销</button></div>`).join('') : '<div class="hint">没有</div>';
+  $('acgrants').querySelectorAll('button').forEach(b => b.onclick = async () => {
+    try { await postJson('/api/access/revoke', { ip: b.dataset.ip }); show('acmsg', '已撤销 ' + b.dataset.ip + '，它已有的连接也已断开', true); }
+    catch (e) { show('acmsg', e.message); }
+    loadAccess();
+  });
+  $('acrefused').innerHTML = a.refused.length ? a.refused.map(r =>
+    `<div class="rule"><span>${esc(r.ip)}${r.mac ? '（' + esc(r.mac) + '）' : ''} → ${AC_SERVICES[r.service] || r.service}，${ago(r.ago)}${r.count > 1 ? `，共 ${r.count} 次` : ''}</span></div>`).join('')
+    : '<div class="hint">没有</div>';
+});
+['achours', 'acwhite'].forEach(id => $(id).oninput = () => { acEdited = true; });
+$('acrefresh').onclick = () => { acEdited = false; loadAccess(); };
+$('acsave').onclick = async () => {
+  const hours = Number($('achours').value);
+  if (!Number.isInteger(hours) || hours < 1 || hours > Number($('achours').max)) return show('acmsg', '放行时长请输入 1 到 ' + $('achours').max + ' 之间的整数');
+  const services = {};
+  $('acservices').querySelectorAll('input').forEach(i => { services[i.dataset.svc] = i.checked; });
+  const whitelist = $('acwhite').value.split('\n').map(l => l.trim()).filter(Boolean);
+  try {
+    await postJson('/api/access', { hours, whitelist, services });
+    acEdited = false;
+    show('acmsg', '已保存，不再允许的连接已断开', true);
+    loadAccess();
+  } catch (e) { show('acmsg', e.message); }
+};
+
 async function setPassword(pw) {
   try {
     await postJson('/api/config', { password: pw });

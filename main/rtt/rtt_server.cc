@@ -1,6 +1,7 @@
 #include "rtt_server.h"
 #include "probe.h"
 #include "tcp_listener.h"
+#include "access_control.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -93,6 +94,10 @@ void RttServer::Run() {
         std::string client;
         if (select(listen_fd_ + 1, &fds, nullptr, nullptr, &tv) > 0) {
             fd = AcceptTcpClient(listen_fd_, &client);
+            if (fd >= 0 && !AccessControl::GetInstance().Admit(AccessControl::Service::kRtt, client)) {
+                close(fd);
+                fd = -1;
+            }
         }
         if (fd >= 0 || IsWatched()) {
             Serve(fd, client);
@@ -167,6 +172,10 @@ void RttServer::Serve(int fd, std::string client) {
         if (ready > 0 && FD_ISSET(listen_fd_, &fds)) {
             std::string new_client;
             int new_fd = AcceptTcpClient(listen_fd_, &new_client);
+            if (new_fd >= 0 && !AccessControl::GetInstance().Admit(AccessControl::Service::kRtt, new_client)) {
+                close(new_fd);
+                new_fd = -1;
+            }
             if (new_fd >= 0) {
                 if (fd >= 0) {
                     ESP_LOGW(TAG, "New client %s replaces %s", new_client.c_str(), client.c_str());
@@ -175,6 +184,16 @@ void RttServer::Serve(int fd, std::string client) {
                 fd = new_fd;
                 client = new_client;
                 Connected(fd, client);
+            }
+        }
+
+        // After a change of the access settings
+        auto& access = AccessControl::GetInstance();
+        if (access.GetGeneration() != access_generation_) {
+            access_generation_ = access.GetGeneration();
+            if (fd >= 0 && !access.IsAllowed(AccessControl::Service::kRtt, client)) {
+                ESP_LOGW(TAG, "Client %s no longer allowed, closing", client.c_str());
+                Disconnected(fd);
             }
         }
 

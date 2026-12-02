@@ -92,6 +92,7 @@ private:
     void Lost();
 
     int listen_fd_ = -1;
+    uint32_t access_generation_ = 0;  // AccessControl::GetGeneration() last checked
     std::atomic<int64_t> watch_until_us_ = 0;
     TextRing log_;
     std::function<void()> output_callback_;

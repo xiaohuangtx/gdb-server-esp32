@@ -74,6 +74,8 @@ private:
     void EndPrimary();
     void CloseSession(Session* session);
     bool HasSession(const Session* session) const;
+    // Closes the sessions the access settings no longer allow, after a change
+    void CheckAccess();
     void UpdateStatus();
 
     // Each returns false when the session ends
@@ -130,6 +132,7 @@ private:
     bool running_ = false;      // Resumed, waiting for a halt
     bool interrupted_ = false;  // Halted by Ctrl-C
     bool has_fpu_ = false;      // As told to GDB in target.xml
+    uint32_t access_generation_ = 0;  // AccessControl::GetGeneration() last checked
     // Software breakpoints: address -> original instruction
     std::map<uint32_t, uint16_t> sw_breakpoints_;
     // "load" in progress, and the flash driver it programs through

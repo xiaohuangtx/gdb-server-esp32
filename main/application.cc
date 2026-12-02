@@ -2,6 +2,7 @@
 #include "probe.h"
 #include "gdb_server.h"
 #include "rtt_server.h"
+#include "access_control.h"
 #if CONFIG_UART_BRIDGE_ENABLE
 #include "uart_bridge.h"
 #endif
@@ -55,6 +56,8 @@ void Application::Initialize() {
     device_name_ = MakeDeviceName(CONFIG_WIFI_AP_SSID_PREFIX);
 
     Probe::GetInstance().Initialize();
+    // Before any server takes connections
+    AccessControl::GetInstance().Initialize();
     InitializeButtons();
 #if CONFIG_USB_DAP_ENABLE
     UsbDap::Start();

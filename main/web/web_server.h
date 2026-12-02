@@ -16,7 +16,11 @@
  * device and target status, GDB / RTT connections, SWD clock, saved Wi-Fi
  * networks, flash algorithms (.FLM) for the target, programming .hex / .bin
  * files into the target, firmware upload (OTA),
- * logs, RTT output, the target's UART (UartBridge), reboot.
+ * logs, RTT output, the target's UART (UartBridge), who may connect to the
+ * debug ports (AccessControl), reboot.
+ *
+ * Every authorized request lets the client's computer connect to the debug
+ * ports for a while (AccessControl::Grant) when a password is set.
  *
  * If an admin password is set (NVS namespace "web", key "password", falling
  * back to CONFIG_WEB_ADMIN_PASSWORD), every request needs HTTP Basic auth
@@ -79,6 +83,9 @@ private:
     static esp_err_t HandleRtt(httpd_req_t* req);
     static esp_err_t HandleUart(httpd_req_t* req);
     static esp_err_t HandleUartSend(httpd_req_t* req);
+    static esp_err_t HandleGetAccess(httpd_req_t* req);
+    static esp_err_t HandleSetAccess(httpd_req_t* req);
+    static esp_err_t HandleRevokeAccess(httpd_req_t* req);
     static esp_err_t HandleGetEventsToken(httpd_req_t* req);
     static esp_err_t HandleEventsHandshake(httpd_req_t* req);
     static esp_err_t HandleEvents(httpd_req_t* req);
