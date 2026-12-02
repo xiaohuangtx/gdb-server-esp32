@@ -11,8 +11,8 @@
 - 调试：所有 Cortex-M（M0 / M0+ / M3 / M4 / M7 / M23 / M33 / M55…）通用。支持暂停 / 继续 / 单步、寄存器（含 FPU 的 d0–d15、fpscr，以及 msp / psp / primask / basepri / faultmask / control）、内存读写、FPB 硬件断点、RAM 中的软件断点（BKPT）、DWT 观察点（watch / rwatch / awatch）
 - 烧录：GDB `load` 通过 `vFlash` 命令写入 Flash，写完逐块读回校验。默认**增量烧录**：每个扇区先和 Flash 里现有的内容比对，没变的扇区不擦不写，重复 `load` 同一个或只改了一点的固件快得多，见[增量烧录](#增量烧录)。支持 `qCRC`，`compare-sections` 由设备计算 CRC，不用把内容读回电脑。内置 **STM32F0 / F1 / F3** 的驱动（及兼容芯片，包括用 Cortex-M0+ 内核、自报 F0 型号的兼容 F072）；其他芯片在管理后台上传芯片 CMSIS-Pack 里的 **FLM 烧录算法**即可 `load`，见[上传 FLM 烧录算法](#上传-flm-烧录算法)。不用 GDB 时也可以在管理后台直接烧录 `.hex` / `.bin` 文件，见[在管理后台烧录 hex / bin](#在管理后台烧录-hex--bin)
 - RTT：TCP 端口 19021（和 J-Link 的 RTT telnet 端口相同）转发通道 0，双向收发。目标运行中也能用，可以和 GDB 同时使用；目标复位或换固件后自动重新查找控制块。管理后台「RTT」页也能直接查看输出
-- 串口透传：目标的串口通过 TCP 端口 19022 双向收发（相当于一个 Wi-Fi 串口线），波特率可在管理后台设置；收到的内容一直缓存，管理后台「串口」页可以查看、发送文本或十六进制
-- USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标
+- 串口透传：目标的串口通过 TCP 端口 19022 双向收发（相当于一个 Wi-Fi 串口线），波特率、数据位、校验、停止位可在管理后台设置；收到的内容一直缓存，管理后台「串口」页可以查看、发送文本或十六进制。有原生 USB 的芯片上，同一个串口也出现在 USB 上（USB 虚拟串口），可以和 USB CMSIS-DAP 同时使用
+- USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标（USB 虚拟串口不受影响）
 - 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP
 - Wi-Fi：保存多个 SSID，没有配置或连接超时就自动开启配网热点
 - 多个 GDB 连接：第一个连接控制目标；之后的连接是只读监视连接，不暂停目标，目标运行中也能读写内存，可用于 Cortex-Debug 的 Live Watch。监视连接一旦发出运行控制、断点、写寄存器、烧录或 `monitor` 命令，就接管为控制连接，替换掉旧的（例如 Wi-Fi 断线后残留的旧连接）
@@ -53,10 +53,10 @@ gdb-server-esp32/
     ├── rtt/
     │   └── rtt_server.*   # RTT：查找控制块、轮询上行缓冲区、写入下行缓冲区、缓存上行输出给管理后台
     ├── uart/
-    │   └── uart_bridge.*  # 串口透传：UART1 ↔ TCP，缓存收到的内容给管理后台
+    │   └── uart_bridge.*  # 串口透传：UART1 ↔ TCP / USB 虚拟串口，缓存收到的内容给管理后台
     ├── usb/
     │   ├── cmsis_dap.*    # CMSIS-DAP 命令处理（与传输方式无关）
-    │   └── usb_dap.*      # TinyUSB：USB 描述符、MS OS 2.0、收发包任务
+    │   └── usb_dap.*      # TinyUSB：USB 描述符（CMSIS-DAP + CDC 虚拟串口复合设备）、MS OS 2.0、收发包任务
     ├── network/
     │   ├── wifi_service.* # Wi-Fi 连接（扫描 → 连接最强的已保存 Wi-Fi → 重试）+ 配网模式切换
     │   ├── wifi_store.*   # 已保存的 Wi-Fi（NVS namespace `wifi`）
@@ -145,7 +145,9 @@ nc gdb-a1b2c3.local 19021
 nc gdb-a1b2c3.local 19022
 ```
 
-   ESP32 的 GPIO17 接目标 RX、GPIO18 接目标 TX，默认 115200 8N1，在管理后台「串口」页修改波特率（保存在 NVS）。收到的内容转发给客户端，键入的内容从 TX 发出；`nc` 发送的是原始字节，不要用 `telnet`（会夹带协商字节）。
+   ESP32 的 GPIO17 接目标 RX、GPIO18 接目标 TX，默认 115200 8N1，在管理后台「串口」页修改波特率、数据位（5~8）、校验（无 / 奇 / 偶）、停止位（1 / 1.5 / 2），保存在 NVS。收到的内容转发给客户端，键入的内容从 TX 发出；`nc` 发送的是原始字节，不要用 `telnet`（会夹带协商字节）。
+
+   也可以用 USB：接上原生 USB 口后电脑上会多出一个串口（macOS `/dev/cu.usbmodemXXXX`，Linux `/dev/ttyACMx`，Windows 的 COM 口，Win10 起免驱），用任何串口工具打开即可，见 [USB 虚拟串口](#usb-虚拟串口)。Wi-Fi、USB、管理后台三处收到的是同一份数据，都能发送。
 
    目标串口收到的内容一直缓存在 ESP32 内存中（有 PSRAM 时 32KB，否则 4KB），没有客户端连接时也不丢，管理后台「串口」页可以查看和下载，也能发送一行文本（可选追加 CR LF / LF / CR）或十六进制字节（例如 `05 10`）。只有一个客户端，新连接会替换旧连接；客户端 5 秒收不下数据就断开它，以免拖住串口。
 
@@ -181,9 +183,20 @@ pyocd flash -t stm32f072rb firmware.hex
 probe-rs run --chip STM32F072RBTx firmware.elf
 ```
 
-- 只支持 SWD（没有 JTAG、SWO，串口透传只走 Wi-Fi，USB 上还没有虚拟串口）
+- 只支持 SWD（没有 JTAG、SWO）
 - USB 主机发出连接以外的命令后，GDB 和 RTT 会暂停访问目标，直到主机执行 `DAP_Disconnect`，或者 3 秒没有新命令。之后 GDB 和 RTT 会重新连接目标
 - 默认 VID / PID 为 `0x303A:0x4010`（Espressif VID 下 TinyUSB 的测试 PID），开发用没问题；做成产品时，到 Espressif 免费申请一个 PID，在 menuconfig 中修改
+
+### USB 虚拟串口
+
+启用串口透传时（默认），USB 设备是复合设备：CMSIS-DAP（接口 0）加一个 CDC 虚拟串口（接口 1、2），电脑上同时出现调试器和串口。虚拟串口只接 ESP32 的 UART1，不访问 SWD，所以 OpenOCD / pyOCD 调试的同时可以照常收发串口。
+
+- **波特率等设置**：和普通 USB 转串口一样，电脑串口工具设置的波特率、数据位（5~8）、校验（无 / 奇 / 偶）、停止位（1 / 1.5 / 2）会应用到目标串口，但不保存；管理后台「串口」页的设置会保存，重启后仍然有效。两边以最后一次设置为准，管理后台显示当前的设置。不支持 Mark / Space 校验（按无校验处理）
+- **流控**：电脑发得比串口快时，USB 会让电脑等待，不丢数据。目标发来的数据：没有程序打开串口时只保留最近的 4 KB（打开串口时会先收到这部分）；打开了但电脑来不及读时，多出的部分丢弃，不会拖慢 Wi-Fi 和管理后台
+- **DTR / RTS** 不接任何引脚（打开串口不会复位目标）
+- **Linux**：ModemManager 可能会探测新出现的 `ttyACM` 并发送 AT 命令（目标会收到），不需要时加 udev 规则 `ENV{ID_MM_DEVICE_IGNORE}="1"` 或停用 ModemManager；以默认设置打开串口（例如直接 `cat /dev/ttyACM0`）会把波特率改成 9600，先用 `stty -F /dev/ttyACM0 115200` 或串口工具设置
+- **Windows**：从没有虚拟串口的旧固件升级后，设备版本号从 1.00 变成 2.00，Windows 会按新设备重新识别。如果调试器或串口仍然没有出现，在设备管理器里卸载这个设备（勾选删除驱动）后重新插入
+- 不需要虚拟串口时在 menuconfig `UART bridge` 中关闭 `Also as a serial port on the native USB port`，USB 设备变回只有 CMSIS-DAP
 
 ### monitor 命令
 

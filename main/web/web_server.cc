@@ -379,6 +379,17 @@ static void AddTargetStatus(cJSON* json) {
     cJSON_AddNumberToObject(uart_json, "tx", CONFIG_UART_BRIDGE_TX_GPIO);
     cJSON_AddNumberToObject(uart_json, "rx", CONFIG_UART_BRIDGE_RX_GPIO);
     cJSON_AddNumberToObject(uart_json, "baud", uart.baud);
+    cJSON_AddStringToObject(uart_json, "format", uart.format.c_str());
+    cJSON_AddNumberToObject(uart_json, "data_bits", uart.data_bits);
+    char parity[2] = {uart.parity, '\0'};
+    cJSON_AddStringToObject(uart_json, "parity", parity);
+    cJSON_AddNumberToObject(uart_json, "stop_bits", uart.stop_bits / 10.0);
+#if CONFIG_USB_SERIAL_ENABLE
+    cJSON_AddBoolToObject(uart_json, "usb", true);
+#else
+    cJSON_AddBoolToObject(uart_json, "usb", false);
+#endif
+    cJSON_AddBoolToObject(uart_json, "usb_open", uart.usb_open);
     cJSON_AddBoolToObject(uart_json, "connected", uart.connected);
     cJSON_AddStringToObject(uart_json, "client", uart.client.c_str());
     cJSON_AddNumberToObject(uart_json, "rx_bytes", (double)uart.rx_bytes);
@@ -652,6 +663,8 @@ static size_t StatusFingerprint() {
     auto uart = UartBridge::GetInstance().GetStatus();
     key += uart.client;
     key += '\0';
+    key += uart.format;
+    key += '\0';
 #endif
     for (const std::string* field : {&target.core, &target.flash, &target.last_error, &gdb.client, &rtt.client}) {
         key += *field;
@@ -672,7 +685,7 @@ static size_t StatusFingerprint() {
         (double)rtt.search_start, (double)rtt.search_size,
         (double)Probe::GetInstance().GetClock(),
 #if CONFIG_UART_BRIDGE_ENABLE
-        (double)uart.running, (double)uart.connected, (double)uart.baud,
+        (double)uart.running, (double)uart.connected, (double)uart.baud, (double)uart.usb_open,
 #endif
     };
     for (double value : values) {
@@ -757,14 +770,21 @@ esp_err_t WebServer::HandleGetConfig(httpd_req_t* req) {
     cJSON_AddNumberToObject(json, "rtt_search_start", rtt.search_start);
     cJSON_AddNumberToObject(json, "rtt_search_size", rtt.search_size);
 #if CONFIG_UART_BRIDGE_ENABLE
-    cJSON_AddNumberToObject(json, "uart_baud", UartBridge::GetInstance().GetStatus().baud);
+    auto uart = UartBridge::GetInstance().GetStatus();
+    cJSON_AddNumberToObject(json, "uart_baud", uart.baud);
+    cJSON_AddNumberToObject(json, "uart_data_bits", uart.data_bits);
+    char parity[2] = {uart.parity, '\0'};
+    cJSON_AddStringToObject(json, "uart_parity", parity);
+    cJSON_AddNumberToObject(json, "uart_stop_bits", uart.stop_bits / 10.0);
 #endif
     cJSON_AddBoolToObject(json, "has_password", self->HasPassword());
     return SendJson(req, json);
 }
 
 // Every field is optional: {"swd_clock_khz", "rtt_search_start",
-// "rtt_search_size", "uart_baud", "password"}
+// "rtt_search_size", "uart_baud", "uart_data_bits" (5-8), "uart_parity"
+// ("N", "O", "E"), "uart_stop_bits" (1, 1.5, 2), "password"}. UART fields
+// left out keep their current value; the UART settings are stored.
 esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
     auto* self = Self(req);
     if (!self->CheckAuth(req)) {
@@ -780,6 +800,10 @@ esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
     cJSON* rtt_size = cJSON_GetObjectItem(json, "rtt_search_size");
     cJSON* password = cJSON_GetObjectItem(json, "password");
     cJSON* uart_baud = cJSON_GetObjectItem(json, "uart_baud");
+    cJSON* uart_data_bits = cJSON_GetObjectItem(json, "uart_data_bits");
+    cJSON* uart_parity = cJSON_GetObjectItem(json, "uart_parity");
+    cJSON* uart_stop_bits = cJSON_GetObjectItem(json, "uart_stop_bits");
+    bool uart_set = uart_baud != nullptr || uart_data_bits != nullptr || uart_parity != nullptr || uart_stop_bits != nullptr;
 
     // Validate everything before saving anything
     std::string error;
@@ -793,13 +817,47 @@ esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
         error = "RTT 搜索范围格式错误";
     }
 #if CONFIG_UART_BRIDGE_ENABLE
-    if (uart_baud != nullptr && (!cJSON_IsNumber(uart_baud) || uart_baud->valuedouble < UartBridge::kMinBaudRate ||
-                                 uart_baud->valuedouble > UartBridge::kMaxBaudRate)) {
-        error = "波特率必须在 " + std::to_string(UartBridge::kMinBaudRate) + " 到 " +
-                std::to_string(UartBridge::kMaxBaudRate) + " 之间";
+    // Fields left out: as they are now
+    auto uart = UartBridge::GetInstance().GetStatus();
+    uint32_t baud = uart.baud;
+    int data_bits = uart.data_bits;
+    char parity = uart.parity;
+    int stop_bits = uart.stop_bits;
+    if (uart_baud != nullptr) {
+        if (!cJSON_IsNumber(uart_baud) || uart_baud->valuedouble < UartBridge::kMinBaudRate ||
+            uart_baud->valuedouble > UartBridge::kMaxBaudRate) {
+            error = "波特率必须在 " + std::to_string(UartBridge::kMinBaudRate) + " 到 " +
+                    std::to_string(UartBridge::kMaxBaudRate) + " 之间";
+        } else {
+            baud = (uint32_t)uart_baud->valuedouble;
+        }
+    }
+    if (uart_data_bits != nullptr) {
+        if (!cJSON_IsNumber(uart_data_bits) || uart_data_bits->valueint < 5 || uart_data_bits->valueint > 8 ||
+            uart_data_bits->valuedouble != uart_data_bits->valueint) {
+            error = "数据位只能是 5、6、7、8";
+        } else {
+            data_bits = uart_data_bits->valueint;
+        }
+    }
+    if (uart_parity != nullptr) {
+        const char* p = cJSON_IsString(uart_parity) ? uart_parity->valuestring : "";
+        if (strcmp(p, "N") != 0 && strcmp(p, "O") != 0 && strcmp(p, "E") != 0) {
+            error = "校验只能是 N（无）、O（奇）、E（偶）";
+        } else {
+            parity = p[0];
+        }
+    }
+    if (uart_stop_bits != nullptr) {
+        double v = cJSON_IsNumber(uart_stop_bits) ? uart_stop_bits->valuedouble : 0;
+        if (v != 1 && v != 1.5 && v != 2) {
+            error = "停止位只能是 1、1.5、2";
+        } else {
+            stop_bits = (int)(v * 10 + 0.5);
+        }
     }
 #else
-    if (uart_baud != nullptr) {
+    if (uart_set) {
         error = "固件没有启用串口透传";
     }
 #endif
@@ -822,8 +880,8 @@ esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
         RttServer::GetInstance().SetSearchRange((uint32_t)rtt_start->valuedouble, (uint32_t)rtt_size->valuedouble);
     }
 #if CONFIG_UART_BRIDGE_ENABLE
-    if (uart_baud != nullptr) {
-        UartBridge::GetInstance().SetBaudRate((uint32_t)uart_baud->valuedouble);
+    if (uart_set) {
+        UartBridge::GetInstance().SetLineCoding(baud, data_bits, parity, stop_bits, true);
     }
 #endif
     if (password != nullptr) {

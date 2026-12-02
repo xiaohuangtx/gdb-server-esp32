@@ -11,6 +11,10 @@
 #include <tinyusb.h>
 #include <tinyusb_default_config.h>
 #include <class/vendor/vendor_device.h>
+#if CONFIG_USB_SERIAL_ENABLE
+#include <tinyusb_cdc_acm.h>
+#include "uart_bridge.h"
+#endif
 
 #include <cstring>
 #include <string>
@@ -26,12 +30,33 @@ static constexpr uint8_t kVendorRequestMicrosoft = 1;
 static constexpr uint8_t kEpOut = 0x01;
 static constexpr uint8_t kEpIn = 0x81;
 
+// Interface 0 is CMSIS-DAP, with or without the serial port
+enum {
+    kItfDap,
+#if CONFIG_USB_SERIAL_ENABLE
+    kItfCdc,      // CDC control
+    kItfCdcData,  // CDC data
+#endif
+    kItfCount,
+};
+
+#if CONFIG_USB_SERIAL_ENABLE
+static constexpr uint8_t kEpCdcNotify = 0x82;
+static constexpr uint8_t kEpCdcOut = 0x03;
+static constexpr uint8_t kEpCdcIn = 0x83;
+static constexpr uint16_t kCdcPacketSize = 64;
+static constexpr tinyusb_cdcacm_itf_t kCdcPort = TINYUSB_CDC_ACM_0;
+#endif
+
 enum {
     kStringLangId,
     kStringManufacturer,
     kStringProduct,
     kStringSerial,
     kStringInterface,
+#if CONFIG_USB_SERIAL_ENABLE
+    kStringCdcInterface,
+#endif
     kStringCount,
 };
 
@@ -39,33 +64,69 @@ static const tusb_desc_device_t kDeviceDescriptor = {
     .bLength = sizeof(tusb_desc_device_t),
     .bDescriptorType = TUSB_DESC_DEVICE,
     .bcdUSB = 0x0210,  // 2.1: has a BOS descriptor
+#if CONFIG_USB_SERIAL_ENABLE
+    // Composite, functions grouped by interface association descriptors
+    .bDeviceClass = TUSB_CLASS_MISC,
+    .bDeviceSubClass = MISC_SUBCLASS_COMMON,
+    .bDeviceProtocol = MISC_PROTOCOL_IAD,
+#else
     .bDeviceClass = 0x00,
     .bDeviceSubClass = 0x00,
     .bDeviceProtocol = 0x00,
+#endif
     .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE,
     .idVendor = CONFIG_USB_DAP_VID,
     .idProduct = CONFIG_USB_DAP_PID,
+    // Windows keeps what it learned about a device by VID, PID and this
+    // revision: the composite device gets a revision of its own
+#if CONFIG_USB_SERIAL_ENABLE
+    .bcdDevice = 0x0200,
+#else
     .bcdDevice = 0x0100,
+#endif
     .iManufacturer = kStringManufacturer,
     .iProduct = kStringProduct,
     .iSerialNumber = kStringSerial,
     .bNumConfigurations = 1,
 };
 
+#if CONFIG_USB_SERIAL_ENABLE
+static constexpr int kConfigTotalLength = TUD_CONFIG_DESC_LEN + TUD_VENDOR_DESC_LEN + TUD_CDC_DESC_LEN;
+#else
 static constexpr int kConfigTotalLength = TUD_CONFIG_DESC_LEN + TUD_VENDOR_DESC_LEN;
+#endif
 static const uint8_t kConfigDescriptor[] = {
-    TUD_CONFIG_DESCRIPTOR(1, 1, 0, kConfigTotalLength, 0x00, 100),
+    TUD_CONFIG_DESCRIPTOR(1, kItfCount, 0, kConfigTotalLength, 0x00, 100),
     // CMSIS-DAP v2: OUT endpoint first, then IN
-    TUD_VENDOR_DESCRIPTOR(0, kStringInterface, kEpOut, kEpIn, CmsisDap::kPacketSize),
+    TUD_VENDOR_DESCRIPTOR(kItfDap, kStringInterface, kEpOut, kEpIn, CmsisDap::kPacketSize),
+#if CONFIG_USB_SERIAL_ENABLE
+    // Serial port: interface association, control and data interfaces
+    TUD_CDC_DESCRIPTOR(kItfCdc, kStringCdcInterface, kEpCdcNotify, 8, kEpCdcOut, kEpCdcIn, kCdcPacketSize),
+#endif
 };
 
-// MS OS 2.0 descriptor set for a non-composite device: WinUSB, with the
-// interface GUID the CMSIS-DAP v2 spec asks for
-static constexpr int kMsOs20Length = 0xA2;
+// MS OS 2.0 descriptor set: WinUSB, with the interface GUID the CMSIS-DAP v2
+// spec asks for. On a composite device it must only apply to the CMSIS-DAP
+// function (configuration and function subset headers), so that Windows
+// still loads its own serial driver (usbser.sys) for the CDC interfaces.
+static constexpr int kMsOs20FeaturesLength = 0x14 + 0x84;  // Compatible ID + registry property
+#if CONFIG_USB_SERIAL_ENABLE
+static constexpr int kMsOs20Length = 0x0A + 0x08 + 0x08 + kMsOs20FeaturesLength;
+#else
+static constexpr int kMsOs20Length = 0x0A + kMsOs20FeaturesLength;
+#endif
 static const uint8_t kMsOs20Descriptor[] = {
     // Set header
     U16_TO_U8S_LE(0x000A), U16_TO_U8S_LE(MS_OS_20_SET_HEADER_DESCRIPTOR), U32_TO_U8S_LE(0x06030000),
     U16_TO_U8S_LE(kMsOs20Length),
+#if CONFIG_USB_SERIAL_ENABLE
+    // Configuration subset header: the first (only) configuration, by index
+    U16_TO_U8S_LE(0x0008), U16_TO_U8S_LE(MS_OS_20_SUBSET_HEADER_CONFIGURATION), 0, 0,
+    U16_TO_U8S_LE(kMsOs20Length - 0x0A),
+    // Function subset header: the function starting at the CMSIS-DAP interface
+    U16_TO_U8S_LE(0x0008), U16_TO_U8S_LE(MS_OS_20_SUBSET_HEADER_FUNCTION), kItfDap, 0,
+    U16_TO_U8S_LE(0x08 + kMsOs20FeaturesLength),
+#endif
     // Compatible ID
     U16_TO_U8S_LE(0x0014), U16_TO_U8S_LE(MS_OS_20_FEATURE_COMPATBLE_ID),
     'W', 'I', 'N', 'U', 'S', 'B', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -81,6 +142,7 @@ static const uint8_t kMsOs20Descriptor[] = {
     0, 0,
 };
 static_assert(sizeof(kMsOs20Descriptor) == kMsOs20Length, "MS OS 2.0 descriptor length");
+static_assert(sizeof(kConfigDescriptor) == kConfigTotalLength, "Configuration descriptor length");
 
 static constexpr int kBosTotalLength = TUD_BOS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN;
 static const uint8_t kBosDescriptor[] = {
@@ -147,6 +209,18 @@ void tud_vendor_tx_cb(uint8_t idx, uint32_t sent_bytes) {
 
 }  // extern "C"
 
+#if CONFIG_USB_SERIAL_ENABLE
+// In the TinyUSB task: the host's terminal settings go to the target UART
+static void OnLineCoding(int itf, cdcacm_event_t* event) {
+    const cdc_line_coding_t* coding = event->line_coding_changed_data.p_line_coding;
+    static const char kParity[] = {'N', 'O', 'E', 'M', 'S'};
+    static const int kStopBits[] = {10, 15, 20};
+    UartBridge::GetInstance().SetLineCoding(coding->bit_rate, coding->data_bits,
+                                            coding->parity < sizeof(kParity) ? kParity[coding->parity] : 'N',
+                                            coding->stop_bits < 3 ? kStopBits[coding->stop_bits] : 10, false);
+}
+#endif
+
 static void OnUsbEvent(tinyusb_event_t* event, void* arg) {
     if (event->id == TINYUSB_EVENT_ATTACHED) {
         s_mounted = true;
@@ -197,6 +271,9 @@ void UsbDap::Start() {
     s_strings[kStringProduct] = s_product.c_str();
     s_strings[kStringSerial] = s_serial.c_str();
     s_strings[kStringInterface] = "CMSIS-DAP v2";
+#if CONFIG_USB_SERIAL_ENABLE
+    s_strings[kStringCdcInterface] = "Target UART";
+#endif
 
     xTaskCreatePinnedToCore(Run, "usb_dap", kTaskStackSize, nullptr, kTaskPriority, nullptr, portNUM_PROCESSORS - 1);
 
@@ -210,10 +287,47 @@ void UsbDap::Start() {
         ESP_LOGE(TAG, "TinyUSB install failed: %s", esp_err_to_name(err));
         return;
     }
+#if CONFIG_USB_SERIAL_ENABLE
+    tinyusb_config_cdcacm_t cdc_config = {};
+    cdc_config.cdc_port = kCdcPort;
+    cdc_config.callback_line_coding_changed = OnLineCoding;
+    err = tinyusb_cdcacm_init(&cdc_config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "USB serial port init failed: %s", esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "CMSIS-DAP v2 and serial port on USB (VID 0x%04x, PID 0x%04x, serial %s)", CONFIG_USB_DAP_VID,
+             CONFIG_USB_DAP_PID, serial);
+#else
     ESP_LOGI(TAG, "CMSIS-DAP v2 on USB (VID 0x%04x, PID 0x%04x, serial %s)", CONFIG_USB_DAP_VID, CONFIG_USB_DAP_PID,
              serial);
+#endif
 }
 
 bool UsbDap::IsMounted() {
     return s_mounted;
 }
+
+#if CONFIG_USB_SERIAL_ENABLE
+size_t UsbDap::SerialRead(uint8_t* data, size_t length) {
+    size_t n = 0;
+    if (!tinyusb_cdcacm_initialized(kCdcPort) || tinyusb_cdcacm_read(kCdcPort, data, length, &n) != ESP_OK) {
+        return 0;
+    }
+    return n;
+}
+
+void UsbDap::SerialWrite(const uint8_t* data, size_t length) {
+    if (!s_mounted || !tinyusb_cdcacm_initialized(kCdcPort)) {
+        return;
+    }
+    // Not tinyusb_cdcacm_write_queue: it only writes what fits, which while
+    // no terminal has the port open would keep the oldest data instead of
+    // overwriting it with the newest. Neither waits.
+    tud_cdc_n_write(kCdcPort, data, length);
+    tud_cdc_n_write_flush(kCdcPort);
+}
+
+bool UsbDap::IsSerialOpen() {
+    return s_mounted && tud_cdc_n_connected(kCdcPort);
+}
+#endif

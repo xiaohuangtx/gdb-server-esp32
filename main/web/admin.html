@@ -132,10 +132,19 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
       <input type="number" id="ubaud" list="ubauds" min="300" max="5000000" style="width:140px">
       <datalist id="ubauds"><option value="9600"><option value="19200"><option value="38400"><option value="57600">
         <option value="115200"><option value="230400"><option value="460800"><option value="921600"><option value="1000000"><option value="2000000"></datalist>
-      <button id="ubaudsave">应用</button>
+      <select id="udata" style="width:auto" title="数据位">
+        <option value="8">8 位数据</option><option value="7">7 位数据</option><option value="6">6 位数据</option><option value="5">5 位数据</option>
+      </select>
+      <select id="uparity" style="width:auto" title="校验">
+        <option value="N">无校验</option><option value="O">奇校验</option><option value="E">偶校验</option>
+      </select>
+      <select id="ustop" style="width:auto" title="停止位">
+        <option value="1">1 位停止</option><option value="1.5">1.5 位停止</option><option value="2">2 位停止</option>
+      </select>
+      <button id="ubaudsave">应用并保存</button>
       <span class="msg" id="umsg"></span>
     </div>
-    <div class="hint" id="uarthint">目标串口收到的内容，没有客户端连接时也一直记录。8 位数据、无校验、1 位停止位，波特率保存在本设备中。保存在内存中，本设备重启后清空。</div>
+    <div class="hint" id="uarthint">目标串口收到的内容，没有客户端连接时也一直记录，保存在内存中，本设备重启后清空。这里的设置（波特率、数据位、校验、停止位）会保存，重启后仍然有效。通过 USB 串口连接时，电脑串口工具的设置也会生效但不保存，以最后一次设置为准。</div>
   </div>
 </section>
 
@@ -320,6 +329,7 @@ function duration(s) {
 }
 function rssi(v) { return v ? v + ' dBm' + (v > -60 ? '（强）' : v > -75 ? '（中）' : '（弱）') : '-'; }
 function gpio(n) { return n >= 0 ? 'GPIO' + n : '未使用'; }
+function usbSerial(s, u) { return !s.usb.mounted ? '串口：未连接电脑' : u.usb_open ? '串口：已打开' : '串口：未打开'; }
 
 // What each tab shows: [load, device signal that it changed, polling interval
 // in ms without the WebSocket]. While the WebSocket is open the signals
@@ -393,7 +403,7 @@ const loadStatus = single(async () => {
       : `在 ${hex(r.search_start)} 起 ${bytes(r.search_size)} 内查找中…`],
     ['RTT 收发', r.active ? `收 ${bytes(r.up_bytes)}，发 ${bytes(r.down_bytes)}` : '-'],
     ...(u.enabled ? [['串口（端口 ' + u.port + '）', !u.running ? '启动失败，见「系统」页日志' :
-      `${u.connected ? u.client + ' 已连接' : '未连接'}；${u.baud} 8N1，收 ${bytes(u.rx_bytes)}，发 ${bytes(u.tx_bytes)}`]] : []),
+      `${u.connected ? u.client + ' 已连接' : '未连接'}${u.usb ? '，USB ' + usbSerial(s, u) : ''}；${u.baud} ${u.format}，收 ${bytes(u.rx_bytes)}，发 ${bytes(u.tx_bytes)}`]] : []),
     ['USB CMSIS-DAP', !s.usb.enabled ? '本芯片不支持' : !s.usb.mounted ? '未连接电脑' :
       s.usb.connected ? `主机使用中（${s.usb.packets} 个包）` : '已连接电脑，空闲']]);
   $('rttstate').innerHTML = t.external ? '<span class="badge gray">USB CMSIS-DAP 使用中</span>' :
@@ -402,8 +412,12 @@ const loadStatus = single(async () => {
   $('uarttab').style.display = u.enabled ? '' : 'none';
   if (u.enabled) {
     $('uartstate').innerHTML = !u.running ? '<span class="badge red">启动失败</span>' :
-      `<span class="badge">${u.baud} 8N1</span> <span class="badge gray">TX ${gpio(u.tx)} → 目标 RX，RX ${gpio(u.rx)} ← 目标 TX</span>`;
-    if (document.activeElement !== $('ubaud') && !$('ubaud').dataset.edited) $('ubaud').value = u.baud;
+      `<span class="badge">${u.baud} ${u.format}</span> <span class="badge gray">TX ${gpio(u.tx)} → 目标 RX，RX ${gpio(u.rx)} ← 目标 TX</span>` +
+      (u.usb ? ` <span class="badge${u.usb_open ? '' : ' gray'}">USB ${usbSerial(s, u)}</span>` : '');
+    // Not while the user is changing them
+    if (!uartEdited && !UART_CONTROLS.includes(document.activeElement?.id)) {
+      $('ubaud').value = u.baud; $('udata').value = u.data_bits; $('uparity').value = u.parity; $('ustop').value = u.stop_bits;
+    }
   }
 
   const host = s.hostname, ip = s.wifi.ip;
@@ -421,9 +435,10 @@ arm-none-eabi-gdb -batch -ex "target extended-remote ${host}:${g.port}" \\
 # RTT 日志（通道 0，输入的内容发到下行缓冲区；只看输出也可以打开「RTT」页）
 nc ${host} ${r.port}
 ` + (u.enabled ? `
-# 目标串口（${gpio(u.tx)} 接目标 RX，${gpio(u.rx)} 接目标 TX，${u.baud} 8N1；也可以打开「串口」页）
+# 目标串口（${gpio(u.tx)} 接目标 RX，${gpio(u.rx)} 接目标 TX，${u.baud} ${u.format}；也可以打开「串口」页）
 nc ${host} ${u.port}
-` : '') + (s.usb.enabled ? `
+` + (u.usb ? `# 或者接原生 USB 口，用电脑上新出现的串口（和 USB CMSIS-DAP 同时可用）
+` : '') : '') + (s.usb.enabled ? `
 # USB CMSIS-DAP（接开发板的原生 USB 口）
 openocd -f interface/cmsis-dap.cfg -f target/stm32f0x.cfg
 pyocd commander
@@ -556,6 +571,9 @@ $('rrefresh').onclick = rttLog.load;
 $('rdownload').onclick = rttLog.download;
 $('rclear').onclick = rttLog.clear;
 const uartLog = logView('uartlog', '/api/uart', 'uart', '（暂无输出）');
+// Serial settings changed on the page and not applied yet: status updates leave them alone
+const UART_CONTROLS = ['ubaud', 'udata', 'uparity', 'ustop'];
+let uartEdited = false;
 $('urefresh').onclick = uartLog.load;
 $('udownload').onclick = uartLog.download;
 $('uclear').onclick = uartLog.clear;
@@ -573,12 +591,18 @@ async function uartSend() {
 }
 $('usendbtn').onclick = uartSend;
 $('usend').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); uartSend(); } };
-$('ubaud').oninput = () => { $('ubaud').dataset.edited = '1'; };
+UART_CONTROLS.forEach(id => { $(id).oninput = () => { uartEdited = true; }; });
 $('ubaudsave').onclick = async () => {
   const v = Number($('ubaud').value);
   if (!Number.isInteger(v) || v < 300 || v > 5000000) return show('umsg', '波特率请输入 300 到 5000000 之间的整数');
-  try { await postJson('/api/config', { uart_baud: v }); delete $('ubaud').dataset.edited; show('umsg', '已设置为 ' + v, true); loadStatus(); }
-  catch (e) { show('umsg', e.message); }
+  const body = { uart_baud: v, uart_data_bits: Number($('udata').value), uart_parity: $('uparity').value,
+                 uart_stop_bits: Number($('ustop').value) };
+  try {
+    await postJson('/api/config', body);
+    uartEdited = false;
+    show('umsg', `已设置为 ${v} ${body.uart_data_bits}${body.uart_parity}${body.uart_stop_bits} 并保存`, true);
+    loadStatus();
+  } catch (e) { show('umsg', e.message); }
 };
 
 let wifiList = [], wifiConnected = '', wifiEditing = null;

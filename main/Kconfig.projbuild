@@ -123,8 +123,20 @@ config UART_BRIDGE_BAUD
     range 300 5000000
     default 115200
     help
-        8N1. Can be changed on the admin page (stored in NVS, namespace
-        "uart", key "baud").
+        8N1 by default. Baud rate, data bits, parity and stop bits can be
+        changed on the admin page (stored in NVS, namespace "uart").
+
+config USB_SERIAL_ENABLE
+    bool "Also as a serial port on the native USB port"
+    depends on UART_BRIDGE_ENABLE && USB_DAP_ENABLE
+    default y
+    select TINYUSB_CDC_ENABLED
+    help
+        Makes the USB device composite: a CDC ACM serial port next to
+        CMSIS-DAP, both usable at the same time. The host's terminal
+        settings (baud rate, data bits, parity, stop bits) apply to the
+        target UART until changed again (not stored); settings made on the
+        admin page are stored.
 
 endmenu
 

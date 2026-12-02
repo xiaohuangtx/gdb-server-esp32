@@ -1,6 +1,9 @@
 #include "uart_bridge.h"
 #include "settings.h"
 #include "tcp_listener.h"
+#if CONFIG_USB_SERIAL_ENABLE
+#include "usb_dap.h"
+#endif
 
 #include <driver/gpio.h>
 #include <driver/uart.h>
@@ -37,17 +40,56 @@ static_assert(CONFIG_UART_BRIDGE_RX_GPIO != CONFIG_SWD_SWCLK_GPIO && CONFIG_UART
                   CONFIG_UART_BRIDGE_RX_GPIO != CONFIG_SWD_NRST_GPIO && CONFIG_UART_BRIDGE_RX_GPIO != CONFIG_BOOT_BUTTON_GPIO,
               "UART bridge RX GPIO used by SWD or the boot button");
 
+// e.g. "8N1", "7E2", "8N1.5"
+static std::string FormatText(int data_bits, char parity, int stop_bits) {
+    char text[32];
+    if (stop_bits % 10) {
+        snprintf(text, sizeof(text), "%d%c%d.%d", data_bits, parity, stop_bits / 10, stop_bits % 10);
+    } else {
+        snprintf(text, sizeof(text), "%d%c%d", data_bits, parity, stop_bits / 10);
+    }
+    return text;
+}
+
+static uart_word_length_t WordLength(int data_bits) {
+    return static_cast<uart_word_length_t>(UART_DATA_5_BITS + (data_bits - 5));
+}
+
+static uart_parity_t Parity(char parity) {
+    return parity == 'O' ? UART_PARITY_ODD : parity == 'E' ? UART_PARITY_EVEN : UART_PARITY_DISABLE;
+}
+
+static uart_stop_bits_t StopBits(int stop_bits) {
+    return stop_bits == 15 ? UART_STOP_BITS_1_5 : stop_bits == 20 ? UART_STOP_BITS_2 : UART_STOP_BITS_1;
+}
+
+UartBridge::LineCoding UartBridge::Normalize(uint32_t baud, int data_bits, char parity, int stop_bits) {
+    LineCoding coding;
+    coding.baud = std::clamp(baud, kMinBaudRate, kMaxBaudRate);
+    coding.data_bits = data_bits >= 5 && data_bits <= 8 ? data_bits : 8;
+    coding.parity = parity == 'O' || parity == 'E' ? parity : 'N';
+    coding.stop_bits = stop_bits == 15 || stop_bits == 20 ? stop_bits : 10;
+    return coding;
+}
+
+void UartBridge::SetStatus(const LineCoding& coding) {
+    status_.baud = coding.baud;
+    status_.data_bits = coding.data_bits;
+    status_.parity = coding.parity;
+    status_.stop_bits = coding.stop_bits;
+    status_.format = FormatText(coding.data_bits, coding.parity, coding.stop_bits);
+}
+
 void UartBridge::Start() {
     log_.Init(kLogPsramSize, kLogInternalSize);
-    uint32_t baud = Settings("uart").GetInt("baud", CONFIG_UART_BRIDGE_BAUD);
-    if (baud < kMinBaudRate || baud > kMaxBaudRate) {
-        baud = CONFIG_UART_BRIDGE_BAUD;
-    }
+    Settings settings("uart");
+    LineCoding coding = Normalize(settings.GetInt("baud", CONFIG_UART_BRIDGE_BAUD), settings.GetInt("data_bits", 8),
+                                  (char)settings.GetInt("parity", 'N'), settings.GetInt("stop_bits", 10));
     uart_config_t config = {};
-    config.baud_rate = (int)baud;
-    config.data_bits = UART_DATA_8_BITS;
-    config.parity = UART_PARITY_DISABLE;
-    config.stop_bits = UART_STOP_BITS_1;
+    config.baud_rate = (int)coding.baud;
+    config.data_bits = WordLength(coding.data_bits);
+    config.parity = Parity(coding.parity);
+    config.stop_bits = StopBits(coding.stop_bits);
     config.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
     config.source_clk = UART_SCLK_DEFAULT;
     esp_err_t err = uart_driver_install(kPort, kRxBufferSize, kTxBufferSize, 0, nullptr, 0);
@@ -64,23 +106,39 @@ void UartBridge::Start() {
     }
     // Idle (high) while nothing is connected, instead of picking up noise
     gpio_pullup_en(static_cast<gpio_num_t>(CONFIG_UART_BRIDGE_RX_GPIO));
-    uart_get_baudrate(kPort, &baud);
+    std::string format = FormatText(coding.data_bits, coding.parity, coding.stop_bits);
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        status_.baud = baud;
+        coding_ = coding;
+        SetStatus(coding);
     }
-    ESP_LOGI(TAG, "TX GPIO%d, RX GPIO%d, %lu baud 8N1", CONFIG_UART_BRIDGE_TX_GPIO, CONFIG_UART_BRIDGE_RX_GPIO,
-             (unsigned long)baud);
+    ESP_LOGI(TAG, "TX GPIO%d, RX GPIO%d, %lu baud %s", CONFIG_UART_BRIDGE_TX_GPIO, CONFIG_UART_BRIDGE_RX_GPIO,
+             (unsigned long)coding.baud, format.c_str());
     // Core 0: core 1 is kept for the SWD timing (GDB, RTT)
     xTaskCreatePinnedToCore([](void* arg) {
         static_cast<UartBridge*>(arg)->Run();
     }, "uart_bridge", kTaskStackSize, this, kTaskPriority, nullptr, 0);
 }
 
-void UartBridge::SetBaudRate(uint32_t baud) {
-    baud = std::clamp(baud, kMinBaudRate, kMaxBaudRate);
-    Settings("uart", true).SetInt("baud", baud);
-    pending_baud_ = baud;
+void UartBridge::SetLineCoding(uint32_t baud, int data_bits, char parity, int stop_bits, bool store) {
+    if (baud == 0) {
+        return;  // "Hang up" (B0 on Linux), not a rate
+    }
+    LineCoding coding = Normalize(baud, data_bits, parity, stop_bits);
+    if (parity != coding.parity || data_bits != coding.data_bits) {
+        ESP_LOGW(TAG, "Asked for %d data bits, parity %c: using %d%c", data_bits, parity, coding.data_bits,
+                 coding.parity);
+    }
+    if (store) {
+        Settings settings("uart", true);
+        settings.SetInt("baud", coding.baud);
+        settings.SetInt("data_bits", coding.data_bits);
+        settings.SetInt("parity", coding.parity);
+        settings.SetInt("stop_bits", coding.stop_bits);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending_coding_ = coding;
+    coding_pending_ = true;
 }
 
 size_t UartBridge::Send(const uint8_t* data, size_t length) {
@@ -101,23 +159,63 @@ size_t UartBridge::Send(const uint8_t* data, size_t length) {
 
 UartBridge::Status UartBridge::GetStatus() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return status_;
+    Status status = status_;
+#if CONFIG_USB_SERIAL_ENABLE
+    status.usb_open = UsbDap::IsSerialOpen();
+#endif
+    return status;
 }
 
-void UartBridge::ApplyBaudRate() {
-    uint32_t baud = pending_baud_.exchange(0);
-    if (baud == 0) {
-        return;
+void UartBridge::ApplyLineCoding() {
+    LineCoding coding;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!coding_pending_) {
+            return;
+        }
+        coding_pending_ = false;
+        if (pending_coding_ == coding_) {
+            return;  // e.g. a terminal opening the port with the same settings
+        }
+        coding = pending_coding_;
     }
-    uart_set_baudrate(kPort, baud);
-    uart_get_baudrate(kPort, &baud);
-    ESP_LOGI(TAG, "%lu baud", (unsigned long)baud);
-    // Marks where output at the new rate starts on the page
+    uart_set_baudrate(kPort, coding.baud);
+    uart_set_word_length(kPort, WordLength(coding.data_bits));
+    uart_set_parity(kPort, Parity(coding.parity));
+    uart_set_stop_bits(kPort, StopBits(coding.stop_bits));
+    std::string format = FormatText(coding.data_bits, coding.parity, coding.stop_bits);
+    ESP_LOGI(TAG, "%lu baud %s", (unsigned long)coding.baud, format.c_str());
+    // Marks where output with the new settings starts on the page
     char note[48];
-    int n = snprintf(note, sizeof(note), "%s--- %lu baud ---\n", log_line_start_ ? "" : "\n", (unsigned long)baud);
+    int n = snprintf(note, sizeof(note), "%s--- %lu %s ---\n", log_line_start_ ? "" : "\n",
+                     (unsigned long)coding.baud, format.c_str());
     Log(note, n);
     std::lock_guard<std::mutex> lock(mutex_);
-    status_.baud = baud;
+    coding_ = coding;
+    SetStatus(coding);
+}
+
+void UartBridge::Forward(int& fd, const std::string& client, const uint8_t* data, size_t length) {
+    Log(reinterpret_cast<const char*>(data), length);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_.rx_bytes += length;
+    }
+#if CONFIG_USB_SERIAL_ENABLE
+    UsbDap::SerialWrite(data, length);
+#endif
+    const uint8_t* p = data;
+    size_t left = fd >= 0 ? length : 0;
+    while (left > 0) {
+        int sent = send(fd, p, left, 0);
+        if (sent <= 0) {
+            ESP_LOGW(TAG, "Sending to %s failed, errno %d", client.c_str(), errno);
+            Disconnected(fd);
+            break;
+        }
+        p += sent;
+        left -= sent;
+    }
 }
 
 void UartBridge::Connected(int fd, const std::string& client) {
@@ -174,7 +272,7 @@ void UartBridge::Run() {
     std::string client;
     uint8_t buffer[1024];
     while (true) {
-        ApplyBaudRate();
+        ApplyLineCoding();
 
         // Data from the client, or a new client, or the next look at the UART
         fd_set fds;
@@ -207,6 +305,16 @@ void UartBridge::Run() {
             }
         }
 
+#if CONFIG_USB_SERIAL_ENABLE
+        // From the USB serial port: one piece per round, so that a UART slower
+        // than the host does not keep the other direction waiting. The host is
+        // held back by USB flow control meanwhile.
+        size_t usb_length = UsbDap::SerialRead(buffer, sizeof(buffer));
+        if (usb_length > 0) {
+            Send(buffer, usb_length);
+        }
+#endif
+
         // From the target
         while (true) {
             size_t available = 0;
@@ -217,23 +325,7 @@ void UartBridge::Run() {
             if (n <= 0) {
                 break;
             }
-            Log(reinterpret_cast<const char*>(buffer), n);
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                status_.rx_bytes += n;
-            }
-            const uint8_t* p = buffer;
-            size_t left = fd >= 0 ? n : 0;
-            while (left > 0) {
-                int sent = send(fd, p, left, 0);
-                if (sent <= 0) {
-                    ESP_LOGW(TAG, "Sending to %s failed, errno %d", client.c_str(), errno);
-                    Disconnected(fd);
-                    break;
-                }
-                p += sent;
-                left -= sent;
-            }
+            Forward(fd, client, buffer, n);
         }
     }
 }
