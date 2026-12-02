@@ -83,6 +83,51 @@ config RTT_POLL_INTERVAL_MS
 
 endmenu
 
+menu "UART bridge"
+
+config UART_BRIDGE_ENABLE
+    bool "Bridge a UART of the target to TCP"
+    default y
+    help
+        A serial port of the target on TCP (nc <device> 19022) and on the
+        admin page, like a USB serial adapter over Wi-Fi. Uses UART 1.
+
+config UART_BRIDGE_TX_GPIO
+    int "TX GPIO (to the target RX)"
+    depends on UART_BRIDGE_ENABLE
+    range 0 48
+    default 17 if IDF_TARGET_ESP32S3
+    default 26 if IDF_TARGET_ESP32
+    default 3
+
+config UART_BRIDGE_RX_GPIO
+    int "RX GPIO (from the target TX)"
+    depends on UART_BRIDGE_ENABLE
+    range 0 48
+    default 18 if IDF_TARGET_ESP32S3
+    default 27 if IDF_TARGET_ESP32
+    default 2
+    help
+        Internal pull-up enabled, so that it idles high with nothing
+        connected.
+
+config UART_BRIDGE_PORT
+    int "TCP port"
+    depends on UART_BRIDGE_ENABLE
+    range 1 65535
+    default 19022
+
+config UART_BRIDGE_BAUD
+    int "Default baud rate"
+    depends on UART_BRIDGE_ENABLE
+    range 300 5000000
+    default 115200
+    help
+        8N1. Can be changed on the admin page (stored in NVS, namespace
+        "uart", key "baud").
+
+endmenu
+
 menu "USB CMSIS-DAP"
     depends on SOC_USB_OTG_SUPPORTED
 

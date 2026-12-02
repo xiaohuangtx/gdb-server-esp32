@@ -11,6 +11,7 @@
 - 调试：所有 Cortex-M（M0 / M0+ / M3 / M4 / M7 / M23 / M33 / M55…）通用。支持暂停 / 继续 / 单步、寄存器（含 FPU 的 d0–d15、fpscr，以及 msp / psp / primask / basepri / faultmask / control）、内存读写、FPB 硬件断点、RAM 中的软件断点（BKPT）、DWT 观察点（watch / rwatch / awatch）
 - 烧录：GDB `load` 通过 `vFlash` 命令写入 Flash，写完逐块读回校验。默认**增量烧录**：每个扇区先和 Flash 里现有的内容比对，没变的扇区不擦不写，重复 `load` 同一个或只改了一点的固件快得多，见[增量烧录](#增量烧录)。支持 `qCRC`，`compare-sections` 由设备计算 CRC，不用把内容读回电脑。内置 **STM32F0 / F1 / F3** 的驱动（及兼容芯片，包括用 Cortex-M0+ 内核、自报 F0 型号的兼容 F072）；其他芯片在管理后台上传芯片 CMSIS-Pack 里的 **FLM 烧录算法**即可 `load`，见[上传 FLM 烧录算法](#上传-flm-烧录算法)。不用 GDB 时也可以在管理后台直接烧录 `.hex` / `.bin` 文件，见[在管理后台烧录 hex / bin](#在管理后台烧录-hex--bin)
 - RTT：TCP 端口 19021（和 J-Link 的 RTT telnet 端口相同）转发通道 0，双向收发。目标运行中也能用，可以和 GDB 同时使用；目标复位或换固件后自动重新查找控制块。管理后台「RTT」页也能直接查看输出
+- 串口透传：目标的串口通过 TCP 端口 19022 双向收发（相当于一个 Wi-Fi 串口线），波特率可在管理后台设置；收到的内容一直缓存，管理后台「串口」页可以查看、发送文本或十六进制
 - USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标
 - 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP
 - Wi-Fi：保存多个 SSID，没有配置或连接超时就自动开启配网热点
@@ -51,6 +52,8 @@ gdb-server-esp32/
     │   └── gdb_server.*   # GDB 命令：寄存器、内存、断点、继续 / 单步、target.xml、memory-map、vFlash、monitor
     ├── rtt/
     │   └── rtt_server.*   # RTT：查找控制块、轮询上行缓冲区、写入下行缓冲区、缓存上行输出给管理后台
+    ├── uart/
+    │   └── uart_bridge.*  # 串口透传：UART1 ↔ TCP，缓存收到的内容给管理后台
     ├── usb/
     │   ├── cmsis_dap.*    # CMSIS-DAP 命令处理（与传输方式无关）
     │   └── usb_dap.*      # TinyUSB：USB 描述符、MS OS 2.0、收发包任务
@@ -75,8 +78,10 @@ gdb-server-esp32/
 | GPIO5 | SWDIO | 内部已上拉 |
 | GPIO6 | NRST | 可选，开漏输出。复位后检查 DHCSR.S_RESET_ST，NRST 没接或没起作用时自动改用 AIRCR.SYSRESETREQ |
 | GND | GND | **必须共地** |
+| GPIO17 | RX | 可选，串口透传：ESP32 发送 → 目标接收 |
+| GPIO18 | TX | 可选，串口透传：目标发送 → ESP32 接收，内部已上拉 |
 
-引脚和驱动强度可在 `menuconfig > GDB Server Configuration > SWD` 中修改。
+引脚和驱动强度可在 `menuconfig > GDB Server Configuration > SWD` 中修改，串口透传的引脚、端口和默认波特率在 `UART bridge` 中（不需要时可以关闭）。ESP32-C3 / C6 默认 TX GPIO3、RX GPIO2，ESP32 默认 TX GPIO26、RX GPIO27。
 
 > **驱动强度**：ESP32 默认的 GPIO 驱动（约 20 mA）边沿很陡，在杜邦线上会振铃，有的目标会把振铃当成额外的 SWCLK 边沿而失去同步（表现为校验错、无应答，目标运行时更明显）。实测一颗兼容 STM32F072：驱动强度 2 时 2~15% 的传输出错，3 时全部出错，0 和 1 在所有时钟下都没有错误。所以默认用 1（约 10 mA），连线很长或频繁出错时再试 0。
 
@@ -134,7 +139,17 @@ nc gdb-a1b2c3.local 19021
 
    只看输出的话，也可以打开管理后台的「RTT」页：停留在这一页时 ESP32 会读取目标（不需要 `nc`），离开约 15 秒后停止。收到的输出缓存在 ESP32 内存中（有 PSRAM 时 32KB，否则 4KB），可以下载。
 
-6. **VS Code（Cortex-Debug）**：
+6. **目标串口**：
+
+```bash
+nc gdb-a1b2c3.local 19022
+```
+
+   ESP32 的 GPIO17 接目标 RX、GPIO18 接目标 TX，默认 115200 8N1，在管理后台「串口」页修改波特率（保存在 NVS）。收到的内容转发给客户端，键入的内容从 TX 发出；`nc` 发送的是原始字节，不要用 `telnet`（会夹带协商字节）。
+
+   目标串口收到的内容一直缓存在 ESP32 内存中（有 PSRAM 时 32KB，否则 4KB），没有客户端连接时也不丢，管理后台「串口」页可以查看和下载，也能发送一行文本（可选追加 CR LF / LF / CR）或十六进制字节（例如 `05 10`）。只有一个客户端，新连接会替换旧连接；客户端 5 秒收不下数据就断开它，以免拖住串口。
+
+7. **VS Code（Cortex-Debug）**：
 
 ```json
 {
@@ -166,7 +181,7 @@ pyocd flash -t stm32f072rb firmware.hex
 probe-rs run --chip STM32F072RBTx firmware.elf
 ```
 
-- 只支持 SWD（没有 JTAG、SWO、串口桥）
+- 只支持 SWD（没有 JTAG、SWO，串口透传只走 Wi-Fi，USB 上还没有虚拟串口）
 - USB 主机发出连接以外的命令后，GDB 和 RTT 会暂停访问目标，直到主机执行 `DAP_Disconnect`，或者 3 秒没有新命令。之后 GDB 和 RTT 会重新连接目标
 - 默认 VID / PID 为 `0x303A:0x4010`（Espressif VID 下 TinyUSB 的测试 PID），开发用没问题；做成产品时，到 Espressif 免费申请一个 PID，在 menuconfig 中修改
 
@@ -190,9 +205,10 @@ probe-rs run --chip STM32F072RBTx firmware.elf
 |---|---|
 | 3333 | GDB server（和 OpenOCD 默认端口相同） |
 | 19021 | RTT 通道 0 |
+| 19022 | 目标串口透传 |
 | 80 | 管理后台 |
 
-端口可在 menuconfig 中修改。RTT 只接受一个客户端，新连接会替换旧连接（例如 Wi-Fi 断线后残留的旧连接）。GDB 除了控制连接，最多再接受 2 个只读监视连接，再多时关闭最早的监视连接。
+端口可在 menuconfig 中修改。RTT 和串口透传各只接受一个客户端，新连接会替换旧连接（例如 Wi-Fi 断线后残留的旧连接）。GDB 除了控制连接，最多再接受 2 个只读监视连接，再多时关闭最早的监视连接。
 
 ### 上传 FLM 烧录算法
 

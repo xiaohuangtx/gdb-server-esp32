@@ -7,6 +7,9 @@
 #include "stm32_protect.h"
 #include "gdb_server.h"
 #include "rtt_server.h"
+#if CONFIG_UART_BRIDGE_ENABLE
+#include "uart_bridge.h"
+#endif
 #include "cmsis_dap.h"
 #if CONFIG_USB_DAP_ENABLE
 #include "usb_dap.h"
@@ -53,7 +56,7 @@ static const char* ResetReasonName(esp_reset_reason_t reason) {
     }
 }
 
-// Leave sockets for the GDB and RTT servers. Every open admin page keeps one
+// Leave sockets for the GDB, RTT and UART bridge servers. Every open admin page keeps one
 // for /api/events.
 static constexpr int kMaxOpenSockets = 5;
 // How often CheckForChanges runs, i.e. how late a status or log signal can be
@@ -121,7 +124,7 @@ void WebServer::Start() {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     // Programming the target runs the flash drivers here, as the GDB server task does
     config.stack_size = 8192;
-    config.max_uri_handlers = 32;
+    config.max_uri_handlers = 40;
     config.max_open_sockets = kMaxOpenSockets;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 10;
@@ -139,6 +142,8 @@ void WebServer::Start() {
         {"/api/status", HTTP_GET, HandleStatus, this},
         {"/api/logs", HTTP_GET, HandleLogs, this},
         {"/api/rtt", HTTP_GET, HandleRtt, this},
+        {"/api/uart", HTTP_GET, HandleUart, this},
+        {"/api/uart/send", HTTP_POST, HandleUartSend, this},
         {"/api/events/token", HTTP_GET, HandleGetEventsToken, this},
         {.uri = "/api/events", .method = HTTP_GET, .handler = HandleEvents, .user_ctx = this,
          .is_websocket = true, .ws_pre_handshake_cb = HandleEventsHandshake},
@@ -364,6 +369,23 @@ static void AddTargetStatus(cJSON* json) {
     cJSON_AddNumberToObject(rtt_json, "down_bytes", (double)rtt.down_bytes);
     cJSON_AddNumberToObject(rtt_json, "search_start", rtt.search_start);
     cJSON_AddNumberToObject(rtt_json, "search_size", rtt.search_size);
+
+    cJSON* uart_json = cJSON_AddObjectToObject(json, "uart");
+#if CONFIG_UART_BRIDGE_ENABLE
+    auto uart = UartBridge::GetInstance().GetStatus();
+    cJSON_AddBoolToObject(uart_json, "enabled", true);
+    cJSON_AddBoolToObject(uart_json, "running", uart.running);
+    cJSON_AddNumberToObject(uart_json, "port", CONFIG_UART_BRIDGE_PORT);
+    cJSON_AddNumberToObject(uart_json, "tx", CONFIG_UART_BRIDGE_TX_GPIO);
+    cJSON_AddNumberToObject(uart_json, "rx", CONFIG_UART_BRIDGE_RX_GPIO);
+    cJSON_AddNumberToObject(uart_json, "baud", uart.baud);
+    cJSON_AddBoolToObject(uart_json, "connected", uart.connected);
+    cJSON_AddStringToObject(uart_json, "client", uart.client.c_str());
+    cJSON_AddNumberToObject(uart_json, "rx_bytes", (double)uart.rx_bytes);
+    cJSON_AddNumberToObject(uart_json, "tx_bytes", (double)uart.tx_bytes);
+#else
+    cJSON_AddBoolToObject(uart_json, "enabled", false);
+#endif
 }
 
 esp_err_t WebServer::HandleStatus(httpd_req_t* req) {
@@ -455,6 +477,67 @@ esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
     auto& rtt = RttServer::GetInstance();
     rtt.Watch();
     return SendTextRing(req, rtt.GetLog());
+}
+
+// What the target sent on the bridged UART
+esp_err_t WebServer::HandleUart(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+#if CONFIG_UART_BRIDGE_ENABLE
+    return SendTextRing(req, UartBridge::GetInstance().GetLog());
+#else
+    return SendError(req, "404 Not Found", "固件没有启用串口透传");
+#endif
+}
+
+// {"text": "..."} or {"hex": "0510"}: sent to the target on the bridged UART
+esp_err_t WebServer::HandleUartSend(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+#if CONFIG_UART_BRIDGE_ENABLE
+    cJSON* json = ReadJsonBody(req);
+    if (json == nullptr) {
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    std::string data;
+    std::string error;
+    if (const char* text = GetJsonString(json, "text")) {
+        data = text;
+    } else if (const char* hex = GetJsonString(json, "hex")) {
+        std::string digits;
+        for (const char* p = hex; *p; p++) {
+            if (HexDigit(*p) >= 0) {
+                digits += *p;
+            } else if (!strchr(" \t\r\n,:-", *p)) {
+                error = "十六进制格式错误，例如 05 10 或 0510";
+                break;
+            }
+        }
+        if (digits.size() % 2) {
+            error = "十六进制要成对，例如 05 10 或 0510";
+        }
+        data.resize(digits.size() / 2);
+        HexDecode(digits.data(), digits.size(), reinterpret_cast<uint8_t*>(data.data()), data.size());
+    } else {
+        error = "缺少要发送的内容";
+    }
+    cJSON_Delete(json);
+    if (error.empty() && data.empty()) {
+        error = "缺少要发送的内容";
+    }
+    if (!error.empty()) {
+        return SendError(req, "400 Bad Request", error);
+    }
+    size_t sent = UartBridge::GetInstance().Send(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+    if (sent < data.size()) {
+        return SendError(req, "503 Service Unavailable", "串口发送失败");
+    }
+    return SendOk(req);
+#else
+    return SendError(req, "404 Not Found", "固件没有启用串口透传");
+#endif
 }
 
 // Before the WebSocket upgrade. Any site can open a WebSocket to the device
@@ -565,6 +648,11 @@ static size_t StatusFingerprint() {
     auto gdb = GdbServer::GetInstance().GetStatus();
     auto rtt = RttServer::GetInstance().GetStatus();
     std::string key;
+#if CONFIG_UART_BRIDGE_ENABLE
+    auto uart = UartBridge::GetInstance().GetStatus();
+    key += uart.client;
+    key += '\0';
+#endif
     for (const std::string* field : {&target.core, &target.flash, &target.last_error, &gdb.client, &rtt.client}) {
         key += *field;
         key += '\0';
@@ -583,6 +671,9 @@ static size_t StatusFingerprint() {
         (double)rtt.active, (double)rtt.connected, (double)rtt.found, (double)rtt.address,
         (double)rtt.search_start, (double)rtt.search_size,
         (double)Probe::GetInstance().GetClock(),
+#if CONFIG_UART_BRIDGE_ENABLE
+        (double)uart.running, (double)uart.connected, (double)uart.baud,
+#endif
     };
     for (double value : values) {
         key += '\0';
@@ -628,6 +719,11 @@ void WebServer::CheckForChanges(void* arg) {
     size_t status = StatusFingerprint();
     uint64_t log_position = LogBuffer::GetInstance().GetRing().GetPosition();
     uint64_t rtt_position = RttServer::GetInstance().GetLog().GetPosition();
+#if CONFIG_UART_BRIDGE_ENABLE
+    uint64_t uart_position = UartBridge::GetInstance().GetLog().GetPosition();
+#else
+    uint64_t uart_position = 0;
+#endif
     if (self.checked_) {
         if (status != self.last_status_) {
             Broadcast(server, clients, count, "{\"type\":\"status\"}");
@@ -638,11 +734,15 @@ void WebServer::CheckForChanges(void* arg) {
         if (rtt_position != self.last_rtt_position_) {
             Broadcast(server, clients, count, "{\"type\":\"rtt\"}");
         }
+        if (uart_position != self.last_uart_position_) {
+            Broadcast(server, clients, count, "{\"type\":\"uart\"}");
+        }
     }
     self.checked_ = true;
     self.last_status_ = status;
     self.last_log_position_ = log_position;
     self.last_rtt_position_ = rtt_position;
+    self.last_uart_position_ = uart_position;
 }
 
 esp_err_t WebServer::HandleGetConfig(httpd_req_t* req) {
@@ -656,12 +756,15 @@ esp_err_t WebServer::HandleGetConfig(httpd_req_t* req) {
     auto rtt = RttServer::GetInstance().GetStatus();
     cJSON_AddNumberToObject(json, "rtt_search_start", rtt.search_start);
     cJSON_AddNumberToObject(json, "rtt_search_size", rtt.search_size);
+#if CONFIG_UART_BRIDGE_ENABLE
+    cJSON_AddNumberToObject(json, "uart_baud", UartBridge::GetInstance().GetStatus().baud);
+#endif
     cJSON_AddBoolToObject(json, "has_password", self->HasPassword());
     return SendJson(req, json);
 }
 
 // Every field is optional: {"swd_clock_khz", "rtt_search_start",
-// "rtt_search_size", "password"}
+// "rtt_search_size", "uart_baud", "password"}
 esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
     auto* self = Self(req);
     if (!self->CheckAuth(req)) {
@@ -676,6 +779,7 @@ esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
     cJSON* rtt_start = cJSON_GetObjectItem(json, "rtt_search_start");
     cJSON* rtt_size = cJSON_GetObjectItem(json, "rtt_search_size");
     cJSON* password = cJSON_GetObjectItem(json, "password");
+    cJSON* uart_baud = cJSON_GetObjectItem(json, "uart_baud");
 
     // Validate everything before saving anything
     std::string error;
@@ -688,6 +792,17 @@ esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
                                   rtt_size->valuedouble < 16 || rtt_size->valuedouble > 0x1000000))) {
         error = "RTT 搜索范围格式错误";
     }
+#if CONFIG_UART_BRIDGE_ENABLE
+    if (uart_baud != nullptr && (!cJSON_IsNumber(uart_baud) || uart_baud->valuedouble < UartBridge::kMinBaudRate ||
+                                 uart_baud->valuedouble > UartBridge::kMaxBaudRate)) {
+        error = "波特率必须在 " + std::to_string(UartBridge::kMinBaudRate) + " 到 " +
+                std::to_string(UartBridge::kMaxBaudRate) + " 之间";
+    }
+#else
+    if (uart_baud != nullptr) {
+        error = "固件没有启用串口透传";
+    }
+#endif
     if (password != nullptr && !cJSON_IsString(password)) {
         error = "密码格式错误";
     } else if (password != nullptr && strlen(password->valuestring) > kMaxPasswordLength) {
@@ -706,6 +821,11 @@ esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
     if (rtt_start != nullptr) {
         RttServer::GetInstance().SetSearchRange((uint32_t)rtt_start->valuedouble, (uint32_t)rtt_size->valuedouble);
     }
+#if CONFIG_UART_BRIDGE_ENABLE
+    if (uart_baud != nullptr) {
+        UartBridge::GetInstance().SetBaudRate((uint32_t)uart_baud->valuedouble);
+    }
+#endif
     if (password != nullptr) {
         self->SetPassword(password->valuestring);
         ESP_LOGI(TAG, "Admin password %s", password->valuestring[0] ? "changed" : "removed");

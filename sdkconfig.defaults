@@ -23,6 +23,7 @@ CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n
 # LogBuffer (admin page log) hooks the newlib stdout
 CONFIG_LIBC_NEWLIB=y
 
-# Admin page (5 + 3 internal), GDB and RTT (listen + client + a replacing
-# client each), mDNS, provisioning DNS
-CONFIG_LWIP_MAX_SOCKETS=16
+# Admin page (5 + 3 internal), GDB (listen + control + 2 watch + a replacing
+# client), RTT and UART bridge (listen + client + a replacing client each),
+# provisioning DNS
+CONFIG_LWIP_MAX_SOCKETS=20

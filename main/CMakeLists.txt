@@ -34,12 +34,16 @@ if(CONFIG_USB_DAP_ENABLE)
     list(APPEND SOURCES "usb/usb_dap.cc")
 endif()
 
-set(INCLUDE_DIRS "." "debug" "gdb" "rtt" "usb" "network" "peripherals" "web")
+if(CONFIG_UART_BRIDGE_ENABLE)
+    list(APPEND SOURCES "uart/uart_bridge.cc")
+endif()
+
+set(INCLUDE_DIRS "." "debug" "gdb" "rtt" "usb" "network" "peripherals" "web" "uart")
 
 idf_component_register(SRCS ${SOURCES}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
                     EMBED_TXTFILES "web/admin.html" "network/config_portal.html"
-                    REQUIRES nvs_flash esp_driver_gpio esp_hal_gpio esp_psram esp_wifi esp_netif lwip esp_event esp_timer esp_http_server cjson app_update esp_partition esp_rom
+                    REQUIRES nvs_flash esp_driver_gpio esp_driver_uart esp_hal_gpio esp_psram esp_wifi esp_netif lwip esp_event esp_timer esp_http_server cjson app_update esp_partition esp_rom
                     )
 
 # Pass the project version to the source code

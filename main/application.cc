@@ -2,6 +2,9 @@
 #include "probe.h"
 #include "gdb_server.h"
 #include "rtt_server.h"
+#if CONFIG_UART_BRIDGE_ENABLE
+#include "uart_bridge.h"
+#endif
 #include "wifi_service.h"
 #include "web_server.h"
 #if CONFIG_USB_DAP_ENABLE
@@ -83,6 +86,12 @@ void Application::Initialize() {
         WebServer::GetInstance().CheckSoon();
     });
     RttServer::GetInstance().Start();
+#if CONFIG_UART_BRIDGE_ENABLE
+    UartBridge::GetInstance().SetOutputCallback([]() {
+        WebServer::GetInstance().CheckSoon();
+    });
+    UartBridge::GetInstance().Start();
+#endif
 }
 
 void Application::StartMdns() {
@@ -102,6 +111,9 @@ void Application::StartMdns() {
     mdns_started_ = true;
     ESP_LOGI(TAG, "mDNS: %s, GDB: target extended-remote %s:%d, RTT: nc %s %d", GetMdnsHostname().c_str(),
              GetMdnsHostname().c_str(), CONFIG_GDB_SERVER_PORT, GetMdnsHostname().c_str(), CONFIG_RTT_SERVER_PORT);
+#if CONFIG_UART_BRIDGE_ENABLE
+    ESP_LOGI(TAG, "UART: nc %s %d", GetMdnsHostname().c_str(), CONFIG_UART_BRIDGE_PORT);
+#endif
 }
 
 void Application::InitializeButtons() {

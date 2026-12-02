@@ -16,7 +16,7 @@
  * device and target status, GDB / RTT connections, SWD clock, saved Wi-Fi
  * networks, flash algorithms (.FLM) for the target, programming .hex / .bin
  * files into the target, firmware upload (OTA),
- * logs, RTT output, reboot.
+ * logs, RTT output, the target's UART (UartBridge), reboot.
  *
  * If an admin password is set (NVS namespace "web", key "password", falling
  * back to CONFIG_WEB_ADMIN_PASSWORD), every request needs HTTP Basic auth
@@ -28,6 +28,7 @@
  *                       changes with time (uptime, heap, RSSI, RTT counters)
  *   {"type": "logs"}    new output for /api/logs
  *   {"type": "rtt"}     new output for /api/rtt (RTT up buffer 0)
+ *   {"type": "uart"}    new output for /api/uart (bridged UART)
  * Without the WebSocket the page polls the same endpoints instead.
  * The handshake is authorized by a token from /api/events/token instead of
  * Basic auth, which browsers do not reliably send on WebSockets.
@@ -76,6 +77,8 @@ private:
     static esp_err_t HandleStatus(httpd_req_t* req);
     static esp_err_t HandleLogs(httpd_req_t* req);
     static esp_err_t HandleRtt(httpd_req_t* req);
+    static esp_err_t HandleUart(httpd_req_t* req);
+    static esp_err_t HandleUartSend(httpd_req_t* req);
     static esp_err_t HandleGetEventsToken(httpd_req_t* req);
     static esp_err_t HandleEventsHandshake(httpd_req_t* req);
     static esp_err_t HandleEvents(httpd_req_t* req);
@@ -131,6 +134,7 @@ private:
     size_t last_status_ = 0;
     uint64_t last_log_position_ = 0;
     uint64_t last_rtt_position_ = 0;
+    uint64_t last_uart_position_ = 0;
 };
 
 #endif // WEB_SERVER_H

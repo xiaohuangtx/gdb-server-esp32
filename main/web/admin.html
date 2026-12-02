@@ -79,6 +79,7 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
 <nav>
   <a data-tab="overview" class="active">概览</a>
   <a data-tab="rtt">RTT</a>
+  <a data-tab="uart" id="uarttab">串口</a>
   <a data-tab="settings">设置</a>
   <a data-tab="program">烧录</a>
   <a data-tab="flm">Flash 算法</a>
@@ -110,6 +111,31 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
       <button id="rclear">清屏</button><button id="rrefresh">刷新</button><button id="rdownload">下载</button></h2>
     <pre class="log" id="rttlog"></pre>
     <div class="hint">目标 RTT 上行通道 0 的输出。打开本页时设备会读取目标（不需要 RTT 客户端），离开本页约 15 秒后停止；有 RTT 客户端连接时收到的也会显示在这里。保存在内存中，本设备重启后清空。</div>
+  </div>
+</section>
+
+<section id="uart">
+  <div class="card">
+    <h2>串口输出 <span id="uartstate"></span><span class="spacer"></span>
+      <button id="uclear">清屏</button><button id="urefresh">刷新</button><button id="udownload">下载</button></h2>
+    <pre class="log" id="uartlog"></pre>
+    <div class="actions">
+      <input type="text" id="usend" placeholder="发送到目标串口，回车发送" autocomplete="off" style="flex:1;min-width:180px;width:auto">
+      <select id="ueol" style="width:auto" title="文本末尾追加">
+        <option value="crlf">CR LF</option><option value="lf">LF</option><option value="cr">CR</option><option value="none">无换行</option>
+      </select>
+      <label class="check" style="margin:0"><input type="checkbox" id="uhex">十六进制</label>
+      <button class="primary" id="usendbtn">发送</button>
+    </div>
+    <div class="actions" style="margin-top:8px">
+      <span>波特率</span>
+      <input type="number" id="ubaud" list="ubauds" min="300" max="5000000" style="width:140px">
+      <datalist id="ubauds"><option value="9600"><option value="19200"><option value="38400"><option value="57600">
+        <option value="115200"><option value="230400"><option value="460800"><option value="921600"><option value="1000000"><option value="2000000"></datalist>
+      <button id="ubaudsave">应用</button>
+      <span class="msg" id="umsg"></span>
+    </div>
+    <div class="hint" id="uarthint">目标串口收到的内容，没有客户端连接时也一直记录。8 位数据、无校验、1 位停止位，波特率保存在本设备中。保存在内存中，本设备重启后清空。</div>
   </div>
 </section>
 
@@ -303,6 +329,7 @@ const LIVE_POLL_MS = 5000;
 function tabLoads(name) {
   return { overview: [[loadStatus, 'status', 3000]], ota: [[loadStatus, 'status', 10000]],
            rtt: [[rttLog.load, 'rtt', 1000], [loadStatus, 'status', 3000]],
+           uart: [[uartLog.load, 'uart', 1000], [loadStatus, 'status', 3000]],
            flm: [[loadFlm, 'status', 5000]],
            program: [[loadStatus, 'status', 3000], [loadFlm, 'status', 5000]],
            system: [[sysLog.load, 'logs', 3000]] }[name] || [];
@@ -314,6 +341,7 @@ function switchTab(name) {
   currentTab = name;
   if (name === 'system') sysLog.follow = true;
   if (name === 'rtt') rttLog.follow = true;
+  if (name === 'uart') uartLog.follow = true;
   if (name === 'settings') loadConfig();
   if (name === 'wifi') loadWifi();
   const loads = tabLoads(name);
@@ -337,7 +365,7 @@ function dot(cls, text) { return `<span class="state ${cls}"></span>${esc(text)}
 
 const loadStatus = single(async () => {
   try { status = await api('/api/status'); } catch (e) { return; }
-  const s = status, t = s.target, g = s.gdb, r = s.rtt;
+  const s = status, t = s.target, g = s.gdb, r = s.rtt, u = s.uart;
   $('hdrver').textContent = 'v' + s.version;
   $('devname').textContent = s.device; document.title = s.device + ' 管理后台';
 
@@ -364,11 +392,19 @@ const loadStatus = single(async () => {
     ['RTT 控制块', !r.active ? '有客户端连接或打开「RTT」页时查找' : r.found ? `${hex(r.address)}（上行 ${bytes(r.up_size)}，下行 ${bytes(r.down_size)}）`
       : `在 ${hex(r.search_start)} 起 ${bytes(r.search_size)} 内查找中…`],
     ['RTT 收发', r.active ? `收 ${bytes(r.up_bytes)}，发 ${bytes(r.down_bytes)}` : '-'],
+    ...(u.enabled ? [['串口（端口 ' + u.port + '）', !u.running ? '启动失败，见「系统」页日志' :
+      `${u.connected ? u.client + ' 已连接' : '未连接'}；${u.baud} 8N1，收 ${bytes(u.rx_bytes)}，发 ${bytes(u.tx_bytes)}`]] : []),
     ['USB CMSIS-DAP', !s.usb.enabled ? '本芯片不支持' : !s.usb.mounted ? '未连接电脑' :
       s.usb.connected ? `主机使用中（${s.usb.packets} 个包）` : '已连接电脑，空闲']]);
   $('rttstate').innerHTML = t.external ? '<span class="badge gray">USB CMSIS-DAP 使用中</span>' :
     !t.attached ? '<span class="badge gray">目标未连接</span>' : !r.active ? '<span class="badge gray">未读取</span>' :
     r.found ? `<span class="badge">控制块 ${hex(r.address)}</span>` : '<span class="badge gray">查找控制块…</span>';
+  $('uarttab').style.display = u.enabled ? '' : 'none';
+  if (u.enabled) {
+    $('uartstate').innerHTML = !u.running ? '<span class="badge red">启动失败</span>' :
+      `<span class="badge">${u.baud} 8N1</span> <span class="badge gray">TX ${gpio(u.tx)} → 目标 RX，RX ${gpio(u.rx)} ← 目标 TX</span>`;
+    if (document.activeElement !== $('ubaud') && !$('ubaud').dataset.edited) $('ubaud').value = u.baud;
+  }
 
   const host = s.hostname, ip = s.wifi.ip;
   $('usage').textContent =
@@ -384,7 +420,10 @@ arm-none-eabi-gdb -batch -ex "target extended-remote ${host}:${g.port}" \\
 
 # RTT 日志（通道 0，输入的内容发到下行缓冲区；只看输出也可以打开「RTT」页）
 nc ${host} ${r.port}
-` + (s.usb.enabled ? `
+` + (u.enabled ? `
+# 目标串口（${gpio(u.tx)} 接目标 RX，${gpio(u.rx)} 接目标 TX，${u.baud} 8N1；也可以打开「串口」页）
+nc ${host} ${u.port}
+` : '') + (s.usb.enabled ? `
 # USB CMSIS-DAP（接开发板的原生 USB 口）
 openocd -f interface/cmsis-dap.cfg -f target/stm32f0x.cfg
 pyocd commander
@@ -516,6 +555,31 @@ const rttLog = logView('rttlog', '/api/rtt', 'rtt', '（暂无输出）');
 $('rrefresh').onclick = rttLog.load;
 $('rdownload').onclick = rttLog.download;
 $('rclear').onclick = rttLog.clear;
+const uartLog = logView('uartlog', '/api/uart', 'uart', '（暂无输出）');
+$('urefresh').onclick = uartLog.load;
+$('udownload').onclick = uartLog.download;
+$('uclear').onclick = uartLog.clear;
+$('uhex').onchange = () => {
+  $('ueol').disabled = $('uhex').checked;
+  $('usend').placeholder = $('uhex').checked ? '十六进制，例如 05 10，回车发送' : '发送到目标串口，回车发送';
+};
+async function uartSend() {
+  const v = $('usend').value;
+  if (!v) return;
+  const eol = { crlf:'\r\n', lf:'\n', cr:'\r', none:'' }[$('ueol').value];
+  const body = $('uhex').checked ? { hex: v } : { text: v + eol };
+  try { await postJson('/api/uart/send', body); $('usend').value = ''; note('umsg', ''); }
+  catch (e) { show('umsg', e.message); }
+}
+$('usendbtn').onclick = uartSend;
+$('usend').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); uartSend(); } };
+$('ubaud').oninput = () => { $('ubaud').dataset.edited = '1'; };
+$('ubaudsave').onclick = async () => {
+  const v = Number($('ubaud').value);
+  if (!Number.isInteger(v) || v < 300 || v > 5000000) return show('umsg', '波特率请输入 300 到 5000000 之间的整数');
+  try { await postJson('/api/config', { uart_baud: v }); delete $('ubaud').dataset.edited; show('umsg', '已设置为 ' + v, true); loadStatus(); }
+  catch (e) { show('umsg', e.message); }
+};
 
 let wifiList = [], wifiConnected = '', wifiEditing = null;
 async function loadWifi() {
@@ -1328,7 +1392,7 @@ function eventsOpen() { return events !== null && events.readyState === WebSocke
 function setLive(on) {
   $('live').className = 'live' + (on ? ' on' : '');
   $('live').textContent = on ? '实时' : '定时刷新';
-  $('live').title = on ? '状态、日志和 RTT 输出会立即显示' : '实时连接已断开，正在重连；当前页面每隔几秒刷新';
+  $('live').title = on ? '状态、日志、RTT 和串口输出会立即显示' : '实时连接已断开，正在重连；当前页面每隔几秒刷新';
 }
 // After the signal of that type, or everything when type is null
 function reloadChanged(type) {
