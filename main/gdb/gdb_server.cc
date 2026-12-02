@@ -997,14 +997,20 @@ bool GdbServer::FlashWrite(uint32_t addr, const uint8_t* data, size_t length) {
     if (!probe.Attach() || probe.GetFlash() == nullptr) {
         return false;
     }
-    // Chunks may end on an odd address: keep the rest for the next one
-    if (!flash_buffer_.empty() && addr != flash_buffer_addr_ + flash_buffer_.size()) {
-        if (!FlashFlush(true)) {
+    uint32_t unit = probe.GetFlash()->GetWriteSize();
+    // Chunks may end in the middle of a write unit: keep the rest for the next
+    // one. A gap inside the unit (e.g. between two segments on the same page)
+    // is filled up, so that the unit is programmed once.
+    if (!flash_buffer_.empty()) {
+        uint64_t end = (uint64_t)flash_buffer_addr_ + flash_buffer_.size();
+        uint64_t unit_end = (uint64_t)flash_buffer_addr_ + (flash_buffer_.size() + unit - 1) / unit * unit;
+        if (addr > end && addr < unit_end) {
+            flash_buffer_.resize(addr - flash_buffer_addr_, 0xFF);
+        } else if (addr != end && !FlashFlush(true)) {
             return false;
         }
     }
     if (flash_buffer_.empty()) {
-        uint32_t unit = probe.GetFlash()->GetWriteSize();
         flash_buffer_addr_ = addr - addr % unit;
         flash_buffer_.assign(addr % unit, 0xFF);
     }
