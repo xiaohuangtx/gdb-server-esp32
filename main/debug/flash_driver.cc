@@ -1,5 +1,6 @@
 #include "flash_driver.h"
 
+#include <algorithm>
 #include <cstdio>
 
 static std::string SizeText(uint32_t size) {
@@ -27,4 +28,16 @@ std::string DescribeSectors(const std::vector<FlashRegion>& regions) {
         }
     }
     return text;
+}
+
+bool FindSector(const std::vector<FlashRegion>& regions, uint32_t addr, uint64_t* start, uint64_t* end) {
+    for (const auto& region : regions) {
+        if (region.sector_size == 0 || addr < region.start || addr - region.start >= region.size) {
+            continue;
+        }
+        *start = region.start + (uint64_t)(addr - region.start) / region.sector_size * region.sector_size;
+        *end = std::min<uint64_t>(*start + region.sector_size, (uint64_t)region.start + region.size);
+        return true;
+    }
+    return false;
 }

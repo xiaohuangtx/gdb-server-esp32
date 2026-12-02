@@ -42,4 +42,7 @@ public:
 // e.g. "1 KB" or "16 KB x 4, 64 KB, 128 KB x 7"
 std::string DescribeSectors(const std::vector<FlashRegion>& regions);
 
+// The sector addr is in: [*start, *end). False if addr is not in the flash.
+bool FindSector(const std::vector<FlashRegion>& regions, uint32_t addr, uint64_t* start, uint64_t* end);
+
 #endif // FLASH_DRIVER_H

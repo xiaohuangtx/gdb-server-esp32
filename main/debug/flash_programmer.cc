@@ -10,19 +10,6 @@
 // Programmed in pieces of about this size (whole write units)
 static constexpr size_t kBufferSize = 4096;
 
-// The sector addr is in: [*start, *end). False if addr is not in the flash.
-static bool FindSector(const std::vector<FlashRegion>& regions, uint32_t addr, uint64_t* start, uint64_t* end) {
-    for (const auto& region : regions) {
-        if (region.sector_size == 0 || addr < region.start || addr - region.start >= region.size) {
-            continue;
-        }
-        *start = region.start + (uint64_t)(addr - region.start) / region.sector_size * region.sector_size;
-        *end = std::min<uint64_t>(*start + region.sector_size, (uint64_t)region.start + region.size);
-        return true;
-    }
-    return false;
-}
-
 bool FlashProgrammer::Contains(uint32_t addr, uint32_t length) const {
     uint64_t start = flash_.GetStart();
     return addr >= start && (uint64_t)addr + length <= start + flash_.GetSize();

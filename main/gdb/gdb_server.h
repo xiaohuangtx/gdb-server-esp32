@@ -3,6 +3,7 @@
 
 #include "gdb_connection.h"
 #include "cortex_m.h"
+#include "flash_loader.h"
 
 #include <atomic>
 #include <cstdint>
@@ -31,8 +32,10 @@
  *
  * Supports registers (including FPU), memory, run control, hardware
  * breakpoints and watchpoints, software breakpoints in RAM, flash
- * programming (GDB "load") through the chip's flash driver, and monitor
- * commands ("monitor help").
+ * programming (GDB "load") through the chip's flash driver, skipping sectors
+ * that already hold the data (see FlashLoader, "monitor incremental"),
+ * memory CRCs for "compare-sections" (qCRC), and monitor commands
+ * ("monitor help").
  */
 class GdbServer {
 public:
@@ -101,10 +104,17 @@ private:
     std::string MemoryMapXml();
     void SendXfer(const std::string& data, const std::string& annex);
 
+    // The loader of the "load" in progress, started by its first erase or
+    // write. nullptr if the target has no flash driver, or it changed since
+    // the load started (target reconnected): the load then fails.
+    FlashLoader* GetFlashLoader();
     bool FlashErase(uint32_t addr, uint32_t length);
     bool FlashWrite(uint32_t addr, const uint8_t* data, size_t length);
     bool FlashDone();
-    bool FlashFlush(bool all);
+    // Ends a load left unfinished
+    void FlashAbort();
+    // GDB's qCRC: CRC-32 of target memory. False on a target access error.
+    bool ReadMemoryCrc(uint32_t addr, uint32_t length, uint32_t* crc);
 
     void Output(const std::string& text);
     // Reports a failed target access to Probe and replies "E01"
@@ -122,12 +132,12 @@ private:
     bool has_fpu_ = false;      // As told to GDB in target.xml
     // Software breakpoints: address -> original instruction
     std::map<uint32_t, uint16_t> sw_breakpoints_;
-    // Flash data from vFlashWrite not programmed yet
-    uint32_t flash_buffer_addr_ = 0;
-    std::vector<uint8_t> flash_buffer_;
-    bool flash_erased_ = false;
-    size_t flash_bytes_ = 0;
+    // "load" in progress, and the flash driver it programs through
+    std::unique_ptr<FlashLoader> flash_loader_;
+    FlashDriver* flash_driver_ = nullptr;
     int64_t flash_start_us_ = 0;
+    // Skip sectors that already hold the data (NVS "gdb" / "incremental")
+    bool incremental_ = true;
 
     std::mutex status_mutex_;
     Status status_;

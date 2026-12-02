@@ -2,6 +2,7 @@
 #include "probe.h"
 #include "rtt_server.h"
 #include "encoding.h"
+#include "settings.h"
 #include "tcp_listener.h"
 
 #include <esp_log.h>
@@ -12,6 +13,7 @@
 #include <lwip/netdb.h>
 #include <fcntl.h>
 
+#include <array>
 #include <cstring>
 
 #define TAG "GdbServer"
@@ -23,8 +25,8 @@ static constexpr int kPollIntervalMs = 10;
 // Read-only sessions besides the primary one. A further one replaces the
 // oldest (e.g. one left over after Wi-Fi dropped it).
 static constexpr size_t kMaxWatchSessions = 2;
-// Flash data buffered before programming
-static constexpr size_t kFlashBufferSize = 4096;
+// Memory read per piece for qCRC
+static constexpr uint32_t kCrcChunk = 1024;
 
 // Register numbers in target.xml / g packet. 0-18 are also the core register
 // selectors (r0-r12, sp, lr, pc, xpsr, msp, psp).
@@ -64,6 +66,7 @@ static const char* ParseAddressLength(const char* p, uint32_t* addr, uint32_t* l
 }
 
 void GdbServer::Start() {
+    incremental_ = Settings("gdb").GetBool("incremental", true);
     // Away from Wi-Fi (core 0) on dual-core chips: steadier SWD timing
     xTaskCreatePinnedToCore([](void* arg) {
         static_cast<GdbServer*>(arg)->Run();
@@ -183,8 +186,6 @@ void GdbServer::StartPrimary(Session& session) {
     running_ = false;
     interrupted_ = false;
     sw_breakpoints_.clear();
-    flash_buffer_.clear();
-    flash_erased_ = false;
 
     // GDB reads the registers right after connecting: the core must be halted
     auto& probe = Probe::GetInstance();
@@ -206,15 +207,12 @@ void GdbServer::EndPrimary() {
             for (auto& [addr, original] : sw_breakpoints_) {
                 probe.GetDap().WriteMemory(addr, reinterpret_cast<const uint8_t*>(&original), 2);
             }
-            if (flash_erased_ && probe.GetFlash() != nullptr) {
-                probe.GetFlash()->Finish();
-            }
+            FlashAbort();
             probe.Detach();
         }
     }
+    flash_loader_.reset();
     sw_breakpoints_.clear();
-    flash_buffer_.clear();
-    flash_erased_ = false;
     running_ = false;
     primary_ = nullptr;
 }
@@ -519,6 +517,17 @@ bool GdbServer::HandleQuery(const std::string& packet) {
         std::string command(hex.size() / 2, '\0');
         command.resize(HexDecode(hex.data(), hex.size(), reinterpret_cast<uint8_t*>(command.data()), command.size()));
         HandleMonitor(command);
+    } else if (packet.rfind("qCRC:", 0) == 0) {
+        uint32_t addr, length, crc;
+        if (ParseAddressLength(packet.c_str() + strlen("qCRC:"), &addr, &length) == nullptr) {
+            connection_->Send("E01");
+        } else if (!ReadMemoryCrc(addr, length, &crc)) {
+            Fail();
+        } else {
+            char reply[16];
+            snprintf(reply, sizeof(reply), "C%08lx", (unsigned long)crc);
+            connection_->Send(reply);
+        }
     } else if (packet == "qAttached") {
         connection_->Send("1");
     } else if (packet.rfind("qSymbol", 0) == 0) {
@@ -942,101 +951,113 @@ void GdbServer::SendXfer(const std::string& data, const std::string& annex) {
     connection_->Send((last ? "l" : "m") + GdbConnection::Escape(data.data() + offset, n));
 }
 
-bool GdbServer::FlashErase(uint32_t addr, uint32_t length) {
-    auto& probe = Probe::GetInstance();
-    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
-    if (!probe.Attach() || probe.GetFlash() == nullptr) {
-        return false;
+// CRC-32 the way GDB computes it for qCRC (libiberty's xcrc32): polynomial
+// 0x04C11DB7, most significant bit first, no final inversion
+static uint32_t GdbCrc32(uint32_t crc, const uint8_t* data, size_t length) {
+    static const auto table = []() {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i << 24;
+            for (int bit = 0; bit < 8; bit++) {
+                c = (c & 0x80000000) ? (c << 1) ^ 0x04C11DB7 : c << 1;
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    while (length-- > 0) {
+        crc = (crc << 8) ^ table[((crc >> 24) ^ *data++) & 0xFF];
     }
-    if (!flash_erased_) {
-        // First block of a "load": nothing must run from the flash meanwhile
-        bool halted = false;
-        if (!probe.GetCore().IsHalted(&halted) || (!halted && !probe.GetCore().Halt())) {
-            probe.OnError();
+    return crc;
+}
+
+bool GdbServer::ReadMemoryCrc(uint32_t addr, uint32_t length, uint32_t* crc) {
+    auto& probe = Probe::GetInstance();
+    std::vector<uint8_t> chunk(std::min(length, kCrcChunk));
+    *crc = 0xFFFFFFFF;
+    while (length > 0) {
+        uint32_t n = std::min(length, kCrcChunk);
+        // Released between pieces, so RTT keeps going during a long one
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        if (!probe.Attach() || !probe.GetDap().ReadMemory(addr, chunk.data(), n)) {
             return false;
         }
-        flash_erased_ = true;
-        flash_bytes_ = 0;
-        flash_buffer_.clear();
-        flash_start_us_ = esp_timer_get_time();
-    }
-    ESP_LOGI(TAG, "Erasing 0x%08lx, %lu bytes", (unsigned long)addr, (unsigned long)length);
-    if (!probe.GetFlash()->Erase(addr, length)) {
-        ESP_LOGE(TAG, "Erase failed");
-        return false;
+        *crc = GdbCrc32(*crc, chunk.data(), n);
+        addr += n;
+        length -= n;
     }
     return true;
 }
 
-bool GdbServer::FlashFlush(bool all) {
+// Called with the probe locked
+FlashLoader* GdbServer::GetFlashLoader() {
     auto& probe = Probe::GetInstance();
-    auto* flash = probe.GetFlash();
-    if (flash == nullptr) {
-        return false;
+    if (!probe.Attach() || probe.GetFlash() == nullptr) {
+        return nullptr;
     }
-    uint32_t unit = flash->GetWriteSize();
-    if (all) {
-        while (flash_buffer_.size() % unit != 0) {
-            flash_buffer_.push_back(flash->GetErasedValue());
+    if (flash_loader_ != nullptr) {
+        if (probe.GetFlash() == flash_driver_) {
+            return flash_loader_.get();
         }
+        // The old driver is gone, and with it what it had going on the target
+        ESP_LOGE(TAG, "Target reconnected during the load, it fails");
+        flash_loader_.reset();
+        return nullptr;
     }
-    size_t length = flash_buffer_.size() / unit * unit;
-    if (length == 0) {
-        return true;
+    // First block of a "load": nothing must run from the flash meanwhile
+    bool halted = false;
+    if (!probe.GetCore().IsHalted(&halted) || (!halted && !probe.GetCore().Halt())) {
+        probe.OnError();
+        return nullptr;
     }
-    if (!flash->Program(flash_buffer_addr_, flash_buffer_.data(), length)) {
-        ESP_LOGE(TAG, "Programming 0x%08lx failed", (unsigned long)flash_buffer_addr_);
-        return false;
-    }
-    flash_bytes_ += length;
-    flash_buffer_.erase(flash_buffer_.begin(), flash_buffer_.begin() + length);
-    flash_buffer_addr_ += length;
-    return true;
+    flash_driver_ = probe.GetFlash();
+    flash_loader_ = std::make_unique<FlashLoader>(*flash_driver_, probe.GetDap(), incremental_);
+    flash_start_us_ = esp_timer_get_time();
+    return flash_loader_.get();
+}
+
+bool GdbServer::FlashErase(uint32_t addr, uint32_t length) {
+    std::lock_guard<std::recursive_mutex> lock(Probe::GetInstance().GetMutex());
+    FlashLoader* loader = GetFlashLoader();
+    return loader != nullptr && loader->Erase(addr, length);
 }
 
 bool GdbServer::FlashWrite(uint32_t addr, const uint8_t* data, size_t length) {
-    auto& probe = Probe::GetInstance();
-    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
-    if (!probe.Attach() || probe.GetFlash() == nullptr) {
-        return false;
-    }
-    auto* flash = probe.GetFlash();
-    uint32_t unit = flash->GetWriteSize();
-    // Chunks may end in the middle of a write unit: keep the rest for the next
-    // one. A gap inside the unit (e.g. between two segments on the same page)
-    // is filled up, so that the unit is programmed once.
-    if (!flash_buffer_.empty()) {
-        uint64_t end = (uint64_t)flash_buffer_addr_ + flash_buffer_.size();
-        uint64_t unit_end = (uint64_t)flash_buffer_addr_ + (flash_buffer_.size() + unit - 1) / unit * unit;
-        if (addr > end && addr < unit_end) {
-            flash_buffer_.resize(addr - flash_buffer_addr_, flash->GetErasedValue());
-        } else if (addr != end && !FlashFlush(true)) {
-            return false;
-        }
-    }
-    if (flash_buffer_.empty()) {
-        flash_buffer_addr_ = addr - addr % unit;
-        flash_buffer_.assign(addr % unit, flash->GetErasedValue());
-    }
-    flash_buffer_.insert(flash_buffer_.end(), data, data + length);
-    return flash_buffer_.size() < kFlashBufferSize || FlashFlush(false);
+    std::lock_guard<std::recursive_mutex> lock(Probe::GetInstance().GetMutex());
+    FlashLoader* loader = GetFlashLoader();
+    return loader != nullptr && loader->Write(addr, data, length);
 }
 
 bool GdbServer::FlashDone() {
-    auto& probe = Probe::GetInstance();
-    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
-    if (probe.GetFlash() == nullptr) {
+    std::lock_guard<std::recursive_mutex> lock(Probe::GetInstance().GetMutex());
+    if (flash_loader_ == nullptr) {
+        // Nothing written (a failed write already told GDB)
+        return Probe::GetInstance().Attach() && Probe::GetInstance().GetFlash() != nullptr;
+    }
+    FlashLoader* loader = GetFlashLoader();
+    if (loader == nullptr) {
         return false;
     }
-    bool ok = FlashFlush(true) && probe.GetFlash()->Finish();
-    if (flash_erased_) {
-        int ms = (esp_timer_get_time() - flash_start_us_) / 1000;
-        ESP_LOGI(TAG, "Flash %s: %u bytes in %d ms (%d KB/s)", ok ? "done" : "failed", (unsigned)flash_bytes_, ms,
-                 ms > 0 ? (int)(flash_bytes_ * 1000ULL / 1024 / ms) : 0);
+    bool ok = loader->Finish();
+    const auto& stats = loader->GetStats();
+    int ms = (esp_timer_get_time() - flash_start_us_) / 1000;
+    ESP_LOGI(TAG, "Flash %s: %u bytes in %d ms (%d KB/s), %u bytes programmed", ok ? "done" : "failed",
+             (unsigned)stats.received, ms, ms > 0 ? (int)(stats.received * 1000ULL / 1024 / ms) : 0,
+             (unsigned)stats.programmed);
+    if (incremental_ && stats.sectors > 0) {
+        ESP_LOGI(TAG, "%d of %d sectors unchanged, left alone", stats.unchanged, stats.sectors);
     }
-    flash_erased_ = false;
-    flash_buffer_.clear();
+    flash_loader_.reset();
     return ok;
+}
+
+// Called with the probe locked and attached
+void GdbServer::FlashAbort() {
+    if (flash_loader_ != nullptr && Probe::GetInstance().GetFlash() == flash_driver_) {
+        ESP_LOGW(TAG, "Load not finished");
+        flash_loader_->Abort();
+    }
+    flash_loader_.reset();
 }
 
 void GdbServer::HandleMonitor(const std::string& command) {
@@ -1051,7 +1072,8 @@ void GdbServer::HandleMonitor(const std::string& command) {
             "speed [kHz]          Show / set the SWD clock (0 = as fast as possible)\n"
             "info                 Target information\n"
             "connect              Connect to the target again\n"
-            "rtt [start size]     Show / set the RTT control block search range\n");
+            "rtt [start size]     Show / set the RTT control block search range\n"
+            "incremental [on|off] Show / set whether \"load\" skips sectors that already hold the data\n");
     } else if (command == "reset" || command == "reset run" || command == "reset halt" || command == "reset init") {
         bool halt = command == "reset halt" || command == "reset init";
         if (probe.Reset(halt)) {
@@ -1117,6 +1139,16 @@ void GdbServer::HandleMonitor(const std::string& command) {
             snprintf(text, sizeof(text), "0x%08lx\n", (unsigned long)status.address);
             Output(text);
         }
+    } else if (command.rfind("incremental", 0) == 0) {
+        std::string value = command.size() > 12 ? command.substr(12) : "";
+        if (value == "on" || value == "off") {
+            incremental_ = value == "on";
+            Settings("gdb", true).SetBool("incremental", incremental_);
+        } else if (!value.empty()) {
+            Output("Usage: incremental [on|off]\n");
+        }
+        Output(incremental_ ? "Incremental load: on, sectors that already hold the data are skipped\n"
+                            : "Incremental load: off, every sector is erased and programmed\n");
     } else {
         Output("Unknown command, see \"monitor help\"\n");
     }

@@ -9,7 +9,7 @@
 
 - SWD：GPIO 模拟时序，时钟可调（默认 2 MHz，ESP32-S3 实测最高约 4.3 MHz）；GPIO 驱动强度可调（默认偏弱，避免杜邦线上的振铃）；支持 JTAG→SWD 切换和 dormant 唤醒（SWJ-DP v2）；可选 NRST 硬件复位，没接时自动改用 SYSRESETREQ
 - 调试：所有 Cortex-M（M0 / M0+ / M3 / M4 / M7 / M23 / M33 / M55…）通用。支持暂停 / 继续 / 单步、寄存器（含 FPU 的 d0–d15、fpscr，以及 msp / psp / primask / basepri / faultmask / control）、内存读写、FPB 硬件断点、RAM 中的软件断点（BKPT）、DWT 观察点（watch / rwatch / awatch）
-- 烧录：GDB `load` 通过 `vFlash` 命令写入 Flash，写完逐块读回校验。内置 **STM32F0 / F1 / F3** 的驱动（及兼容芯片，包括用 Cortex-M0+ 内核、自报 F0 型号的兼容 F072）；其他芯片在管理后台上传芯片 CMSIS-Pack 里的 **FLM 烧录算法**即可 `load`，见[上传 FLM 烧录算法](#上传-flm-烧录算法)。不用 GDB 时也可以在管理后台直接烧录 `.hex` / `.bin` 文件，见[在管理后台烧录 hex / bin](#在管理后台烧录-hex--bin)
+- 烧录：GDB `load` 通过 `vFlash` 命令写入 Flash，写完逐块读回校验。默认**增量烧录**：每个扇区先和 Flash 里现有的内容比对，没变的扇区不擦不写，重复 `load` 同一个或只改了一点的固件快得多，见[增量烧录](#增量烧录)。支持 `qCRC`，`compare-sections` 由设备计算 CRC，不用把内容读回电脑。内置 **STM32F0 / F1 / F3** 的驱动（及兼容芯片，包括用 Cortex-M0+ 内核、自报 F0 型号的兼容 F072）；其他芯片在管理后台上传芯片 CMSIS-Pack 里的 **FLM 烧录算法**即可 `load`，见[上传 FLM 烧录算法](#上传-flm-烧录算法)。不用 GDB 时也可以在管理后台直接烧录 `.hex` / `.bin` 文件，见[在管理后台烧录 hex / bin](#在管理后台烧录-hex--bin)
 - RTT：TCP 端口 19021（和 J-Link 的 RTT telnet 端口相同）转发通道 0，双向收发。目标运行中也能用，可以和 GDB 同时使用；目标复位或换固件后自动重新查找控制块。管理后台「RTT」页也能直接查看输出
 - USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标
 - 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP
@@ -43,7 +43,8 @@ gdb-server-esp32/
     │   ├── stm32_flash.*  # STM32F0 / F1 / F3 Flash 驱动（按 DBGMCU_IDCODE 识别型号和容量）
     │   ├── flm_store.*    # 上传的 FLM 烧录算法：存在 flm 分区（每个 64 KB 槽位），按规则为目标选择
     │   ├── flm_flash.*    # 用 FLM 算法烧录：载入目标 RAM，调用 Init / EraseSector / ProgramPage / UnInit
-    │   ├── flash_programmer.* # 管理后台烧录文件：按扇区擦除、按写入单位缓冲数据再编程
+    │   ├── flash_programmer.* # 按写入单位缓冲数据再编程（管理后台烧录文件也用它按扇区擦除）
+    │   ├── flash_loader.* # GDB load：增量烧录，按扇区比对现有内容，只擦写有变化的扇区
     │   └── probe.*        # 调试器：连接 / 重连目标、复位、共享锁、给管理后台的状态
     ├── gdb/
     │   ├── gdb_connection.* # GDB 远程协议的数据包收发：校验和、+/- 应答、no-ack 模式、Ctrl-C、转义
@@ -179,6 +180,7 @@ probe-rs run --chip STM32F072RBTx firmware.elf
 | `monitor info` | IDCODE、内核、断点 / 观察点数量、Flash 驱动 |
 | `monitor connect` | 重新连接目标（例如目标重新上电后） |
 | `monitor rtt [start size]` | 查看 / 设置 RTT 控制块搜索范围 |
+| `monitor incremental [on\|off]` | 查看 / 设置增量烧录（默认 on），保存到 NVS |
 
 > `monitor reset` 后 GDB 不知道寄存器已经变了，显示的可能还是旧值；`continue` 一次或执行 `flushregs` 即可。
 
@@ -259,6 +261,19 @@ OpenOCD 连兼容芯片时，DPIDR 可能和原版不同（例如 0x0BC11477）�
 openocd -f interface/cmsis-dap.cfg -c "transport select swd" -c "set CPUTAPID 0x0bc11477" \
   -f target/stm32f0x.cfg -c "adapter speed 4000" -c "program firmware.hex verify reset exit"
 ```
+
+### 增量烧录
+
+调试时常常反复 `load`（Cortex-Debug 每次启动都会 `load`），而两次之间固件往往没变或只改了一点，所以 GDB `load` 默认增量烧录：
+
+- GDB 要求擦除的扇区先不擦。收到一个扇区的全部数据后，读出 Flash 里的现有内容比对（扇区里 GDB 没写的部分应为擦除值），一样就跳过，不一样才擦除并写入这个扇区
+- 读比擦写快得多：没变的扇区只需要读一遍；变了的扇区通常第一个 1 KB 就比出不同，几乎不多花时间
+- GDB 要求擦除、但没有写数据的扇区：已经是空的就跳过，否则擦除。结果和全部擦写完全一样
+- 设备日志里会打印 `N of M sectors unchanged, left alone`。GDB 显示的 `Transfer rate` 按它发送的数据量计算，跳过的扇区也算在内，所以会显得很快
+- 扇区太大（超过 256 KB），或者内存放不下一个扇区（没有 PSRAM 时大扇区可能放不下）时，这个扇区按原来的方式先擦后写
+- 想要每次都完整擦写（例如怀疑 Flash 内容有问题），用 `monitor incremental off`，设置保存在 NVS 里
+
+管理后台「烧录」页不使用增量烧录（量产时芯片一般是空的或者内容不同）。
 
 ## 常见问题
 
