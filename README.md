@@ -12,8 +12,9 @@
 - 烧录：GDB `load` 通过 `vFlash` 命令写入 Flash，写完逐块读回校验。目前带 **STM32F0 / F1 / F3** 的驱动（及兼容芯片，包括用 Cortex-M0+ 内核、自报 F0 型号的兼容 F072）；其他芯片可以调试，但不能 `load`
 - RTT：TCP 端口 19021（和 J-Link 的 RTT telnet 端口相同）转发通道 0，双向收发。目标运行中也能用，可以和 GDB 同时使用；目标复位或换固件后自动重新查找控制块。管理后台「RTT」页也能直接查看输出
 - USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标
-- 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP；新连接会替换掉断线后残留的旧连接
+- 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP
 - Wi-Fi：保存多个 SSID，没有配置或连接超时就自动开启配网热点
+- 多个 GDB 连接：第一个连接控制目标；之后的连接是只读监视连接，不暂停目标，目标运行中也能读写内存，可用于 Cortex-Debug 的 Live Watch。监视连接一旦发出运行控制、断点、写寄存器、烧录或 `monitor` 命令，就接管为控制连接，替换掉旧的（例如 Wi-Fi 断线后残留的旧连接）
 - 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟和 RTT 搜索范围，管理 Wi-Fi，升级本设备固件（OTA），查看运行日志和 RTT 输出
 - BOOT 按键：长按进入 Wi-Fi 配网
 
@@ -137,9 +138,12 @@ nc gdb-a1b2c3.local 19021
     "gdbTarget": "gdb-a1b2c3.local:3333",
     "executable": "build/firmware.elf",
     "overrideLaunchCommands": ["monitor reset halt", "load"],
-    "overrideRestartCommands": ["monitor reset halt"]
+    "overrideRestartCommands": ["monitor reset halt"],
+    "liveWatch": { "enabled": true, "samplesPerSecond": 4 }
 }
 ```
+
+   `liveWatch` 让 Cortex-Debug 再开一个 GDB 连到同一端口，作为只读监视连接，在目标运行时读取「Live Watch」视图里的变量。Cortex-Debug 会提示 external 类型未正式支持 Live Watch，可以忽略。
 
 ### USB CMSIS-DAP
 
@@ -180,7 +184,7 @@ probe-rs run --chip STM32F072RBTx firmware.elf
 | 19021 | RTT 通道 0 |
 | 80 | 管理后台 |
 
-端口可在 menuconfig 中修改。GDB 和 RTT 都只接受一个客户端，新连接会替换旧连接（例如 Wi-Fi 断线后残留的旧连接）。
+端口可在 menuconfig 中修改。RTT 只接受一个客户端，新连接会替换旧连接（例如 Wi-Fi 断线后残留的旧连接）。GDB 除了控制连接，最多再接受 2 个只读监视连接，再多时关闭最早的监视连接。
 
 ### 烧录速度
 

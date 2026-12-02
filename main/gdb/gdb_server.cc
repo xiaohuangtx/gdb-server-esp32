@@ -20,9 +20,9 @@ static constexpr int kTaskStackSize = 8192;
 static constexpr int kTaskPriority = 5;
 // How often a running target is checked for a halt
 static constexpr int kPollIntervalMs = 10;
-static constexpr int kIdleReadTimeoutMs = 200;
-// How often a new client is looked for during a session
-static constexpr int64_t kAcceptCheckIntervalUs = 200 * 1000;
+// Read-only sessions besides the primary one. A further one replaces the
+// oldest (e.g. one left over after Wi-Fi dropped it).
+static constexpr size_t kMaxWatchSessions = 2;
 // Flash data buffered before programming
 static constexpr size_t kFlashBufferSize = 4096;
 
@@ -75,10 +75,6 @@ GdbServer::Status GdbServer::GetStatus() {
     return status_;
 }
 
-int GdbServer::AcceptPending() {
-    return AcceptTcpClient(listen_fd_, &pending_client_);
-}
-
 void GdbServer::Run() {
     listen_fd_ = OpenTcpListener(CONFIG_GDB_SERVER_PORT);
     if (listen_fd_ < 0) {
@@ -88,118 +84,122 @@ void GdbServer::Run() {
     }
     ESP_LOGI(TAG, "Listening on port %d", CONFIG_GDB_SERVER_PORT);
 
+    std::string packet;
+    packet.reserve(GdbConnection::kMaxPacketSize + 64);
+    int64_t last_poll = 0;
     while (true) {
-        int fd = pending_fd_;
-        pending_fd_ = -1;
-        if (fd < 0) {
-            fd_set fds;
-            FD_ZERO(&fds);
-            FD_SET(listen_fd_, &fds);
-            if (select(listen_fd_ + 1, &fds, nullptr, nullptr, nullptr) <= 0) {
-                continue;
-            }
-            fd = AcceptPending();
-            if (fd < 0) {
-                continue;
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(listen_fd_, &fds);
+        int max_fd = listen_fd_;
+        bool buffered = false;
+        for (auto& session : sessions_) {
+            int fd = session->connection.GetFd();
+            FD_SET(fd, &fds);
+            max_fd = std::max(max_fd, fd);
+            buffered = buffered || session->connection.HasBufferedData();
+        }
+        // A running target is checked for a halt every kPollIntervalMs
+        struct timeval tv = {.tv_sec = 0, .tv_usec = buffered ? 0 : kPollIntervalMs * 1000};
+        int ready = select(max_fd + 1, &fds, nullptr, nullptr, buffered || running_ ? &tv : nullptr);
+        if (ready < 0) {
+            ESP_LOGW(TAG, "select failed, errno %d", errno);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        // Sessions with data, taken before AcceptClients may close one
+        std::vector<Session*> readable;
+        for (auto& session : sessions_) {
+            if ((ready > 0 && FD_ISSET(session->connection.GetFd(), &fds)) || session->connection.HasBufferedData()) {
+                readable.push_back(session.get());
             }
         }
-        Serve(fd, pending_client_);
-        close(fd);
+        if (ready > 0 && FD_ISSET(listen_fd_, &fds)) {
+            AcceptClients();
+        }
+        for (Session* session : readable) {
+            // A session handled before may have closed it, by taking over
+            if (HasSession(session) && !ServeSession(*session, packet)) {
+                CloseSession(session);
+            }
+        }
+
+        int64_t now = esp_timer_get_time();
+        if (running_ && now - last_poll >= kPollIntervalMs * 1000) {
+            last_poll = now;
+            connection_ = &primary_->connection;
+            PollTarget();
+        }
+        UpdateStatus();
     }
 }
 
-void GdbServer::Serve(int fd, std::string client) {
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    // Notice a client that went away without closing (Wi-Fi lost)
-    int idle = 10, interval = 5, count = 3;
-    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+void GdbServer::AcceptClients() {
+    while (true) {
+        std::string client;
+        int fd = AcceptTcpClient(listen_fd_, &client);
+        if (fd < 0) {
+            return;
+        }
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        // Notice a client that went away without closing (Wi-Fi lost)
+        int idle = 10, interval = 5, count = 3;
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
 
-    ESP_LOGI(TAG, "GDB connected from %s", client.c_str());
-    GdbConnection connection(fd);
-    connection_ = &connection;
+        sessions_.push_back(std::make_unique<Session>(fd, client));
+        Session& session = *sessions_.back();
+        if (primary_ == nullptr) {
+            ESP_LOGI(TAG, "GDB connected from %s", client.c_str());
+            StartPrimary(session);
+            continue;
+        }
+        ESP_LOGI(TAG, "GDB connected from %s, read-only while %s has control", client.c_str(),
+                 primary_->client.c_str());
+        size_t watchers = sessions_.size() - 1;
+        if (watchers > kMaxWatchSessions) {
+            for (auto& other : sessions_) {
+                if (!other->primary) {
+                    ESP_LOGW(TAG, "Too many GDB connections, closing the one from %s", other->client.c_str());
+                    CloseSession(other.get());
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void GdbServer::StartPrimary(Session& session) {
+    if (primary_ != nullptr) {
+        ESP_LOGW(TAG, "GDB from %s takes over from %s", session.client.c_str(), primary_->client.c_str());
+        CloseSession(primary_);
+    }
+    session.primary = true;
+    primary_ = &session;
     running_ = false;
     interrupted_ = false;
     sw_breakpoints_.clear();
     flash_buffer_.clear();
     flash_erased_ = false;
-    {
-        std::lock_guard<std::mutex> lock(status_mutex_);
-        status_.connected = true;
-        status_.client = client;
-        status_.running = false;
-    }
 
     // GDB reads the registers right after connecting: the core must be halted
     auto& probe = Probe::GetInstance();
-    {
-        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
-        has_fpu_ = false;
-        if (probe.Attach()) {
-            if (!probe.GetCore().Halt()) {
-                probe.OnError();
-            }
-            has_fpu_ = probe.GetCore().HasFpu();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    has_fpu_ = false;
+    if (probe.Attach()) {
+        if (!probe.GetCore().Halt()) {
+            probe.OnError();
         }
+        has_fpu_ = probe.GetCore().HasFpu();
     }
+}
 
-    std::string packet;
-    packet.reserve(GdbConnection::kMaxPacketSize + 64);
-    int64_t last_accept_check = esp_timer_get_time();
-    bool active = true;
-    while (active) {
-        auto event = connection.Read(packet, running_ ? kPollIntervalMs : kIdleReadTimeoutMs);
-        switch (event) {
-            case GdbConnection::Event::kClosed:
-                active = false;
-                break;
-            case GdbConnection::Event::kInterrupt:
-                if (running_) {
-                    {
-                        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
-                        if (!probe.Attach() || !probe.GetCore().Halt()) {
-                            probe.OnError();
-                        }
-                    }
-                    running_ = false;
-                    interrupted_ = true;
-                    SendStopReply();
-                }
-                break;
-            case GdbConnection::Event::kPacket:
-                if (running_) {
-                    // Only the interrupt is expected while running
-                    ESP_LOGW(TAG, "Ignoring packet while running: %.16s", packet.c_str());
-                } else {
-                    active = HandlePacket(packet);
-                }
-                break;
-            case GdbConnection::Event::kTimeout:
-                if (running_) {
-                    PollTarget();
-                }
-                break;
-        }
-        int64_t now = esp_timer_get_time();
-        if (active && now - last_accept_check > kAcceptCheckIntervalUs) {
-            last_accept_check = now;
-            int new_fd = AcceptPending();
-            if (new_fd >= 0) {
-                ESP_LOGW(TAG, "New GDB connection from %s replaces %s", pending_client_.c_str(), client.c_str());
-                pending_fd_ = new_fd;
-                active = false;
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lock(status_mutex_);
-            status_.running = running_;
-        }
-    }
-
-    // Leave the target running, without our breakpoints
+void GdbServer::EndPrimary() {
+    auto& probe = Probe::GetInstance();
     {
         std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
         if (probe.Attach()) {
@@ -213,12 +213,135 @@ void GdbServer::Serve(int fd, std::string client) {
         }
     }
     sw_breakpoints_.clear();
-    connection_ = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(status_mutex_);
-        status_ = Status();
+    flash_buffer_.clear();
+    flash_erased_ = false;
+    running_ = false;
+    primary_ = nullptr;
+}
+
+void GdbServer::CloseSession(Session* session) {
+    if (session == primary_) {
+        EndPrimary();
     }
-    ESP_LOGI(TAG, "GDB disconnected");
+    ESP_LOGI(TAG, "GDB from %s disconnected", session->client.c_str());
+    if (connection_ == &session->connection) {
+        connection_ = nullptr;
+    }
+    close(session->connection.GetFd());
+    for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
+        if (it->get() == session) {
+            sessions_.erase(it);
+            break;
+        }
+    }
+}
+
+bool GdbServer::HasSession(const Session* session) const {
+    for (auto& other : sessions_) {
+        if (other.get() == session) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void GdbServer::UpdateStatus() {
+    Status status;
+    status.connected = primary_ != nullptr;
+    status.client = primary_ != nullptr ? primary_->client : "";
+    status.running = running_;
+    status.watchers = sessions_.size() - (primary_ != nullptr ? 1 : 0);
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    status_ = status;
+}
+
+// What only the primary session may do: a watch session sending it takes over
+static bool IsControlPacket(const std::string& packet) {
+    switch (packet.empty() ? '\0' : packet[0]) {
+        case 'c':
+        case 'C':
+        case 's':
+        case 'S':
+        case 'Z':
+        case 'z':
+        case 'G':
+        case 'P':
+        case 'R':
+            return true;
+        case 'v':
+            return packet.rfind("vCont;", 0) == 0 || packet.rfind("vFlash", 0) == 0;
+        case 'q':
+            return packet.rfind("qRcmd,", 0) == 0;
+        default:
+            return false;
+    }
+}
+
+bool GdbServer::ServeSession(Session& session, std::string& packet) {
+    connection_ = &session.connection;
+    switch (session.connection.Read(packet, 0)) {
+        case GdbConnection::Event::kClosed:
+            return false;
+        case GdbConnection::Event::kTimeout:
+            return true;
+        case GdbConnection::Event::kInterrupt:
+            // A watch session's GDB believes the target is stopped: it has
+            // nothing to interrupt
+            if (session.primary && running_) {
+                auto& probe = Probe::GetInstance();
+                {
+                    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+                    if (!probe.Attach() || !probe.GetCore().Halt()) {
+                        probe.OnError();
+                    }
+                }
+                running_ = false;
+                interrupted_ = true;
+                SendStopReply();
+            }
+            return true;
+        case GdbConnection::Event::kPacket:
+            break;
+    }
+    if (!session.primary) {
+        if (!IsControlPacket(packet)) {
+            return HandleWatchPacket(packet);
+        }
+        StartPrimary(session);
+        connection_ = &session.connection;
+    }
+    if (running_) {
+        // Only the interrupt is expected while running
+        ESP_LOGW(TAG, "Ignoring packet while running: %.16s", packet.c_str());
+        return true;
+    }
+    return HandlePacket(packet);
+}
+
+bool GdbServer::HandleWatchPacket(std::string& packet) {
+    switch (packet.empty() ? '\0' : packet[0]) {
+        case '?':
+            // Its GDB reads memory only while it believes the target stopped
+            connection_->Send("S05");
+            return true;
+        case 'g':
+            connection_->Send(ReadWatchRegisters());
+            return true;
+        case 'p': {
+            const char* p = packet.c_str() + 1;
+            int number = ParseHex(p);
+            if (number >= GetRegisterCount()) {
+                connection_->Send("E01");
+                return true;
+            }
+            size_t offset = GetRegisterOffset(number);
+            connection_->Send(ReadWatchRegisters().substr(offset, GetRegisterOffset(number + 1) - offset));
+            return true;
+        }
+        default:
+            // Memory and queries are served as for the primary session
+            return HandlePacket(packet);
+    }
 }
 
 void GdbServer::Fail() {
@@ -535,6 +658,29 @@ int GdbServer::GetRegisterCount() const {
     return has_fpu_ ? kFpuRegisterCount : kCoreRegisterCount;
 }
 
+size_t GdbServer::GetRegisterOffset(int number) const {
+    size_t offset = 0;
+    for (int i = 0; i < number; i++) {
+        offset += i >= kGdbD0 && i <= kGdbD15 ? 16 : 8;
+    }
+    return offset;
+}
+
+std::string GdbServer::ReadWatchRegisters() {
+    // Core registers can be read only while the core is halted
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    bool halted = false;
+    if (probe.Attach() && probe.GetCore().IsHalted(&halted) && halted) {
+        std::string registers = ReadAllRegisters();
+        if (!registers.empty()) {
+            return registers;
+        }
+    }
+    size_t length = GetRegisterOffset(GetRegisterCount());
+    return registers_cache_.size() == length ? registers_cache_ : std::string(length, '0');
+}
+
 std::string GdbServer::ReadOneRegister(int number) {
     auto& probe = Probe::GetInstance();
     std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
@@ -589,6 +735,7 @@ std::string GdbServer::ReadAllRegisters() {
         }
         out += value;
     }
+    registers_cache_ = out;
     return out;
 }
 

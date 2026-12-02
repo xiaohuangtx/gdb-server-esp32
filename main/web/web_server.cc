@@ -325,6 +325,7 @@ static void AddTargetStatus(cJSON* json) {
     cJSON_AddBoolToObject(gdb_json, "connected", gdb.connected);
     cJSON_AddStringToObject(gdb_json, "client", gdb.client.c_str());
     cJSON_AddBoolToObject(gdb_json, "running", gdb.running);
+    cJSON_AddNumberToObject(gdb_json, "watchers", gdb.watchers);
 
     auto rtt = RttServer::GetInstance().GetStatus();
     cJSON* rtt_json = cJSON_AddObjectToObject(json, "rtt");
@@ -554,7 +555,7 @@ static size_t StatusFingerprint() {
 #if CONFIG_USB_DAP_ENABLE
         (double)UsbDap::IsMounted(),
 #endif
-        (double)gdb.connected, (double)gdb.running,
+        (double)gdb.connected, (double)gdb.running, (double)gdb.watchers,
         (double)rtt.active, (double)rtt.connected, (double)rtt.found, (double)rtt.address,
         (double)rtt.search_start, (double)rtt.search_size,
         (double)Probe::GetInstance().GetClock(),

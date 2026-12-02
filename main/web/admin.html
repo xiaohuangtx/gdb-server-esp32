@@ -278,7 +278,8 @@ const loadStatus = single(async () => {
   $('tconnect').textContent = t.attached ? '重新连接' : '连接';
 
   $('servers').innerHTML = kv([
-    ['GDB（端口 ' + g.port + '）', g.connected ? `${g.client} 已连接，目标${g.running ? '运行中' : '已暂停'}` : '未连接'],
+    ['GDB（端口 ' + g.port + '）', (g.connected ? `${g.client} 已连接，目标${g.running ? '运行中' : '已暂停'}` : '未连接')
+      + (g.watchers ? `；另有 ${g.watchers} 个只读连接（Live Watch）` : '')],
     ['RTT（端口 ' + r.port + '）', r.connected ? r.client + ' 已连接' : '未连接'],
     ['RTT 控制块', !r.active ? '有客户端连接或打开「RTT」页时查找' : r.found ? `${hex(r.address)}（上行 ${bytes(r.up_size)}，下行 ${bytes(r.down_size)}）`
       : `在 ${hex(r.search_start)} 起 ${bytes(r.search_size)} 内查找中…`],

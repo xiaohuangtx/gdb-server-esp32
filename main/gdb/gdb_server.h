@@ -7,18 +7,27 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 /**
  * GDB remote serial protocol server on TCP (CONFIG_GDB_SERVER_PORT), for
- * "target extended-remote <device>:3333". One client at a time; a new
- * connection replaces the current one (e.g. after Wi-Fi dropped the old one
- * without closing it).
+ * "target extended-remote <device>:3333".
  *
- * The target is halted when GDB connects. On disconnect breakpoints and
- * watchpoints are removed and the target resumes.
+ * The first client is the primary session: it controls the target, which is
+ * halted when it connects. When it disconnects breakpoints and watchpoints
+ * are removed and the target resumes.
+ *
+ * Clients connecting while a primary session is open are read-only watch
+ * sessions (cortex-debug "liveWatch" opens a second GDB this way): the target
+ * is not halted, memory can be read and written while it runs, and they are
+ * told the target is stopped, with the last registers read. A watch session
+ * that sends run control, breakpoints, register writes, flash programming or
+ * a monitor command takes over as the primary session, replacing the old one
+ * (e.g. GDB reconnecting after Wi-Fi dropped the old connection without
+ * closing it).
  *
  * Supports registers (including FPU), memory, run control, hardware
  * breakpoints and watchpoints, software breakpoints in RAM, flash
@@ -37,21 +46,36 @@ public:
     void Start();
 
     struct Status {
-        bool connected = false;
-        std::string client;   // IP address
-        bool running = false;  // Target resumed by GDB
+        bool connected = false;  // Primary session
+        std::string client;      // Its IP address
+        bool running = false;    // Target resumed by GDB
+        int watchers = 0;        // Read-only watch sessions
     };
     Status GetStatus();
 
 private:
     GdbServer() = default;
 
+    struct Session {
+        Session(int fd, std::string client) : client(std::move(client)), connection(fd) {}
+        std::string client;  // IP address
+        bool primary = false;
+        GdbConnection connection;
+    };
+
     void Run();
-    void Serve(int fd, std::string client);
-    // Returns a newly connected client, or -1
-    int AcceptPending();
+    void AcceptClients();
+    // Makes the session the primary one, closing the current primary session
+    void StartPrimary(Session& session);
+    // Leaves the target running, without our breakpoints
+    void EndPrimary();
+    void CloseSession(Session* session);
+    bool HasSession(const Session* session) const;
+    void UpdateStatus();
 
     // Each returns false when the session ends
+    bool ServeSession(Session& session, std::string& packet);
+    bool HandleWatchPacket(std::string& packet);
     bool HandlePacket(std::string& packet);
     bool HandleQuery(const std::string& packet);
     bool HandleV(std::string& packet);
@@ -63,6 +87,10 @@ private:
     std::string ReadOneRegister(int number);
     bool WriteOneRegister(int number, const std::string& hex);
     int GetRegisterCount() const;
+    // Position of a register in the "g" reply, in hex digits
+    size_t GetRegisterOffset(int number) const;
+    // For watch sessions: read from a halted core, else the last values read
+    std::string ReadWatchRegisters();
 
     void Continue(bool step, const char* address);
     std::string StopReply();
@@ -82,10 +110,13 @@ private:
     // Reports a failed target access to Probe and replies "E01"
     void Fail();
 
+    // Of the session whose packet is being handled
     GdbConnection* connection_ = nullptr;
     int listen_fd_ = -1;
-    int pending_fd_ = -1;
-    std::string pending_client_;
+    std::vector<std::unique_ptr<Session>> sessions_;
+    Session* primary_ = nullptr;
+    // Last "g" reply read from the core, for watch sessions
+    std::string registers_cache_;
     bool running_ = false;      // Resumed, waiting for a halt
     bool interrupted_ = false;  // Halted by Ctrl-C
     bool has_fpu_ = false;      // As told to GDB in target.xml
