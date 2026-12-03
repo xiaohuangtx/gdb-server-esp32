@@ -115,14 +115,17 @@ def main() -> int:
 
     targets = list(TARGETS) + sorted({t for t, _, _ in firmware} - set(TARGETS))
     print("## 固件下载\n")
-    print("按模组型号选择：型号里 `N` 后面的数字是 Flash 大小（MB），`R` 后面的是 PSRAM 大小。"
+    print("点芯片名展开固件列表，按模组型号选择：型号里 `N` 后面的数字是 Flash 大小（MB），`R` 后面的是 PSRAM 大小。"
           "没列出的板子按 Flash 大小选；板子的 Flash 比分区表大也能用，只是多出来的空间用不上。\n")
     for target in targets:
         variants = sorted((k for k in firmware if k[0] == target),
                           key=lambda k: (int(k[1][:-1]), [None, "quad", "octal"].index(k[2])))
         if not variants:
             continue
-        print(f"### {TARGETS.get(target, target)}\n")
+        # One collapsed block per chip, so that the page stays short; the
+        # summary lists the flash sizes to help pick the right block
+        sizes_mb = " / ".join(dict.fromkeys(k[1][:-1] for k in variants))
+        print(f"<details>\n<summary><b>{TARGETS.get(target, target)}</b>（Flash {sizes_mb}MB）</summary>\n")
         flm_header = "" if all_flm else " FLM 分区 |"
         print(f"| Flash | PSRAM |{flm_header} 适用模组 | 完整固件（串口烧录） | OTA 升级 |")
         print("|---|---|" + ("" if all_flm else "---|") + "---|---|---|")
@@ -140,7 +143,7 @@ def main() -> int:
                 ota = "-"
             print(f"| {size[:-1]}MB | {PSRAM.get((target, psram), psram or '-')} |{flm} "
                   f"{MODULES.get((target, variant), '-')} | {full} | {ota} |")
-        print()
+        print("\n</details>\n")
 
     print("说明：\n")
     print("- **完整固件**（`-full`）包含 bootloader、分区表和应用，用串口烧到地址 `0x0`，例如 "
