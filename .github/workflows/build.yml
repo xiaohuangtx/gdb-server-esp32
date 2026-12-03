@@ -1,4 +1,4 @@
-name: Build Firmware
+name: Release
 
 on:
   push:
@@ -7,18 +7,49 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
+    name: Build (${{ matrix.target }} ${{ matrix.flash }}${{ matrix.psram && format(' {0}', matrix.psram) || '' }})
     runs-on: ubuntu-latest
     container:
       image: espressif/idf:v6.1
+    strategy:
+      # One firmware per flash size (partition table) of the official modules,
+      # and on the ESP32-S3 per PSRAM mode (quad R2 / octal R8, R16), see
+      # tools/ci/release_notes.py for which modules each one is for. 25 builds:
+      # the jobs run in parallel, so the release is not slower than one build.
+      matrix:
+        include:
+          - { target: esp32,     flash: 4m   }
+          - { target: esp32,     flash: 8m   }
+          - { target: esp32,     flash: 16m  }
+          - { target: esp32s2,   flash: 4m   }
+          - { target: esp32s2,   flash: 8m   }
+          - { target: esp32s2,   flash: 16m  }
+          - { target: esp32s3,   flash: 4m,  psram: quad }
+          - { target: esp32s3,   flash: 4m,  psram: octal }
+          - { target: esp32s3,   flash: 8m,  psram: quad }
+          - { target: esp32s3,   flash: 8m,  psram: octal }
+          - { target: esp32s3,   flash: 16m, psram: quad }
+          - { target: esp32s3,   flash: 16m, psram: octal }
+          - { target: esp32s31,  flash: 8m   }
+          - { target: esp32s31,  flash: 16m  }
+          - { target: esp32c3,   flash: 4m   }
+          - { target: esp32c3,   flash: 8m   }
+          - { target: esp32c5,   flash: 4m   }
+          - { target: esp32c5,   flash: 8m   }
+          - { target: esp32c5,   flash: 16m  }
+          - { target: esp32c6,   flash: 4m   }
+          - { target: esp32c6,   flash: 8m   }
+          - { target: esp32c6,   flash: 16m  }
+          - { target: esp32c61,  flash: 4m   }
+          - { target: esp32c61,  flash: 8m   }
+          - { target: esp32c61,  flash: 16m  }
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
 
       - name: Read Project Version
         shell: bash
@@ -30,67 +61,83 @@ jobs:
             exit 1
           fi
 
+          # A release tag must match the version compiled into the firmware
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "${GITHUB_REF_NAME#v}" != "$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match PROJECT_VER \"$version\" in CMakeLists.txt"
+            exit 1
+          fi
+
           echo "PROJECT_VERSION=$version" >> "$GITHUB_ENV"
-          echo "PROJECT_BINARY=build/merged-binary-v$version.bin" >> "$GITHUB_ENV"
-          echo "OTA_BINARY=build/ota-binary-v$version.bin" >> "$GITHUB_ENV"
 
       - name: Build
         shell: bash
         run: |
           source $IDF_PATH/export.sh
-          idf.py set-target esp32s3
-          idf.py build
-          idf.py merge-bin
-          mv build/merged-binary.bin "$PROJECT_BINARY"
-          cp build/gdb-server-esp32.bin "$OTA_BINARY"
+          defaults="sdkconfig.defaults;tools/ci/sdkconfig.flash-${{ matrix.flash }}"
+          if [[ -n "${{ matrix.psram }}" ]]; then
+            defaults="$defaults;tools/ci/sdkconfig.psram-${{ matrix.psram }}"
+          fi
+          # The ESP32-S31 is a preview target in ESP-IDF v6.1
+          preview=""
+          if [[ "${{ matrix.target }}" == "esp32s31" ]]; then
+            preview="--preview"
+          fi
+          idf.py $preview -D SDKCONFIG_DEFAULTS="$defaults" set-target ${{ matrix.target }}
+          idf.py -D SDKCONFIG_DEFAULTS="$defaults" build
+          tools/ci/package.sh "v$PROJECT_VERSION" ${{ matrix.target }} dist
 
       - name: Upload Artifacts
-        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7
         with:
-          name: firmware
+          name: firmware-${{ matrix.target }}-${{ matrix.flash }}${{ matrix.psram && format('-{0}', matrix.psram) || '' }}
           retention-days: 3
-          path: |
-            ${{ env.PROJECT_BINARY }}
-            ${{ env.OTA_BINARY }}
+          path: dist/*.bin
           if-no-files-found: error
 
+  release:
+    name: Draft release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download firmware of all chips
+        uses: actions/download-artifact@v8
+        with:
+          pattern: firmware-*
+          path: dist
+          merge-multiple: true
+
       - name: Setup Node
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         uses: actions/setup-node@v7
         with:
           node-version: '20'
 
       - name: Install Changelog Dependencies
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         run: |
           npm install --no-save conventional-changelog-cli conventional-changelog-conventionalcommits
-        
-      - name: Generate Changelog
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        id: changelog
-        run: |
-          echo "Generating changelog..."
-          git config --global --add safe.directory '*'
-          npx conventional-changelog -p conventionalcommits -i build/CHANGELOG_TEMP.md -s -r 2
 
-      - name: Change Changelog
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+      - name: Generate Release Notes
         run: |
-          tail -n +2 build/CHANGELOG_TEMP.md > build/CHANGELOG.md
+          touch CHANGELOG_TEMP.md
+          npx conventional-changelog -p conventionalcommits -i CHANGELOG_TEMP.md -s -r 2
+          {
+            python3 tools/ci/release_notes.py dist
+            tail -n +2 CHANGELOG_TEMP.md
+          } > CHANGELOG.md
+          cat CHANGELOG.md
 
       - name: Attach to release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v3
         with:
-          body_path: build/CHANGELOG.md
-          files: |
-            ${{ env.PROJECT_BINARY }}
-            ${{ env.OTA_BINARY }}
+          body_path: CHANGELOG.md
+          files: dist/*.bin
+          fail_on_unmatched_files: true
           draft: true
           token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Clear compiled files
-        if: ${{ always() }}
-        run: |
-          rm -rf ./build

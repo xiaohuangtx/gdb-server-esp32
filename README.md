@@ -126,6 +126,8 @@ idf.py -p /dev/cu.usbmodemXXXX flash monitor
 
 默认配置：ESP32-S3 按 16MB Flash、八线 PSRAM（N16R8），ESP32-S31 按 16MB Flash、八线 PSRAM；ESP32 / S2 / C3 / C5 / C6 / C61 按 4MB Flash（这几种芯片有 4MB 的模组，4MB 版本在更大的 Flash 上也能用）。支持 PSRAM 的芯片都开了 PSRAM（C3 / C6 不支持），容量自动识别，没有 PSRAM 的模组也能运行。ESP32-S3 的 PSRAM 只能编译时选四线（R2 型号）或八线（R8 / R16 型号），选错了 PSRAM 用不上，但固件照常运行。其他组合在 menuconfig 中改 Flash 大小、分区表和 PSRAM 模式。
 
+不想自己编译的话，[Releases](https://github.com/xiaohuangtx/gdb-server-esp32/releases) 里有编好的固件，覆盖各芯片官方模组的 Flash / PSRAM 组合，发行说明里列了每个文件适用的模组。文件名形如 `gdb-server-esp32-v0.1.0-esp32s3-full-16m-octal.bin`：`full` 含 bootloader 和分区表，用串口烧到 `0x0`；`ota` 在管理后台「固件升级」上传，要选和设备当前分区表相同的文件（4m 没有 OTA，不提供）；`4m` / `8m` / `16m` 是分区表，`quad` / `octal` 是 ESP32-S3 的 PSRAM 模式。
+
 > 分区表只能用串口烧录（`idf.py flash`），OTA 升级不会更新它。从旧的 4MB / 8MB 分区表（没有 `flm`）升级过来的设备，要用串口烧一次完整固件才有 `flm` 分区。
 
 > ESP32-S3 启用 USB CMSIS-DAP 后，原生 USB 口由 TinyUSB 接管，不再是 USB-Serial-JTAG，所以要通过开发板的 **UART 口**（CH343 / CP2102 等）烧录和看日志。只有原生 USB 口的板子：按住 BOOT 再复位进入下载模式后烧录，或者在 menuconfig 中关闭 `USB CMSIS-DAP`。ESP32-S2 本来就没有 USB-Serial-JTAG；ESP32-S31 的 USB OTG 和 USB-Serial-JTAG 是两组独立的引脚，互不影响。
