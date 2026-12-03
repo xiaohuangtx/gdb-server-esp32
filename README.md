@@ -96,7 +96,7 @@ gdb-server-esp32/
 
 ## 编译烧录
 
-需要 ESP-IDF v5.4 及以上。已在 ESP-IDF v6.1 + ESP32-S3（16 MB Flash，8 MB PSRAM）上实测，目标是一颗兼容 STM32F072 的芯片（Cortex-M0+，DEV_ID 0x448），见文末[实测](#实测)。
+需要 ESP-IDF v6.1 及以上。已在 ESP-IDF v6.1 + ESP32-S3（16 MB Flash，8 MB PSRAM）上实测，目标是一颗兼容 STM32F072 的芯片（Cortex-M0+，DEV_ID 0x448），见文末[实测](#实测)。
 
 ```bash
 idf.py set-target esp32s3
