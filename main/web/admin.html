@@ -1917,7 +1917,7 @@ const loadFlm = single(async () => {
   updateBindRow();
   renderProgramAlgos();
   if (!data.available) {
-    $('flist').innerHTML = '<div class="empty">分区表中没有 flm 分区：需要用串口烧录 16MB 版本的固件（含分区表），OTA 升级不会更新分区表</div>';
+    $('flist').innerHTML = '<div class="empty">分区表中没有 flm 分区：需要用串口烧录 8MB 或 16MB 版本的完整固件（含分区表），OTA 升级不会更新分区表</div>';
     return;
   }
   if (!data.items.length) { $('flist').innerHTML = '<div class="empty">还没有上传算法</div>'; return; }

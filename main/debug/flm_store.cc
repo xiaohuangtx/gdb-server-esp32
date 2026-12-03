@@ -374,7 +374,7 @@ std::string FlmStore::Add(const uint8_t* record, size_t length, int* id) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto* partition = GetPartition();
     if (partition == nullptr) {
-        return "分区表中没有 flm 分区，需要用串口烧录 16MB 版本的固件（含分区表）";
+        return "分区表中没有 flm 分区，需要用串口烧录 8MB 或 16MB 版本的完整固件（含分区表）";
     }
     std::string error = Validate(record, length);
     if (!error.empty()) {
