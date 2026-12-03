@@ -1,1 +1,7 @@
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# Most boards of this chip have 4MB flash: partitions/4m.csv, which has no OTA
+# (upgrade through the serial port) and keeps the room for the flm partition
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/4m.csv"
+

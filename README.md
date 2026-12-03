@@ -29,7 +29,7 @@
 gdb-server-esp32/
 ├── CMakeLists.txt
 ├── sdkconfig.defaults[.esp32|.esp32s3|.esp32c3|.esp32c6]
-├── partitions/            # 4m / 8m / 16m 分区表，都带 flm 分区（4m 没有 OTA），默认 16m
+├── partitions/            # 4m / 8m / 16m 分区表，都带 flm 分区（4m 没有 OTA），ESP32-S3 默认 16m，ESP32 / C3 / C6 默认 4m
 ├── tools/skill/           # 给 AI Agent 用的 MCU 调试 skill（SKILL.md + 脚本），见「用 AI Agent 调试」
 └── main/
     ├── main.cc            # NVS 初始化，启动 Application
@@ -113,6 +113,8 @@ idf.py -p /dev/cu.usbmodemXXXX flash monitor
 | `partitions/4m.csv` | 一个约 2MB 的应用分区 + `flm`，**没有 OTA**（FLM 比 OTA 更有用）：只能用串口升级 |
 | `partitions/8m.csv` | 两个约 3MB 的 OTA 分区 + `flm` |
 | `partitions/16m.csv` | 两个约 4MB 的 OTA 分区 + `flm` |
+
+默认配置：ESP32-S3 按 16MB Flash、八线 PSRAM（N16R8）；ESP32 / C3 / C6 按 4MB Flash（这几种芯片的常见板子大多是 4MB）。其他组合在 menuconfig 中改 Flash 大小和分区表。
 
 > 分区表只能用串口烧录（`idf.py flash`），OTA 升级不会更新它。从旧的 4MB / 8MB 分区表（没有 `flm`）升级过来的设备，要用串口烧一次完整固件才有 `flm` 分区。
 
