@@ -695,12 +695,16 @@ a.tile:hover { border-color:var(--accent); }
     <div class="card-h"><h2>当前固件</h2></div>
     <div class="stats" id="otainfo" style="margin:0"></div>
   </div>
-  <div class="card">
+  <div class="card" id="otanone" style="display:none">
+    <div class="card-h"><h2>上传新固件</h2></div>
+    <div class="empty">分区表中没有 OTA 分区（4MB 版本把空间留给了 flm 分区），不能在这里升级：请用串口烧录新的完整固件（<code>-full-</code> 文件）</div>
+  </div>
+  <div class="card" id="otaup">
     <div class="card-h"><h2>上传新固件</h2></div>
     <label class="drop" id="drop"><input type="file" id="fw" accept=".bin">
       <span class="drop-ic"><svg class="i"><use href="#i-upload"/></svg></span>
       <span class="drop-t" id="fwname">点击选择或拖入固件文件</span>
-      <span class="drop-s">build/gdb-server-esp32.bin</span></label>
+      <span class="drop-s">发布页的 -ota- 文件，或 build/gdb-server-esp32.bin</span></label>
     <div class="progress" id="prog"><div></div></div>
     <div class="actions"><button class="btn primary" id="upload" disabled><svg class="i"><use href="#i-upload"/></svg>开始升级</button><span class="msg" id="otamsg"></span></div>
     <div class="help" style="margin-top:14px">升级完成后设备自动重启；新固件连上 Wi-Fi 后才会被确认，若新固件启动失败会自动回滚到当前版本。</div>
@@ -1089,6 +1093,8 @@ const loadStatus = single(async () => {
   $('pins').innerHTML = kv([['SWCLK', gpio(s.swd.swclk)], ['SWDIO', gpio(s.swd.swdio)], ['NRST', gpio(s.swd.nrst)]]);
   $('otainfo').innerHTML = kv([['当前版本', 'v' + s.version], ['编译时间', s.build_time], ['当前分区', s.ota.running], ['写入分区', s.ota.next || '无'],
     ['最大固件大小', kb(s.ota.max_size)]]);
+  $('otaup').style.display = s.ota.next ? '' : 'none';
+  $('otanone').style.display = s.ota.next ? 'none' : '';
   renderProgramAlgos();
 });
 
@@ -1917,7 +1923,7 @@ const loadFlm = single(async () => {
   updateBindRow();
   renderProgramAlgos();
   if (!data.available) {
-    $('flist').innerHTML = '<div class="empty">分区表中没有 flm 分区：需要用串口烧录 8MB 或 16MB 版本的完整固件（含分区表），OTA 升级不会更新分区表</div>';
+    $('flist').innerHTML = '<div class="empty">分区表中没有 flm 分区：设备上还是旧的分区表，需要用串口烧录新版本的完整固件（含分区表），OTA 升级不会更新分区表</div>';
     return;
   }
   if (!data.items.length) { $('flist').innerHTML = '<div class="empty">还没有上传算法</div>'; return; }

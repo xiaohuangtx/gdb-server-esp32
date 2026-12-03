@@ -18,7 +18,7 @@
 - 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP；名称可以在管理后台改
 - Wi-Fi：保存多个 SSID，没有配置或连接超时就自动开启配网热点
 - 多个 GDB 连接：第一个连接控制目标；之后的连接是只读监视连接，不暂停目标，目标运行中也能读写内存，可用于 Cortex-Debug 的 Live Watch。监视连接一旦发出运行控制、断点、写寄存器、烧录或 `monitor` 命令，就接管为控制连接，替换掉旧的（例如 Wi-Fi 断线后残留的旧连接）
-- 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟、RTT 搜索范围和 mDNS 名称，烧录 hex / bin 文件，上传 FLM 烧录算法，管理 Wi-Fi，升级本设备固件（OTA），查看运行日志和 RTT 输出，设置谁能连接调试端口
+- 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟、RTT 搜索范围和 mDNS 名称，烧录 hex / bin 文件，上传 FLM 烧录算法，管理 Wi-Fi，升级本设备固件（OTA，4MB 版本没有），查看运行日志和 RTT 输出，设置谁能连接调试端口
 - 访问控制：设置管理密码后，调试端口（GDB、RTT、串口透传、elaphureLink）只接受白名单里的电脑和最近登录过管理后台的电脑（默认放行 8 小时）；不用的服务可以在后台关闭。没设密码时不拦截，见[访问控制](#访问控制)
 - BOOT 按键：长按进入 Wi-Fi 配网
 - AI Agent 调试：附带一个 skill（`tools/skill/`），让 AI Agent 通过本设备烧录、读写内存、看 RTT / 串口日志、分析故障，见[用 AI Agent 调试](#用-ai-agent-调试)
@@ -29,7 +29,7 @@
 gdb-server-esp32/
 ├── CMakeLists.txt
 ├── sdkconfig.defaults[.esp32|.esp32s3|.esp32c3|.esp32c6]
-├── partitions/            # 4m / 8m / 16m 分区表（双 OTA 分区，8m / 16m 带 flm 分区），默认 16m
+├── partitions/            # 4m / 8m / 16m 分区表，都带 flm 分区（4m 没有 OTA），默认 16m
 ├── tools/skill/           # 给 AI Agent 用的 MCU 调试 skill（SKILL.md + 脚本），见「用 AI Agent 调试」
 └── main/
     ├── main.cc            # NVS 初始化，启动 Application
@@ -106,9 +106,15 @@ idf.py -p /dev/cu.usbmodemXXXX flash monitor
 
 > 修改 `sdkconfig.defaults` 后需要删除 `sdkconfig` 或重新 `set-target` 才会生效。
 
-默认按 16MB Flash 配置（`partitions/16m.csv`：两个约 4MB 的 OTA 分区，加 2MB 的 `flm` 分区存放上传的烧录算法），固件约 1.2MB。8MB 的分区表（`partitions/8m.csv`）是两个约 3MB 的 OTA 分区加 2MB 的 `flm` 分区；4MB 的分区表没有 `flm` 分区，用它时不能上传 FLM。
+分区表（固件约 1.5~1.7MB），都有 2MB 的 `flm` 分区存放上传的 FLM 烧录算法：
 
-> 分区表只能用串口烧录（`idf.py flash`），OTA 升级不会更新它。从旧的 4MB 分区表升级过来的设备，要用串口烧一次才有 `flm` 分区。
+| 分区表 | 内容 |
+|---|---|
+| `partitions/4m.csv` | 一个约 2MB 的应用分区 + `flm`，**没有 OTA**（FLM 比 OTA 更有用）：只能用串口升级 |
+| `partitions/8m.csv` | 两个约 3MB 的 OTA 分区 + `flm` |
+| `partitions/16m.csv` | 两个约 4MB 的 OTA 分区 + `flm` |
+
+> 分区表只能用串口烧录（`idf.py flash`），OTA 升级不会更新它。从旧的 4MB / 8MB 分区表（没有 `flm`）升级过来的设备，要用串口烧一次完整固件才有 `flm` 分区。
 
 > 启用 USB CMSIS-DAP 后，原生 USB 口由 TinyUSB 接管，不再是 USB-Serial-JTAG，所以要通过开发板的 **UART 口**（CH343 / CP2102 等）烧录和看日志。只有原生 USB 口的板子：按住 BOOT 再复位进入下载模式后烧录，或者在 menuconfig 中关闭 `USB CMSIS-DAP`。
 
