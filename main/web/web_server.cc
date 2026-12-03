@@ -648,17 +648,27 @@ static bool ReadSendBody(httpd_req_t* req, std::string& data, std::string& error
     if (const char* text = GetJsonString(json, "text")) {
         data = text;
     } else if (const char* hex = GetJsonString(json, "hex")) {
+        // A group between separators with an odd digit count gets a leading
+        // 0: "5 10" is 05 10, "510" is 0510
         std::string digits;
-        for (const char* p = hex; *p; p++) {
-            if (HexDigit(*p) >= 0) {
-                digits += *p;
-            } else if (!strchr(" \t\r\n,:-", *p)) {
+        size_t group = 0;
+        for (const char* p = hex;; p++) {
+            if (*p && HexDigit(*p) >= 0) {
+                continue;
+            }
+            size_t len = p - hex - group;
+            if (len % 2) {
+                digits += '0';
+            }
+            digits.append(hex + group, len);
+            if (*p == '\0') {
+                break;
+            }
+            if (!strchr(" \t\r\n,:-", *p)) {
                 error = "十六进制格式错误，例如 05 10 或 0510";
                 break;
             }
-        }
-        if (error.empty() && digits.size() % 2) {
-            error = "十六进制要成对，例如 05 10 或 0510";
+            group = p - hex + 1;
         }
         data.resize(digits.size() / 2);
         HexDecode(digits.data(), digits.size(), reinterpret_cast<uint8_t*>(data.data()), data.size());

@@ -272,6 +272,7 @@ a.tile:hover { border-color:var(--accent); }
 .log .hl .t0 { color:#8b949e; } .log .hl .t1 { color:#ffa657; } .log .hl .t2 { color:#d2a8ff; } .log .hl .t3 { color:#79c0ff; }
 .log .hl .t4 { color:#56d4dd; } .log .hl .t5 { color:#ff7b72; } .log .hl .t6 { color:#e3b341; } .log .hl .t7 { color:#7ee787; }
 .log .hl.tx { background:rgba(56,139,253,.1); }
+.log .hl .kind { display:inline-block; margin-right:8px; padding:0 4px; border:1px solid rgba(121,192,255,.5); border-radius:4px; font-size:.75em; line-height:1.5; vertical-align:1px; user-select:none; }
 .log .hl.tx .dir, .log .hl.tx > span:last-child { color:#79c0ff; }
 .log .hl > span:last-child { min-height:1.6em; word-break:normal; overflow-wrap:anywhere; }
 .log::-webkit-scrollbar { width:10px; height:10px; } .log::-webkit-scrollbar-thumb { background:#30363d; border-radius:5px; border:2px solid #0d1117; }
@@ -1437,11 +1438,12 @@ function streamView({ id, url, file, empty, key, termsEl }) {
   // A line: received (收) or sent from this page (发)
   const row = l => {
     const bytes = l.sent ? l.sent.bytes : l.bytes, at = l.sent ? l.sent.at : timeAt(l.pos);
-    let t = v.mode === 'hex' ? hexOf(bytes) : decode(bytes);
+    // Sent as hex: shown as hex in the text view too ("a" is 0a, not a line feed)
+    let t = v.mode === 'hex' || (l.sent && l.sent.hex) ? hexOf(bytes) : decode(bytes);
     // Sent: only a line end or other control characters would show as nothing
     if (l.sent && !t.trim()) t = Array.from(bytes, b => ({ 13:'\\r', 10:'\\n', 9:'\\t' })[b] || '\\x' + HEX[b]).join('');
     const cls = v.mode === 'hex' || l.sent ? '' : level(t);
-    return { at, dir:l.sent ? '发' : '收', t, cls };
+    return { at, dir:l.sent ? '发' : '收', t, cls, hex:!!(l.sent && l.sent.hex) };
   };
   v.render = () => {
     findTerms();
@@ -1452,7 +1454,7 @@ function streamView({ id, url, file, empty, key, termsEl }) {
       const r = row(l);
       return `<div class="hl${l.sent ? ' tx' : ''}${tag ? ' tg' : ''}"><span class="ts">${clock(r.at)}</span><span class="dir">${r.dir}</span>` +
         (tag ? `<span class="tm${l.sent ? '' : ' t' + (l.term % 8)}">${l.sent ? '' : termName(l.term) + '&gt;'}</span>` : '') +
-        `<span${r.cls ? ` class="${r.cls}"` : ''}>${html(r.t)}</span></div>`;
+        `<span${r.cls ? ` class="${r.cls}"` : ''}>${r.hex ? '<span class="kind" title="按十六进制发送">HEX</span>' : ''}${html(r.t)}</span></div>`;
     }).join('') : `<span class="note">${empty}</span>`;
     if (v.follow) el.scrollTop = el.scrollHeight;
     shown = true;
@@ -1464,7 +1466,7 @@ function streamView({ id, url, file, empty, key, termsEl }) {
     return lines().map(l => {
       if (l.note) return noteLine(l.note);
       const r = row(l);
-      return `${clock(r.at)}  ${r.dir}  ${tag ? (l.sent ? '   ' : termName(l.term) + '> ') : ''}${r.t}`;
+      return `${clock(r.at)}  ${r.dir}  ${tag ? (l.sent ? '   ' : termName(l.term) + '> ') : ''}${r.hex ? '[HEX] ' : ''}${r.t}`;
     }).join('\n') + '\n';
   };
   v.setMode = mode => { v.mode = mode; localStorage.setItem(key, mode); v.follow = true; v.render(); };
@@ -1525,7 +1527,7 @@ function streamView({ id, url, file, empty, key, termsEl }) {
   // Where the output is now, for addSent: taken before sending, so that what
   // comes back (an echo, a reply) shows after it
   v.sendPos = () => base + data.length;
-  v.addSent = (pos, bytes, at) => { sent.push({ pos, bytes, at }); v.follow = true; v.render(); };
+  v.addSent = (pos, bytes, at, hex) => { sent.push({ pos, bytes, at, hex }); v.follow = true; v.render(); };
   // Text view: the text as shown; hex view: the bytes received themselves
   // (.bin), of the terminal shown
   v.download = () => {
@@ -1565,13 +1567,15 @@ function streamControls(p, view, sendUrl, placeholder) {
     const v = input.value;
     if (!v) return;
     const body = hexBox.checked ? { hex: v } : { text: v + { crlf:'\r\n', lf:'\n', cr:'\r', none:'' }[eol.value] };
-    // The bytes as the device decodes them (an invalid hex text is refused there)
-    const bytes = body.hex !== undefined ? new Uint8Array((v.replace(/[\s,:-]/g, '').match(/../g) || []).map(h => parseInt(h, 16)))
+    // The bytes as the device decodes them (an invalid hex text is refused
+    // there): a group with an odd digit count gets a leading 0, "5 10" is 05 10
+    const bytes = body.hex !== undefined ? new Uint8Array(v.split(/[\s,:-]+/).map(g => g.length % 2 ? '0' + g : g).join('')
+      .match(/../g)?.map(h => parseInt(h, 16)) || [])
       : new TextEncoder().encode(body.text);
     const pos = view.sendPos(), at = Date.now();
     try {
       await postJson(sendUrl, body);
-      view.addSent(pos, bytes, at);
+      view.addSent(pos, bytes, at, body.hex !== undefined);
       note(p + 'msg', '');  // Shown in the output; only an error is said below it
     } catch (e) { show(p + 'msg', e.message); }
   };
