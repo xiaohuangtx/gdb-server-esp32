@@ -558,7 +558,7 @@ a.tile:hover { border-color:var(--accent); }
 </section>
 
 <section id="flm">
-  <div class="page-h"><div><h1>Flash 算法</h1><p>上传芯片 CMSIS-Pack 里的 FLM，让内置驱动不支持的芯片也能烧录</p></div></div>
+  <div class="page-h"><div><h1>Flash 算法</h1><p>上传芯片 CMSIS-Pack 或其中的 FLM，让内置驱动不支持的芯片也能烧录</p></div></div>
   <div class="cols">
     <div class="stack">
       <div class="card">
@@ -575,10 +575,14 @@ a.tile:hover { border-color:var(--accent); }
     </div>
     <div class="card">
       <div class="card-h"><h2 id="fformtitle">上传 FLM</h2></div>
-      <label class="drop" id="fdrop"><input type="file" id="flmfile" accept=".flm,.FLM,.elf,.axf">
+      <label class="drop" id="fdrop"><input type="file" id="flmfile" accept=".flm,.FLM,.elf,.axf,.pack,.zip">
         <span class="drop-ic"><svg class="i"><use href="#i-upload"/></svg></span>
-        <span class="drop-t" id="flmname">点击选择或拖入 .FLM 文件</span>
-        <span class="drop-s">在芯片 CMSIS-Pack 的 Flash 目录下</span></label>
+        <span class="drop-t" id="flmname">点击选择或拖入 .FLM 或 .pack 文件</span>
+        <span class="drop-s">可以直接选芯片的 CMSIS-Pack（.pack），按型号从里面取 FLM</span></label>
+      <div id="fpack" style="display:none;margin-top:14px">
+        <div class="field" id="fpdevrow"><label>芯片型号</label><input type="text" id="fpdev" list="fpdevs" placeholder="输入型号搜索" autocomplete="off"><datalist id="fpdevs"></datalist></div>
+        <div class="field"><label>算法</label><select id="fpalgo"></select></div>
+      </div>
       <div class="stats" id="flminfo"></div>
       <div class="field" style="margin-top:18px"><label>名称</label><input type="text" id="fname" autocomplete="off"></div>
       <div class="row2 field">
@@ -1786,6 +1790,94 @@ function flmSectors(flm) {
 }
 // RAM sizes must not be rounded: 1624 bytes is not "2 KB"
 function exactBytes(n) { return n % 1024 ? n + ' 字节' : bytes(n); }
+
+// A CMSIS-Pack (.pack) is a zip file. Only its central directory and the entries
+// needed are read from the file: a pack can be hundreds of MB.
+async function openZip(file) {
+  const read = async (offset, length) => new DataView(await file.slice(offset, offset + length).arrayBuffer());
+  const fail = m => { throw new Error(m); };
+  const tailLength = Math.min(file.size, 22 + 65535);
+  const tail = await read(file.size - tailLength, tailLength);
+  let e = tailLength - 22;
+  while (e >= 0 && tail.getUint32(e, true) !== 0x06054B50) e--;
+  if (e < 0) fail('不是 zip 文件');
+  let count = tail.getUint16(e + 10, true), dirSize = tail.getUint32(e + 12, true), dirOffset = tail.getUint32(e + 16, true);
+  if (count === 0xFFFF || dirSize === 0xFFFFFFFF || dirOffset === 0xFFFFFFFF) {
+    // Zip64: its locator is right before the end record
+    if (e < 20 || tail.getUint32(e - 20, true) !== 0x07064B50) fail('zip64 目录损坏');
+    const end = await read(Number(tail.getBigUint64(e - 12, true)), 56);
+    if (end.getUint32(0, true) !== 0x06064B50) fail('zip64 目录损坏');
+    count = Number(end.getBigUint64(32, true)); dirSize = Number(end.getBigUint64(40, true)); dirOffset = Number(end.getBigUint64(48, true));
+  }
+  if (dirOffset + dirSize > file.size) fail('zip 文件不完整');
+  const dir = await read(dirOffset, dirSize), entries = [];
+  for (let o = 0; entries.length < count; ) {
+    if (o + 46 > dirSize || dir.getUint32(o, true) !== 0x02014B50) fail('zip 目录损坏');
+    const nameLength = dir.getUint16(o + 28, true), extraLength = dir.getUint16(o + 30, true), commentLength = dir.getUint16(o + 32, true);
+    const ent = { flags:dir.getUint16(o + 8, true), method:dir.getUint16(o + 10, true), packed:dir.getUint32(o + 20, true),
+      size:dir.getUint32(o + 24, true), local:dir.getUint32(o + 42, true),
+      name:new TextDecoder().decode(new Uint8Array(dir.buffer, o + 46, nameLength)) };
+    // Zip64 extra field: the 32-bit values that are 0xFFFFFFFF, in this order
+    for (let x = o + 46 + nameLength, xe = x + extraLength; x + 4 <= xe; x += 4 + dir.getUint16(x + 2, true)) {
+      if (dir.getUint16(x, true) !== 1) continue;
+      let p = x + 4;
+      for (const k of ['size', 'packed', 'local']) if (ent[k] === 0xFFFFFFFF) { ent[k] = Number(dir.getBigUint64(p, true)); p += 8; }
+    }
+    entries.push(ent);
+    o += 46 + nameLength + extraLength + commentLength;
+  }
+  return { entries, async read(ent) {
+    const h = await read(ent.local, 30);
+    if (h.getUint32(0, true) !== 0x04034B50) fail(ent.name + '：zip 数据损坏');
+    if (ent.flags & 1) fail(ent.name + ' 已加密');
+    const start = ent.local + 30 + h.getUint16(26, true) + h.getUint16(28, true), data = file.slice(start, start + ent.packed);
+    if (ent.method === 0) return data.arrayBuffer();
+    if (ent.method !== 8) fail(`${ent.name} 用了不支持的压缩方式（${ent.method}）`);
+    let inflate;
+    try { inflate = new DecompressionStream('deflate-raw'); }
+    catch (_) { fail('浏览器不支持解压 zip，请用新版 Chrome / Edge / Safari / Firefox，或者先把 .FLM 解压出来再上传'); }
+    return new Response(data.stream().pipeThrough(inflate)).arrayBuffer();
+  } };
+}
+// Paths in a .pdsc may use "\" and differ in case from the files (packs are made on Windows)
+const packPath = p => p.replace(/\\/g, '/').replace(/^(\.\/)+/, '').toLowerCase();
+// Devices of a .pdsc that have Flash algorithms. <memory> and <algorithm> are inherited
+// family → subFamily → device → variant, a lower level replacing one of the same name.
+function parsePdsc(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  if (doc.getElementsByTagName('parsererror').length) throw new Error('.pdsc 不是有效的 XML');
+  const num = s => { const n = s ? Number(s.trim()) : NaN; return Number.isInteger(n) && n >= 0 && n <= 0xFFFFFFFF ? n : undefined; };
+  const yes = s => s === '1' || s === 'true';
+  const devices = [];
+  const walk = (node, memories, algorithms) => {
+    memories = new Map(memories); algorithms = new Map(algorithms);
+    for (const c of node.children) {
+      const a = n => c.getAttribute(n);
+      if (c.localName === 'memory') {
+        const m = { id:a('id') || '', name:a('name') || '', access:a('access') || '', start:num(a('start')), size:num(a('size')), default:yes(a('default')) };
+        memories.set(m.id || m.name, m);
+      } else if (c.localName === 'algorithm' && a('name') && !/^iar$/i.test(a('style') || '')) {
+        algorithms.set(packPath(a('name')), { path:a('name').replace(/\\/g, '/'), start:num(a('start')), size:num(a('size')),
+          ramStart:num(a('RAMstart')), ramSize:num(a('RAMsize')), default:yes(a('default')), core:a('Pname') || '' });
+      }
+    }
+    const name = node.getAttribute(node.localName === 'variant' ? 'Dvariant' : 'Dname');
+    // A variant is listed only when it has memories or algorithms of its own
+    const own = [...node.children].some(c => c.localName === 'memory' || c.localName === 'algorithm');
+    if (name && algorithms.size && (node.localName === 'device' || own)) {
+      // RAM: "IRAMx" in old packs, otherwise writable and not peripheral
+      const rams = [...memories.values()].filter(m => m.start !== undefined && m.size &&
+        (/^IRAM/i.test(m.id) || (!m.id && /w/.test(m.access) && !/p/.test(m.access))));
+      devices.push({ name, algorithms:[...algorithms.values()], ram:rams.find(m => m.default) || rams[0] });
+    }
+    for (const c of node.children)
+      if (['family', 'subFamily', 'device', 'variant'].includes(c.localName)) walk(c, memories, algorithms);
+  };
+  for (const list of doc.getElementsByTagName('devices')) walk(list, new Map(), new Map());
+  const seen = new Set();
+  return devices.filter(d => !seen.has(d.name.toLowerCase()) && seen.add(d.name.toLowerCase()))
+                .sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric:true }));
+}
 function parseU32(text, emptyValue) {
   text = text.trim();
   if (!text) return emptyValue;
@@ -1810,7 +1902,7 @@ function ruleText(r) {
 }
 const sameRule = (a, b) => !!a && !!b && ['cpuid', 'rom_id', 'addr', 'mask', 'value'].every(k => a[k] === b[k]);
 
-let flmData = null, flmFile = null, flmEditing = null, flmRules = [];
+let flmData = null, flmFile = null, flmEditing = null, flmRules = [], flmPack = null, flmSeq = 0;
 function flmDefaultId(data) {
   if (data.items.some(f => f.id === data.default)) return data.default;
   const f = data.items.find(f => !f.rules.length);
@@ -1874,12 +1966,13 @@ function renderRules() {
   $('frules').querySelectorAll('[data-rule]').forEach(b => b.onclick = () => { flmRules.splice(Number(b.dataset.rule), 1); renderRules(); });
 }
 function resetFlmForm() {
-  flmEditing = null; flmFile = null; flmRules = [];
+  flmEditing = null; flmFile = null; flmRules = []; flmPack = null; flmSeq++;
   $('fformtitle').textContent = '上传 FLM';
   $('fdrop').style.display = '';
   $('flmfile').value = '';
-  $('flmname').textContent = '点击选择或拖入 .FLM 文件';
-  ['fname', 'framstart', 'framsize', 'fmaddr', 'fmmask', 'fmvalue'].forEach(id => $(id).value = '');
+  $('flmname').textContent = '点击选择或拖入 .FLM 或 .pack 文件';
+  $('fpack').style.display = 'none'; $('fpdevs').innerHTML = ''; $('fpalgo').innerHTML = '';
+  ['fname', 'framstart', 'framsize', 'fmaddr', 'fmmask', 'fmvalue', 'fpdev'].forEach(id => $(id).value = '');
   $('fbind').checked = true; $('fmanual').open = false;
   flmInfo(null); flmRamHint(); renderRules(); updateBindRow();
   $('fmreadmsg').textContent = '';
@@ -1907,20 +2000,96 @@ function editFlm(f) {
   $('fname').focus();
 }
 $('flmfile').onchange = async () => {
-  const file = $('flmfile').files[0];
-  flmFile = null; flmInfo(null); $('fsave').disabled = true; $('fmsg').textContent = '';
+  const file = $('flmfile').files[0], seq = ++flmSeq;
+  flmFile = null; flmPack = null; flmInfo(null); $('fpack').style.display = 'none'; $('fsave').disabled = true; $('fmsg').textContent = '';
   if (!file) return;
   $('flmname').textContent = `${file.name}（${bytes(file.size)}）`;
   loadFlm();  // The connected chip, for the binding
-  try { flmFile = parseFlm(await file.arrayBuffer()); } catch (e) { flmRamHint(); return show('fmsg', '无法解析：' + e.message); }
-  const f = flmFile;
-  flmInfo([['设备', f.device], ['Flash', `${hex(f.start)} 起 ${kb(f.size)}`], ['扇区', flmSectors(f)], ['页大小', bytes(f.page)],
+  const head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+  if (head[0] === 0x50 && head[1] === 0x4B) {  // "PK": a zip file, i.e. a .pack
+    note('fmsg', '正在读取 pack…');
+    let pack;
+    try { pack = await openPack(file); } catch (e) { if (seq === flmSeq) { flmRamHint(); show('fmsg', '无法读取 pack：' + e.message); } return; }
+    if (seq !== flmSeq) return;
+    note('fmsg', pack.note);
+    flmPack = pack;
+    $('fpack').style.display = '';
+    $('fpdevrow').style.display = pack.devices.length ? '' : 'none';
+    $('fpdevs').innerHTML = pack.devices.map(d => `<option value="${esc(d.name)}">`).join('');
+    $('fpdev').placeholder = `输入型号搜索（共 ${pack.devices.length} 个）`;
+    $('fpdev').value = pack.devices.length === 1 ? pack.devices[0].name : '';
+    showPackDevice(true);
+    if (pack.devices.length > 1) $('fpdev').focus();
+    return;
+  }
+  let f;
+  try { f = parseFlm(await file.arrayBuffer()); } catch (e) { if (seq === flmSeq) { flmRamHint(); show('fmsg', '无法解析：' + e.message); } return; }
+  if (seq === flmSeq) useFlm(f, { name:file.name.replace(/\.\w+$/, '') });
+};
+// What a .FLM puts in the form. From a pack: dev and alg are the chip and its
+// <algorithm> in the .pdsc, which tell where its RAM is.
+function useFlm(f, { name, file, dev, alg }) {
+  // A generic algorithm on a chip with less Flash: only the chip's part
+  if (alg && alg.start === f.start && alg.size && alg.size < f.size) { f.size = alg.size; f.sectors = f.sectors.filter(s => s.addr < f.size); }
+  flmFile = f;
+  flmInfo([...(file ? [['文件', file]] : []), ['设备', f.device], ['Flash', `${hex(f.start)} 起 ${bytes(f.size)}`], ['扇区', flmSectors(f)], ['页大小', bytes(f.page)],
     ['擦除值', hex(f.empty, 2)], ['算法大小', bytes(f.image.length)], ['整片擦除', f.eraseChip === FLM_NO_ENTRY ? '不支持' : '支持']]);
-  fillFlmSettings({ name:new TextDecoder().decode(utf8(f.device || file.name.replace(/\.\w+$/, ''), 63)),
-    ram_start:0x20000000, ram_size:align(f.required + 1024, 1024), rules:[] });
+  const fit = align(f.required + 1024, 1024), ram = dev && dev.ram;
+  const own = alg && alg.ramStart !== undefined && alg.ramSize;
+  fillFlmSettings({ name:new TextDecoder().decode(utf8(f.device || name, 63)),
+    ram_start:own ? alg.ramStart : ram ? ram.start : 0x20000000, ram_size:own ? alg.ramSize : ram ? Math.min(ram.size, fit) : fit, rules:[] });
   flmRamHint();
   $('fsave').disabled = false;
-};
+}
+
+// Choosing a FLM from a pack: by chip from its .pdsc, or by file when the pack has no usable .pdsc
+async function openPack(file) {
+  const zip = await openZip(file);
+  const flms = zip.entries.filter(e => /\.flm$/i.test(e.name) && !e.name.endsWith('/'));
+  if (!flms.length) throw new Error('包里没有 .FLM 文件');
+  const byPath = new Map(flms.map(e => [packPath(e.name), e]));
+  const pdsc = zip.entries.filter(e => /\.pdsc$/i.test(e.name)).sort((a, b) => a.name.split('/').length - b.name.split('/').length)[0];
+  let devices = [], note = '';
+  if (!pdsc) note = '包里没有 .pdsc，不知道每个算法对应哪些芯片，请按文件选择，并确认 RAM 地址。';
+  else {
+    try { devices = parsePdsc(new TextDecoder().decode(await zip.read(pdsc))); }
+    catch (e) { note = `${pdsc.name} 读不了（${e.message}），请按文件选择，并确认 RAM 地址。`; }
+    // Only algorithms whose file is in the pack
+    devices.forEach(d => d.algorithms = d.algorithms.filter(a => byPath.has(packPath(a.path))));
+    devices = devices.filter(d => d.algorithms.length);
+    if (!devices.length && !note) note = `${pdsc.name} 里没有带 Flash 算法的芯片，请按文件选择，并确认 RAM 地址。`;
+  }
+  return { zip, byPath, devices, note, dev:undefined,
+    files:flms.map(e => ({ path:e.name })).sort((a, b) => a.path.localeCompare(b.path, 'en', { numeric:true })) };
+}
+function showPackDevice(force) {
+  const pack = flmPack;
+  if (!pack) return;
+  const text = $('fpdev').value.trim().toLowerCase();
+  const dev = pack.devices.find(d => d.name.toLowerCase() === text) || null;
+  if (!force && dev === pack.dev) return;
+  pack.dev = dev;
+  pack.algos = pack.devices.length ? (dev ? dev.algorithms : []) : pack.files;
+  $('fpalgo').innerHTML = pack.algos.length ? pack.algos.map((a, i) => `<option value="${i}">${esc(a.path.split('/').pop() +
+      (a.start !== undefined && a.size ? ` · ${hex(a.start)} 起 ${bytes(a.size)}` : '') + (a.core ? ' · ' + a.core : '') + (a.default ? '（默认）' : ''))}</option>`).join('')
+    : '<option value="">先输入或从列表选择芯片型号</option>';
+  $('fpalgo').disabled = !pack.algos.length;
+  $('fpalgo').value = String(Math.max(0, pack.algos.findIndex(a => a.default)));
+  loadPackAlgo();
+}
+async function loadPackAlgo() {
+  const pack = flmPack, alg = pack && pack.algos[Number($('fpalgo').value)], seq = ++flmSeq;
+  flmFile = null; flmInfo(null); $('fsave').disabled = true;
+  if (!alg) return flmRamHint();
+  let f;
+  try { f = parseFlm(await pack.zip.read(pack.byPath.get(packPath(alg.path)))); }
+  catch (e) { if (seq === flmSeq) { flmRamHint(); show('fmsg', `无法解析 ${alg.path}：${e.message}`); } return; }
+  if (seq !== flmSeq) return;
+  if ($('fmsg').classList.contains('err')) $('fmsg').textContent = '';
+  useFlm(f, { name:alg.path.split('/').pop().replace(/\.\w+$/, ''), file:alg.path, dev:pack.dev, alg:pack.dev ? alg : null });
+}
+$('fpdev').oninput = () => showPackDevice(false);
+$('fpalgo').onchange = loadPackAlgo;
 function readFlmSettings() {
   const st = { name:$('fname').value.trim(), ram_start:parseU32($('framstart').value, NaN), ram_size:parseU32($('framsize').value, NaN), rules:flmRules };
   if (!st.name) throw new Error('请输入名称');
