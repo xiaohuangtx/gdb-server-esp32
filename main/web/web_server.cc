@@ -533,14 +533,52 @@ esp_err_t WebServer::HandleLogs(httpd_req_t* req) {
 }
 
 // Polled by the page while it shows the RTT output, which keeps the RTT
-// server reading the target
+// server reading the target. Read piece by piece like HandleUart: the body is
+// exactly the bytes of up buffer 0 (without the virtual terminal switches),
+// then X-Rtt-Terminals entries of 8 bytes each, little endian: u32 offset in
+// the bytes, u32 terminal the bytes from there on go to. The first entry may
+// be for the first byte (offset 0) from a switch before it; without one the
+// bytes up to the first switch are terminal 0's. X-Rtt-Notes: where a control
+// block was found, "<position> <text>" separated by ",".
 esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
     if (!Self(req)->CheckAuth(req)) {
         return ESP_OK;
     }
     auto& rtt = RttServer::GetInstance();
     rtt.Watch();
-    return SendTextRing(req, rtt.GetLog());
+    TextRing& ring = rtt.GetLog();
+    uint64_t since = GetSince(req, ring);
+    auto result = ring.Read(since, true);
+    std::string notes;
+    for (const auto& note : rtt.GetNotes()) {
+        if (note.position >= result.start) {
+            notes += (notes.empty() ? "" : ",") + std::to_string(note.position) + " " + note.text;
+        }
+    }
+    auto switches = rtt.GetTerminalSwitches(result.start, result.next);
+    std::string& body = result.text;
+    body.reserve(body.size() + switches.size() * 8);
+    for (const auto& entry : switches) {
+        uint32_t item[2] = {(uint32_t)(entry.position > result.start ? entry.position - result.start : 0),
+                            entry.terminal};
+        body.append(reinterpret_cast<const char*>(item), sizeof(item));
+    }
+    // The header values must live until the response is sent
+    std::string boot = std::to_string(ring.GetBootId());
+    std::string next = std::to_string(result.next);
+    std::string start = std::to_string(result.start);
+    std::string count = std::to_string(switches.size());
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Log-Boot", boot.c_str());
+    httpd_resp_set_hdr(req, "X-Log-Next", next.c_str());
+    httpd_resp_set_hdr(req, "X-Log-Reset", since == 0 || result.reset ? "1" : "0");
+    httpd_resp_set_hdr(req, "X-Log-Start", start.c_str());
+    httpd_resp_set_hdr(req, "X-Rtt-Terminals", count.c_str());
+    if (!notes.empty()) {
+        httpd_resp_set_hdr(req, "X-Rtt-Notes", notes.c_str());
+    }
+    return httpd_resp_send(req, body.data(), body.size());
 }
 
 // What the target sent on the bridged UART, read piece by piece like

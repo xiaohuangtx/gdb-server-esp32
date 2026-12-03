@@ -267,6 +267,10 @@ a.tile:hover { border-color:var(--accent); }
 .log .E { color:#ff7b72; } .log .W { color:#e3b341; } .log .I { color:#7ee787; } .log .D, .log .V, .log .note { color:#6e7681; }
 .log .hl { display:grid; grid-template-columns:max-content max-content minmax(0,1fr); column-gap:12px; margin:0 -16px; padding:0 16px; }
 .log .hl .ts, .log .hl .dir { color:#6e7681; user-select:none; }
+.log .hl.tg { grid-template-columns:max-content max-content 1.5em minmax(0,1fr); }
+.log .hl .tm { color:#6e7681; user-select:none; text-align:right; }
+.log .hl .t0 { color:#8b949e; } .log .hl .t1 { color:#ffa657; } .log .hl .t2 { color:#d2a8ff; } .log .hl .t3 { color:#79c0ff; }
+.log .hl .t4 { color:#56d4dd; } .log .hl .t5 { color:#ff7b72; } .log .hl .t6 { color:#e3b341; } .log .hl .t7 { color:#7ee787; }
 .log .hl.tx { background:rgba(56,139,253,.1); }
 .log .hl.tx .dir, .log .hl.tx > span:last-child { color:#79c0ff; }
 .log .hl > span:last-child { min-height:1.6em; word-break:normal; overflow-wrap:anywhere; }
@@ -425,6 +429,7 @@ a.tile:hover { border-color:var(--accent); }
     <div class="term-bar">
       <span class="term-t"><svg class="i"><use href="#i-term"/></svg>RTT</span>
       <div class="seg" id="rview" title="显示方式：二进制数据用十六进制查看，不会出现乱码"><button data-v="text">文本</button><button data-v="hex">十六进制</button></div>
+      <div class="seg" id="rterm" style="display:none" title="目标用 SEGGER_RTT_SetTerminal() / SEGGER_RTT_TerminalOut() 输出到的虚拟终端"></div>
       <span class="sep"></span>
       <button class="tbtn" id="rclear"><svg class="i"><use href="#i-eraser"/></svg>清屏</button>
       <button class="tbtn" id="rrefresh"><svg class="i"><use href="#i-refresh"/></svg>刷新</button>
@@ -444,6 +449,7 @@ a.tile:hover { border-color:var(--accent); }
   <details class="notes"><summary><svg class="i"><use href="#i-info"/></svg>说明</summary>
     <p>打开本页时设备会读取目标（不需要 RTT 客户端），离开本页约 15 秒后停止；有 RTT 客户端连接时收到的也会显示在这里。发送的内容写入目标的 RTT 下行通道 0，目标用 SEGGER_RTT_Read() 读取。</p>
     <p>每行开头是浏览器收到这行数据的时间；打开本页前设备上已有的输出，显示的是打开本页的时间。「收」是目标的输出，「发」（蓝色）是在本页发送的内容，按发送时的位置插在输出中间；刷新本页后不再显示。</p>
+    <p>目标用 SEGGER_RTT_SetTerminal() / SEGGER_RTT_TerminalOut() 输出到其他虚拟终端时，和 J-Link RTT Viewer 一样按终端分开：「全部」里每行前面是终端号（如 1&gt;），也可以只看一个终端。下载的是当前显示的终端。RTT 客户端（nc 等）收到的仍是原始数据，带终端切换标记（0xFF 加终端号）。</p>
     <p>输出保存在设备内存中，本设备重启后清空。控制块的搜索范围在「设置」页修改。</p>
   </details>
 </section>
@@ -1295,9 +1301,15 @@ $('ldownload').onclick = sysLog.download;
 // opened gets that time). Where the line coding changed comes separately
 // (X-Uart-Notes) and is marked in both views; so do the pauses on the line
 // (after the bytes, X-Uart-Gaps entries): one of breakMs or more starts a new
-// line, as does a line feed in the data. /api/rtt has neither. What this
-// page sends (addSent) is shown between them, where the output was then.
-function streamView({ id, url, file, empty, key }) {
+// line, as does a line feed in the data. /api/rtt has no pauses; its notes
+// (X-Rtt-Notes) mark where a control block was found, and it says which
+// virtual terminal the bytes go to (X-Rtt-Terminals entries after the bytes):
+// like the J-Link RTT Viewer, each terminal gets its own lines, shown all
+// together with the terminal in front ("1>") or one terminal at a time
+// (tabs in termsEl, for the terminals with output on the page, once there is
+// more than terminal 0). What this page sends
+// (addSent) is shown between them, where the output was then.
+function streamView({ id, url, file, empty, key, termsEl }) {
   const el = $(id);
   const KEEP = 65536;  // Bytes kept on the page
   let boot = '', next = 0;
@@ -1306,8 +1318,11 @@ function streamView({ id, url, file, empty, key }) {
   let gaps = [];    // { pos, ms }: the line was idle ms before the byte at pos, ascending
   let stamps = [];  // { pos, at }: the bytes from pos on came in at local time at (ms), ascending
   let sent = [];    // { pos, bytes, at }: sent from this page at local time at, before the byte at pos, ascending
+  let terms = [];   // { pos, t }: the bytes from pos on go to terminal t, ascending (none before: terminal 0)
+  let seen = new Set([0]);  // Terminals with tabs, see findTerms
   let shown = false;
-  const v = { follow:true, mode:localStorage.getItem(key) === 'hex' ? 'hex' : 'text', breakMs:100 };
+  // term: 'all' or the terminal shown
+  const v = { follow:true, mode:localStorage.getItem(key) === 'hex' ? 'hex' : 'text', breakMs:100, term:'all' };
   el.onscroll = () => { v.follow = el.scrollTop + el.clientHeight >= el.scrollHeight - 8; };
   const html = t => t.replace(/[&<>]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;' })[c]);
   const noteLine = n => `--- ${n.text} ---`;
@@ -1332,20 +1347,70 @@ function streamView({ id, url, file, empty, key }) {
     out.push({ bytes:data.subarray(from), pos:base + from });
     return out.filter(s => s.note || s.sent || s.brk || s.bytes.length);
   };
-  // [{ note } | { sent } | { pos, bytes }]: every segment starts a line, and
-  // so does the byte after a line feed (0a), which stays at the end of its line
+  // [{ note } | { sent } | { pos, bytes, term }]: every segment starts a
+  // line, and so does the byte after a line feed (0a), which stays at the end
+  // of its line. Each terminal has a line of its own: output of another
+  // terminal in between (TerminalOut) does not end it. A line is where its
+  // first byte is, with the bytes after the other terminal's joined to it.
   const lines = () => {
-    const out = [];
+    const out = [], open = new Map();  // terminal: its line without a line feed yet
+    let ti = 0, term = 0;
+    const add = (pos, bytes) => {
+      let l = open.get(term);
+      if (!l) { l = { pos, term, parts:[] }; out.push(l); open.set(term, l); }
+      l.parts.push(bytes);
+    };
     for (const s of segments()) {
-      if (s.note || s.sent) { out.push(s); continue; }
-      if (s.brk) continue;
-      let from = 0;
-      for (let i = 0; i < s.bytes.length; i++) {
-        if (s.bytes[i] === 0x0a) { out.push({ pos:s.pos + from, bytes:s.bytes.subarray(from, i + 1) }); from = i + 1; }
+      if (s.note || s.sent) { out.push(s); open.clear(); continue; }
+      if (s.brk) { open.clear(); continue; }
+      for (let i = 0; i < s.bytes.length;) {
+        while (ti < terms.length && terms[ti].pos <= s.pos + i) term = terms[ti++].t;
+        const end = ti < terms.length ? Math.min(terms[ti].pos - s.pos, s.bytes.length) : s.bytes.length;
+        let from = i;
+        for (; i < end; i++) {
+          if (s.bytes[i] === 0x0a) { add(s.pos + from, s.bytes.subarray(from, i + 1)); open.delete(term); from = i + 1; }
+        }
+        if (from < end) add(s.pos + from, s.bytes.subarray(from, end));
       }
-      if (from < s.bytes.length) out.push({ pos:s.pos + from, bytes:s.bytes.subarray(from) });
     }
-    return out;
+    for (const l of out) {
+      if (!l.parts) continue;
+      if (l.parts.length === 1) l.bytes = l.parts[0];
+      else {
+        l.bytes = new Uint8Array(l.parts.reduce((n, b) => n + b.length, 0));
+        l.parts.reduce((n, b) => (l.bytes.set(b, n), n + b.length), 0);
+      }
+    }
+    // One terminal: what was sent and the notes stay, for where they were
+    return v.term === 'all' ? out : out.filter(l => !l.parts || l.term === v.term);
+  };
+  // Terminals with output on the page (as it is cleared or the oldest output
+  // is dropped, their tabs go too), terminal 0 always, and the one shown
+  const findTerms = () => {
+    seen = new Set([0]);
+    if (v.term !== 'all') seen.add(v.term);
+    const end = base + data.length;
+    terms.forEach((x, i) => {
+      if (Math.min(i + 1 < terms.length ? terms[i + 1].pos : end, end) > Math.max(x.pos, base)) seen.add(x.t);
+    });
+  };
+  // The terminal in front of each line: only with more than terminal 0, all shown
+  const tagged = () => v.term === 'all' && seen.size > 1;
+  const termName = t => t.toString(16).toUpperCase();
+  // Tabs like the RTT Viewer: all terminals, then each that had output
+  const showTerms = () => {
+    if (!termsEl) return;
+    const tabs = $(termsEl), list = [...seen].sort((a, b) => a - b);
+    tabs.style.display = seen.size > 1 ? '' : 'none';
+    const keys = ['all', ...list];
+    if (tabs.dataset.keys !== keys.join()) {
+      tabs.dataset.keys = keys.join();
+      tabs.innerHTML = keys.map(k => `<button data-v="${k}">${k === 'all' ? '全部' : '终端 ' + termName(k)}</button>`).join('');
+      tabs.querySelectorAll('button').forEach(b => b.onclick = () => {
+        v.term = b.dataset.v === 'all' ? 'all' : Number(b.dataset.v); v.follow = true; v.render();
+      });
+    }
+    tabs.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === String(v.term)));
   };
   // Text: UTF-8 without the line end, "\033[0;32m" color codes removed, a
   // stray ESC dropped alone
@@ -1379,22 +1444,29 @@ function streamView({ id, url, file, empty, key }) {
     return { at, dir:l.sent ? '发' : '收', t, cls };
   };
   v.render = () => {
-    const all = lines();
+    findTerms();
+    showTerms();
+    const all = lines(), tag = tagged();
     el.innerHTML = all.length ? all.map(l => {
       if (l.note) return `<div class="note">${html(noteLine(l.note))}</div>`;
       const r = row(l);
-      return `<div class="hl${l.sent ? ' tx' : ''}"><span class="ts">${clock(r.at)}</span><span class="dir">${r.dir}</span>` +
+      return `<div class="hl${l.sent ? ' tx' : ''}${tag ? ' tg' : ''}"><span class="ts">${clock(r.at)}</span><span class="dir">${r.dir}</span>` +
+        (tag ? `<span class="tm${l.sent ? '' : ' t' + (l.term % 8)}">${l.sent ? '' : termName(l.term) + '&gt;'}</span>` : '') +
         `<span${r.cls ? ` class="${r.cls}"` : ''}>${html(r.t)}</span></div>`;
     }).join('') : `<span class="note">${empty}</span>`;
     if (v.follow) el.scrollTop = el.scrollHeight;
     shown = true;
   };
   // As shown, with the times
-  v.text = () => lines().map(l => {
-    if (l.note) return noteLine(l.note);
-    const r = row(l);
-    return `${clock(r.at)}  ${r.dir}  ${r.t}`;
-  }).join('\n') + '\n';
+  v.text = () => {
+    findTerms();
+    const tag = tagged();
+    return lines().map(l => {
+      if (l.note) return noteLine(l.note);
+      const r = row(l);
+      return `${clock(r.at)}  ${r.dir}  ${tag ? (l.sent ? '   ' : termName(l.term) + '> ') : ''}${r.t}`;
+    }).join('\n') + '\n';
+  };
   v.setMode = mode => { v.mode = mode; localStorage.setItem(key, mode); v.follow = true; v.render(); };
   v.setBreak = ms => { if (ms !== v.breakMs) { v.breakMs = ms; if (shown) v.render(); } };
   // Times from before base: only the last one still counts, for data[0]
@@ -1402,26 +1474,31 @@ function streamView({ id, url, file, empty, key }) {
     let keep = 0;
     while (keep + 1 < stamps.length && stamps[keep + 1].pos <= base) keep++;
     stamps = stamps.slice(keep);
+    keep = 0;  // Likewise the terminal of data[0]
+    while (keep + 1 < terms.length && terms[keep + 1].pos <= base) keep++;
+    terms = terms.slice(keep);
     notes = notes.filter(n => n.pos >= base);
     gaps = gaps.filter(g => g.pos >= base);
     sent = sent.filter(x => x.pos >= base);
   };
   v.load = single(async () => {
-    let bytes, reset, start, got, pauses;
+    let bytes, reset, start, got, pauses, switches;
     const received = Date.now();
     try {
       const r = await fetch(`${url}?boot=${boot}&since=${next}`, { cache:'no-store' });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const body = await r.arrayBuffer();
-      const count = Number(r.headers.get('X-Uart-Gaps') || 0);
-      bytes = new Uint8Array(body, 0, body.byteLength - count * 8);
+      // After the bytes: X-Uart-Gaps or X-Rtt-Terminals entries of 8 bytes
+      const count = Number(r.headers.get('X-Uart-Gaps') || 0), termCount = Number(r.headers.get('X-Rtt-Terminals') || 0);
+      bytes = new Uint8Array(body, 0, body.byteLength - (count + termCount) * 8);
       reset = r.headers.get('X-Log-Reset') === '1';
       boot = r.headers.get('X-Log-Boot') || '';
       next = Number(r.headers.get('X-Log-Next') || 0);
       start = Number(r.headers.get('X-Log-Start') || next - bytes.length);
       const table = new DataView(body, bytes.length);
       pauses = Array.from({ length:count }, (_, i) => ({ pos:start + table.getUint32(i * 8, true), ms:table.getUint32(i * 8 + 4, true) }));
-      got = (r.headers.get('X-Uart-Notes') || '').split(',').filter(Boolean).map(t => {
+      switches = Array.from({ length:termCount }, (_, i) => ({ pos:start + table.getUint32((count + i) * 8, true), t:table.getUint32((count + i) * 8 + 4, true) }));
+      got = (r.headers.get('X-Uart-Notes') || r.headers.get('X-Rtt-Notes') || '').split(',').filter(Boolean).map(t => {
         const i = t.indexOf(' ');
         return { pos:Number(t.slice(0, i)), text:t.slice(i + 1) };
       });
@@ -1432,11 +1509,13 @@ function streamView({ id, url, file, empty, key }) {
     const fresh = got.filter(n => !notes.some(o => o.pos === n.pos && o.text === n.text));
     if (!reset && !bytes.length && !fresh.length && shown) return;  // Nothing new: keep the page (and any selection)
     if (reset) {
-      data = bytes.slice(); base = start; notes = got; gaps = pauses; stamps = [{ pos:start, at:received }];
+      data = bytes.slice(); base = start; notes = got; gaps = pauses; terms = switches; stamps = [{ pos:start, at:received }];
     } else {
       const joined = new Uint8Array(data.length + bytes.length);
       joined.set(data); joined.set(bytes, data.length);
       data = joined; notes = notes.concat(fresh).sort((a, b) => a.pos - b.pos); gaps = gaps.concat(pauses);
+      // The first may be the one already there for the byte at start
+      terms = terms.filter(x => !switches.some(y => y.pos === x.pos)).concat(switches).sort((a, b) => a.pos - b.pos);
       if (bytes.length) stamps.push({ pos:start, at:received });
     }
     if (data.length > KEEP) { base += data.length - KEEP; data = data.slice(data.length - KEEP); }
@@ -1447,12 +1526,14 @@ function streamView({ id, url, file, empty, key }) {
   // comes back (an echo, a reply) shows after it
   v.sendPos = () => base + data.length;
   v.addSent = (pos, bytes, at) => { sent.push({ pos, bytes, at }); v.follow = true; v.render(); };
-  // Text view: the text as shown; hex view: the bytes received themselves (.bin)
+  // Text view: the text as shown; hex view: the bytes received themselves
+  // (.bin), of the terminal shown
   v.download = () => {
     const a = document.createElement('a');
     const binary = v.mode === 'hex';
-    a.href = URL.createObjectURL(new Blob([binary ? data : v.text()], { type:binary ? 'application/octet-stream' : 'text/plain' }));
-    a.download = ($('devname').textContent || 'gdb-server') + '-' + file + (binary ? '.bin' : '.txt');
+    const bytes = () => v.term === 'all' ? [data] : lines().filter(l => !l.note && !l.sent).map(l => l.bytes);
+    a.href = URL.createObjectURL(new Blob(binary ? bytes() : [v.text()], { type:binary ? 'application/octet-stream' : 'text/plain' }));
+    a.download = ($('devname').textContent || 'gdb-server') + '-' + file + (v.term === 'all' ? '' : '-' + termName(v.term)) + (binary ? '.bin' : '.txt');
     a.click(); URL.revokeObjectURL(a.href);
   };
   // Only on the page: the next load continues after what was there
@@ -1495,7 +1576,7 @@ function streamControls(p, view, sendUrl, placeholder) {
     } catch (e) { show(p + 'msg', e.message); }
   };
 }
-const rttLog = streamView({ id:'rttlog', url:'/api/rtt', file:'rtt', empty:'（暂无输出）', key:'rttView' });
+const rttLog = streamView({ id:'rttlog', url:'/api/rtt', file:'rtt', empty:'（暂无输出）', key:'rttView', termsEl:'rterm' });
 streamControls('r', rttLog, '/api/rtt/send', '发送到目标 RTT 下行通道 0');
 const uartLog = streamView({ id:'uartlog', url:'/api/uart', file:'uart', empty:'（暂无输出）', key:'uartView' });
 streamControls('u', uartLog, '/api/uart/send', '发送到目标串口');

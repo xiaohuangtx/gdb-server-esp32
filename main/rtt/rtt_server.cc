@@ -3,6 +3,7 @@
 #include "tcp_listener.h"
 #include "access_control.h"
 
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <fcntl.h>
@@ -38,6 +39,12 @@ static constexpr size_t kMaxDownPending = 4096;
 // Up buffer 0 output kept for the admin page
 static constexpr size_t kLogPsramSize = 32 * 1024;
 static constexpr size_t kLogInternalSize = 4 * 1024;
+// Terminal switches kept with it: enough unless the output switches every few bytes
+static constexpr size_t kSwitchesPsramCount = kLogPsramSize / 8;
+static constexpr size_t kSwitchesInternalCount = 128;
+// Virtual terminal switch in up buffer 0: kTerminalEscape, then the ID of the
+// terminal ('0'..'9', 'A'..'F' for 0..15)
+static constexpr uint8_t kTerminalEscape = 0xFF;
 // The page asks at least every few seconds while it shows the RTT output
 static constexpr int64_t kWatchTimeoutUs = 15 * 1000 * 1000;
 // Without a client: how soon the page starting to watch is noticed
@@ -45,6 +52,14 @@ static constexpr int kIdleWaitMs = 200;
 
 void RttServer::Start() {
     log_.Init(kLogPsramSize, kLogInternalSize);
+    switches_ = static_cast<TerminalSwitch*>(
+        heap_caps_malloc(kSwitchesPsramCount * sizeof(TerminalSwitch), MALLOC_CAP_SPIRAM));
+    switches_size_ = kSwitchesPsramCount;
+    if (switches_ == nullptr) {
+        switches_ = static_cast<TerminalSwitch*>(
+            heap_caps_malloc(kSwitchesInternalCount * sizeof(TerminalSwitch), MALLOC_CAP_INTERNAL));
+        switches_size_ = switches_ != nullptr ? kSwitchesInternalCount : 0;
+    }
     // Away from Wi-Fi (core 0) on dual-core chips: steadier SWD timing
     xTaskCreatePinnedToCore([](void* arg) {
         static_cast<RttServer*>(arg)->Run();
@@ -290,12 +305,110 @@ void RttServer::Serve(int fd, std::string client) {
     found_ = false;
 }
 
+// Terminal number of a switch ID, -1 if it is not one
+static int TerminalId(uint8_t c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
 void RttServer::Log(const char* data, size_t length) {
     if (length == 0) {
         return;
     }
-    log_.Append(data, length);
-    log_line_start_ = data[length - 1] == '\n';
+    // Output between switches goes to log_ in one piece
+    size_t from = 0;
+    for (size_t i = 0; i < length; i++) {
+        uint8_t c = data[i];
+        if (escape_) {
+            escape_ = false;
+            int terminal = TerminalId(c);
+            if (terminal >= 0) {
+                SwitchTerminal(terminal);
+                from = i + 1;
+                continue;
+            }
+            // Not a switch: the 0xFF held back is output after all
+            const char escape = kTerminalEscape;
+            log_.Append(&escape, 1);
+        }
+        if (c == kTerminalEscape) {
+            log_.Append(data + from, i - from);
+            escape_ = true;  // The ID may come with the next poll
+            from = i + 1;
+        }
+    }
+    log_.Append(data + from, length - from);
+    if (output_callback_) {
+        output_callback_();
+    }
+}
+
+void RttServer::SwitchTerminal(uint32_t terminal) {
+    if (terminal == terminal_) {
+        return;
+    }
+    terminal_ = terminal;
+    TerminalSwitch entry = {log_.GetPosition(), terminal};
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (switches_size_ == 0) {
+        return;
+    }
+    if (switches_count_ > 0) {
+        // Nothing output since the last switch (as with TerminalOut of
+        // nothing): this one replaces it
+        TerminalSwitch& last = switches_[(switches_head_ + switches_count_ - 1) % switches_size_];
+        if (last.position == entry.position) {
+            last.terminal = terminal;
+            return;
+        }
+    }
+    if (switches_count_ == switches_size_) {
+        switches_head_ = (switches_head_ + 1) % switches_size_;
+        switches_count_--;
+    }
+    switches_[(switches_head_ + switches_count_) % switches_size_] = entry;
+    switches_count_++;
+}
+
+std::vector<RttServer::TerminalSwitch> RttServer::GetTerminalSwitches(uint64_t since, uint64_t until) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<TerminalSwitch> result;
+    for (size_t i = 0; i < switches_count_; i++) {
+        const TerminalSwitch& entry = switches_[(switches_head_ + i) % switches_size_];
+        if (entry.position >= until) {
+            break;
+        }
+        if (entry.position <= since) {
+            result.clear();  // Only the last of these counts
+        }
+        result.push_back(entry);
+    }
+    return result;
+}
+
+std::vector<RttServer::Note> RttServer::GetNotes() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return notes_;
+}
+
+void RttServer::AddNote() {
+    // The target has started over: back on terminal 0, with no switch begun
+    escape_ = false;
+    SwitchTerminal(0);
+    char text[48];
+    snprintf(text, sizeof(text), "RTT control block at 0x%08lx", (unsigned long)address_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        notes_.push_back({log_.GetPosition(), text});
+        if (notes_.size() > kMaxNotes) {
+            notes_.erase(notes_.begin());
+        }
+    }
     if (output_callback_) {
         output_callback_();
     }
@@ -380,10 +493,7 @@ bool RttServer::ReadControlBlock(uint32_t address) {
     if (address != noted_address_) {
         // Marks where the output of this control block starts on the page
         noted_address_ = address;
-        char note[64];
-        int n = snprintf(note, sizeof(note), "%s--- RTT control block at 0x%08lx ---\n",
-                         log_line_start_ ? "" : "\n", (unsigned long)address);
-        Log(note, n);
+        AddNote();
     }
     ESP_LOGI(TAG, "Control block at 0x%08lx: up 0 %lu bytes, down 0 %lu bytes", (unsigned long)address,
              (unsigned long)up_.size, (unsigned long)down_.size);

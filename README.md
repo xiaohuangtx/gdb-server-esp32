@@ -11,7 +11,7 @@
 - 调试：所有 Cortex-M（M0 / M0+ / M3 / M4 / M7 / M23 / M33 / M55…）通用。支持暂停 / 继续 / 单步、寄存器（含 FPU 的 d0–d15、fpscr，以及 msp / psp / primask / basepri / faultmask / control）、内存读写、FPB 硬件断点、RAM 中的软件断点（BKPT）、DWT 观察点（watch / rwatch / awatch）
 - 故障分析：GDB 连接时目标一出 HardFault（M3 及以上还有 MemManage / BusFault / UsageFault）就暂停在出错的那一刻，GDB 控制台打印出错位置和原因，`bt` 直接回溯到出错的函数。M3 / M4 等解读 CFSR / HFSR / MMFAR / BFAR；没有这些寄存器的 M0 / M0+ 从压栈的寄存器和出错的指令推断（非对齐访问、访问不存在的地址、空函数指针等）。管理后台也能发现目标卡在故障里并分析，见[故障分析](#故障分析)
 - 烧录：GDB `load` 通过 `vFlash` 命令写入 Flash，写完逐块读回校验。默认**增量烧录**：每个扇区先和 Flash 里现有的内容比对，没变的扇区不擦不写，重复 `load` 同一个或只改了一点的固件快得多，见[增量烧录](#增量烧录)。支持 `qCRC`，`compare-sections` 由设备计算 CRC，不用把内容读回电脑。内置 **STM32F0 / F1 / F3** 的驱动（及兼容芯片，包括用 Cortex-M0+ 内核、自报 F0 型号的兼容 F072）；其他芯片在管理后台上传芯片 CMSIS-Pack 里的 **FLM 烧录算法**即可 `load`，见[上传 FLM 烧录算法](#上传-flm-烧录算法)。不用 GDB 时也可以在管理后台直接烧录 `.hex` / `.bin` 文件，见[在管理后台烧录 hex / bin](#在管理后台烧录-hex--bin)
-- RTT：TCP 端口 19021（和 J-Link 的 RTT telnet 端口相同）转发通道 0，双向收发。目标运行中也能用，可以和 GDB 同时使用；目标复位或换固件后自动重新查找控制块。管理后台「RTT」页也能直接查看输出和发送
+- RTT：TCP 端口 19021（和 J-Link 的 RTT telnet 端口相同）转发通道 0，双向收发。目标运行中也能用，可以和 GDB 同时使用；目标复位或换固件后自动重新查找控制块。管理后台「RTT」页也能直接查看输出和发送，并像 RTT Viewer 一样按虚拟终端分开显示
 - 串口透传：目标的串口通过 TCP 端口 19022 双向收发（相当于一个 Wi-Fi 串口线），波特率、数据位、校验、停止位可在管理后台设置；收到的内容一直缓存，管理后台「串口」页可以按文本或十六进制查看（每行带浏览器收到的时间）、发送文本或十六进制。有原生 USB 的芯片上，同一个串口也出现在 USB 上（USB 虚拟串口），可以和 USB CMSIS-DAP 同时使用
 - USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标（USB 虚拟串口不受影响）
 - 无线 CMSIS-DAP（elaphureLink 协议，TCP 3240）：Keil MDK 通过 elaphureLink 代理无线调试，OpenOCD（elaphureLink 版）、pyOCD（elaphureLink 插件）也能用；网络上用 512 字节的包。和 USB CMSIS-DAP 同一时刻只能有一个在用
@@ -143,6 +143,8 @@ nc gdb-a1b2c3.local 19021
    收到的是上行通道 0 的输出，键入的内容写入下行通道 0。默认在 `0x20000000` 起 64KB 内查找控制块，RAM 不在这里时用 `monitor rtt <起始地址> <长度>` 或管理后台修改（重启后恢复 menuconfig 的默认值）。
 
    也可以打开管理后台的「RTT」页：按文本或十六进制查看输出（每行带浏览器收到的时间），发送文本或十六进制到下行通道 0。停留在这一页时 ESP32 会读取目标（不需要 `nc`），离开约 15 秒后停止。收到的输出缓存在 ESP32 内存中（有 PSRAM 时 32KB，否则 4KB），可以下载。
+
+   目标用 `SEGGER_RTT_SetTerminal()` / `SEGGER_RTT_TerminalOut()` 输出到虚拟终端时，「RTT」页和 J-Link RTT Viewer 一样按终端分开显示：「全部」里每行前面标出终端号（如 `1>`），也可以切到单个终端查看和下载。`nc` 收到的仍是原始数据（带 `0xFF` 加终端号的切换标记），和 J-Link 的 RTT telnet 端口一致。
 
 6. **目标串口**：
 
