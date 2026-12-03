@@ -1,0 +1,5 @@
+# CI only: build with every optional feature turned off, so that the
+# `#if CONFIG_...` branches without them keep compiling
+CONFIG_USB_DAP_ENABLE=n
+CONFIG_ELAPHURELINK_ENABLE=n
+CONFIG_UART_BRIDGE_ENABLE=n

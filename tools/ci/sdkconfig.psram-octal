@@ -1,0 +1,2 @@
+# Release variant (ESP32-S3): octal SPI PSRAM, the R8 / R16 modules (N16R8, WROOM-2 ...)
+CONFIG_SPIRAM_MODE_OCT=y

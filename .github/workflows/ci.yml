@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch / PR cancels the older run
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Check web pages and scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Check inline JavaScript of the embedded pages
+        run: python3 tools/ci/check_inline_js.py main/web/admin.html main/network/config_portal.html
+
+      - name: Check Python scripts
+        run: python3 -m py_compile tools/ci/*.py tools/skill/scripts/*.py
+
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v6.1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: esp32s3
+            target: esp32s3
+            artifact: true
+          - name: esp32s31
+            target: esp32s31
+            artifact: true
+          - name: esp32s2
+            target: esp32s2
+            artifact: true
+          - name: esp32
+            target: esp32
+            artifact: true
+          - name: esp32c3
+            target: esp32c3
+            artifact: true
+          - name: esp32c5
+            target: esp32c5
+            artifact: true
+          - name: esp32c6
+            target: esp32c6
+            artifact: true
+          - name: esp32c61
+            target: esp32c61
+            artifact: true
+          - name: esp32s3-minimal
+            target: esp32s3
+            defaults: tools/ci/sdkconfig.minimal
+          # The 8m partition table and the ESP32-S3 quad PSRAM are not in any
+          # default build
+          - name: esp32s3-8m-quad
+            target: esp32s3
+            defaults: tools/ci/sdkconfig.flash-8m;tools/ci/sdkconfig.psram-quad
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Build
+        shell: bash
+        run: |
+          source $IDF_PATH/export.sh
+          defaults="sdkconfig.defaults"
+          if [[ -n "${{ matrix.defaults }}" ]]; then
+            defaults="$defaults;${{ matrix.defaults }}"
+          fi
+          # The ESP32-S31 is a preview target in ESP-IDF v6.1
+          preview=""
+          if [[ "${{ matrix.target }}" == "esp32s31" ]]; then
+            preview="--preview"
+          fi
+          idf.py $preview -D SDKCONFIG_DEFAULTS="$defaults" set-target ${{ matrix.target }}
+          idf.py -D SDKCONFIG_DEFAULTS="$defaults" build 2>&1 | tee build.log
+
+      - name: Fail on compiler warnings in main/
+        shell: bash
+        run: |
+          if grep -E '(^|/)main/[^:]+:[0-9]+(:[0-9]+)?: warning:' build.log; then
+            echo "::error::The project code has compiler warnings (see above)"
+            exit 1
+          fi
+
+      - name: Size report
+        shell: bash
+        run: |
+          source $IDF_PATH/export.sh > /dev/null
+          {
+            echo "### ${{ matrix.name }}"
+            echo '```'
+            grep -E 'binary size' build.log | tail -n 1
+            idf.py size
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package firmware
+        if: matrix.artifact
+        shell: bash
+        run: |
+          source $IDF_PATH/export.sh > /dev/null
+          version=$(sed -nE 's/^set\(PROJECT_VER[[:space:]]+"([^"]+)"\)$/\1/p' CMakeLists.txt | head -n1)
+          tools/ci/package.sh "v$version-${GITHUB_SHA::7}" ${{ matrix.target }} dist
+
+      - name: Upload firmware
+        if: matrix.artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: firmware-${{ matrix.name }}
+          retention-days: 7
+          path: dist/
+          if-no-files-found: error

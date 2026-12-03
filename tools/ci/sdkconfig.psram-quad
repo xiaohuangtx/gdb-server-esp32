@@ -1,0 +1,2 @@
+# Release variant (ESP32-S3): quad SPI PSRAM, the R2 modules (N4R2 / N8R2 / N16R2)
+CONFIG_SPIRAM_MODE_QUAD=y

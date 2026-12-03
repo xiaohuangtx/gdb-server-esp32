@@ -1,0 +1,3 @@
+# Release variant: 16MB flash, partitions/16m.csv
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/16m.csv"
