@@ -21,6 +21,7 @@
 - 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟、RTT 搜索范围和 mDNS 名称，烧录 hex / bin 文件，上传 FLM 烧录算法，管理 Wi-Fi，升级本设备固件（OTA），查看运行日志和 RTT 输出，设置谁能连接调试端口
 - 访问控制：设置管理密码后，调试端口（GDB、RTT、串口透传、elaphureLink）只接受白名单里的电脑和最近登录过管理后台的电脑（默认放行 8 小时）；不用的服务可以在后台关闭。没设密码时不拦截，见[访问控制](#访问控制)
 - BOOT 按键：长按进入 Wi-Fi 配网
+- AI Agent 调试：附带一个 skill（`tools/skill/`），让 AI Agent 通过本设备烧录、读写内存、看 RTT / 串口日志、分析故障，见[用 AI Agent 调试](#用-ai-agent-调试)
 
 ## 目录结构
 
@@ -29,6 +30,7 @@ gdb-server-esp32/
 ├── CMakeLists.txt
 ├── sdkconfig.defaults[.esp32|.esp32s3|.esp32c3|.esp32c6]
 ├── partitions/            # 4m / 8m / 16m 分区表（双 OTA 分区），默认 16m（只有它带 flm 分区）
+├── tools/skill/           # 给 AI Agent 用的 MCU 调试 skill（SKILL.md + 脚本），见「用 AI Agent 调试」
 └── main/
     ├── main.cc            # NVS 初始化，启动 Application
     ├── application.cc/h   # 主事件循环、Schedule()、模块组装、mDNS
@@ -387,6 +389,36 @@ GDB 认得异常栈帧，`bt` 会经过 `<signal handler called>` 回溯到出�
 **不连 GDB 时**，管理后台每次刷新状态会读一次 ICSR（目标运行时也能读），目标卡在故障处理函数里时状态显示为红色的「卡在 HardFault 中」。点「故障分析」，设备暂停目标、分析、再让它继续（它本来就卡在处理函数里），结果显示在「调试目标」卡片下方，附带查看出错源码行的 `addr2line` 命令。GDB 捕获的故障也会显示在这里。
 
 不在故障发生的那一刻暂停时，处理函数可能已经执行了一段：设备会跳过处理函数开头的 push / sub sp 找到压栈的寄存器；r4–r11 可能已被改动，依赖它们的推断会跳过，结果里会注明。
+
+### 用 AI Agent 调试
+
+`tools/skill/` 是一个 MCU 调试 skill（[SKILL.md](tools/skill/SKILL.md) 加几个 Python 脚本），让 AI Agent 通过本设备调试目标板：
+
+- 查看目标状态，烧录 hex / bin / elf。烧录前先检查：镜像会不会写到 bootloader / 参数区、目标有没有读保护、板上的产品标识和镜像是否一致，不对就不烧
+- 读写内存和变量（可按 elf 里的符号名）、GDB 批处理、故障分析、确认板上跑的是不是某个固件
+- 在后台把 RTT 和目标串口记录到同一个带时间的日志里，按行发命令并等待结果，检查日志有没有断线、丢行
+
+调试走网络时，脚本直接用 GDB 远程协议连 3333 端口，RTT、串口也走 TCP 端口，不需要登录管理后台。只有设备日志、串口缓存和设置这几项用 HTTP。走 USB 时用 OpenOCD 驱动本设备的 CMSIS-DAP，目标串口用 USB 虚拟串口。
+
+**安装**：把 `tools/skill` 复制或链接到所用 Agent 读取 skill 的目录下，目录名用 `mcu-debug`：
+
+```bash
+ln -s "$(pwd)/tools/skill" <Agent 的 skill 目录>/mcu-debug
+```
+
+**使用**：告诉 Agent 设备地址（如 `gdb-a1b2c3.local` 或 IP），或者说明设备是用 USB 接的、目标芯片是什么型号，然后直接说要做的事，例如「把 build/app.hex 烧进去，看 RTT 日志里启动是否正常」。设了管理密码时，在管理后台「设置 → 访问控制」把电脑加入白名单，就不用把密码告诉 Agent。
+
+需要 Python 3；烧 elf、按符号读写、GDB 批处理还需要 `arm-none-eabi-*` 工具链；走 USB 时需要 OpenOCD。脚本也可以自己在命令行里用：
+
+```bash
+export GDBS_HOST=gdb-a1b2c3.local
+python3 tools/skill/scripts/gdbs.py status
+python3 tools/skill/scripts/gdbs.py flash build/app.hex
+python3 tools/skill/scripts/gdbs.py read g_counter --elf build/app.elf
+python3 tools/skill/scripts/gdbs.py -h
+```
+
+> 网络方式下，没有别的 GDB 连着时，脚本连上 3333 就会让目标暂停，命令结束后继续运行（和 GDB 连接一样）。不能停的目标（例如正在驱动电机）在 IDE 已连着时操作（此时脚本是只读监视连接，不暂停目标），或者改用 USB。
 
 ## 常见问题
 
