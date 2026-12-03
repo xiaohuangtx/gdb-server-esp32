@@ -20,6 +20,10 @@ CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 
 CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n
 
+# No esp_console in the build (MINIMAL_BUILD): newer mdns versions stop the
+# configure step when their console commands are enabled without console
+CONFIG_MDNS_ENABLE_CONSOLE_CLI=n
+
 # LogBuffer (admin page log) hooks the newlib stdout
 CONFIG_LIBC_NEWLIB=y
 
