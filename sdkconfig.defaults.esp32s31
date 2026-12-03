@@ -1,0 +1,11 @@
+# ESP32-S31 is a preview target in ESP-IDF v6.1: idf.py --preview set-target esp32s31
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_320=y
+
+# Flash: 16MB like the shared defaults (the WROOM-1 modules have 8 / 16 / 32MB)
+
+# PSRAM: all the modules have 8 / 16 / 32MB octal PSRAM in the chip package.
+# IGNORE_NOTFOUND keeps a board without PSRAM booting.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_SPIRAM_MEMTEST=n
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y

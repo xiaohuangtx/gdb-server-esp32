@@ -60,20 +60,24 @@ enum {
     kStringCount,
 };
 
+#if CONFIG_USB_SERIAL_ENABLE
+// Composite, functions grouped by interface association descriptors
+static constexpr uint8_t kDeviceClass = TUSB_CLASS_MISC;
+static constexpr uint8_t kDeviceSubClass = MISC_SUBCLASS_COMMON;
+static constexpr uint8_t kDeviceProtocol = MISC_PROTOCOL_IAD;
+#else
+static constexpr uint8_t kDeviceClass = 0x00;
+static constexpr uint8_t kDeviceSubClass = 0x00;
+static constexpr uint8_t kDeviceProtocol = 0x00;
+#endif
+
 static const tusb_desc_device_t kDeviceDescriptor = {
     .bLength = sizeof(tusb_desc_device_t),
     .bDescriptorType = TUSB_DESC_DEVICE,
     .bcdUSB = 0x0210,  // 2.1: has a BOS descriptor
-#if CONFIG_USB_SERIAL_ENABLE
-    // Composite, functions grouped by interface association descriptors
-    .bDeviceClass = TUSB_CLASS_MISC,
-    .bDeviceSubClass = MISC_SUBCLASS_COMMON,
-    .bDeviceProtocol = MISC_PROTOCOL_IAD,
-#else
-    .bDeviceClass = 0x00,
-    .bDeviceSubClass = 0x00,
-    .bDeviceProtocol = 0x00,
-#endif
+    .bDeviceClass = kDeviceClass,
+    .bDeviceSubClass = kDeviceSubClass,
+    .bDeviceProtocol = kDeviceProtocol,
     .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE,
     .idVendor = CONFIG_USB_DAP_VID,
     .idProduct = CONFIG_USB_DAP_PID,
@@ -104,6 +108,33 @@ static const uint8_t kConfigDescriptor[] = {
     TUD_CDC_DESCRIPTOR(kItfCdc, kStringCdcInterface, kEpCdcNotify, 8, kEpCdcOut, kEpCdcIn, kCdcPacketSize),
 #endif
 };
+
+#if TUD_OPT_HIGH_SPEED
+// High-speed port (ESP32-S31): bulk endpoints must be 512 bytes there. The
+// CMSIS-DAP packets stay 64 bytes (the size DAP_Info reports), sent as short
+// packets, so the rest of the code is the same at both speeds.
+static constexpr uint16_t kHsBulkPacketSize = 512;
+static const uint8_t kHsConfigDescriptor[] = {
+    TUD_CONFIG_DESCRIPTOR(1, kItfCount, 0, kConfigTotalLength, 0x00, 100),
+    TUD_VENDOR_DESCRIPTOR(kItfDap, kStringInterface, kEpOut, kEpIn, kHsBulkPacketSize),
+#if CONFIG_USB_SERIAL_ENABLE
+    TUD_CDC_DESCRIPTOR(kItfCdc, kStringCdcInterface, kEpCdcNotify, 8, kEpCdcOut, kEpCdcIn, kHsBulkPacketSize),
+#endif
+};
+static_assert(sizeof(kHsConfigDescriptor) == kConfigTotalLength, "High-speed configuration descriptor length");
+
+static const tusb_desc_device_qualifier_t kQualifierDescriptor = {
+    .bLength = sizeof(tusb_desc_device_qualifier_t),
+    .bDescriptorType = TUSB_DESC_DEVICE_QUALIFIER,
+    .bcdUSB = 0x0210,
+    .bDeviceClass = kDeviceClass,
+    .bDeviceSubClass = kDeviceSubClass,
+    .bDeviceProtocol = kDeviceProtocol,
+    .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE,
+    .bNumConfigurations = 1,
+    .bReserved = 0,
+};
+#endif
 
 // MS OS 2.0 descriptor set: WinUSB, with the interface GUID the CMSIS-DAP v2
 // spec asks for. On a composite device it must only apply to the CMSIS-DAP
@@ -282,6 +313,10 @@ void UsbDap::Start() {
     config.descriptor.string = s_strings;
     config.descriptor.string_count = kStringCount;
     config.descriptor.full_speed_config = kConfigDescriptor;
+#if TUD_OPT_HIGH_SPEED
+    config.descriptor.high_speed_config = kHsConfigDescriptor;
+    config.descriptor.qualifier = &kQualifierDescriptor;
+#endif
     esp_err_t err = tinyusb_driver_install(&config);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "TinyUSB install failed: %s", esp_err_to_name(err));

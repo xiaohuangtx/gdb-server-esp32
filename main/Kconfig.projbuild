@@ -4,17 +4,17 @@ menu "SWD"
 
 config SWD_SWCLK_GPIO
     int "SWCLK GPIO"
-    range 0 48
+    range 0 61
     default 4
 
 config SWD_SWDIO_GPIO
     int "SWDIO GPIO"
-    range 0 48
+    range 0 61
     default 5
 
 config SWD_NRST_GPIO
     int "NRST GPIO (-1 to disable)"
-    range -1 48
+    range -1 61
     default 25 if IDF_TARGET_ESP32
     default 6
     help
@@ -98,21 +98,24 @@ config UART_BRIDGE_ENABLE
 config UART_BRIDGE_TX_GPIO
     int "TX GPIO (to the target RX)"
     depends on UART_BRIDGE_ENABLE
-    range 0 48
+    range 0 61
     default 17 if IDF_TARGET_ESP32S3
     default 26 if IDF_TARGET_ESP32
+    default 23 if IDF_TARGET_ESP32C5
     default 3
 
 config UART_BRIDGE_RX_GPIO
     int "RX GPIO (from the target TX)"
     depends on UART_BRIDGE_ENABLE
-    range 0 48
+    range 0 61
     default 18 if IDF_TARGET_ESP32S3
     default 27 if IDF_TARGET_ESP32
+    default 24 if IDF_TARGET_ESP32C5
     default 2
     help
         Internal pull-up enabled, so that it idles high with nothing
-        connected.
+        connected. On the ESP32-C5, GPIO2 and GPIO3 are strapping pins,
+        so the bridge defaults to GPIO23 / GPIO24 there.
 
 config UART_BRIDGE_PORT
     int "TCP port"
@@ -217,8 +220,10 @@ endmenu
 
 config BOOT_BUTTON_GPIO
     int "Boot button GPIO (-1 to disable)"
-    range -1 48
-    default 9 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6
+    range -1 61
+    default 9 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61
+    default 28 if IDF_TARGET_ESP32C5
+    default 61 if IDF_TARGET_ESP32S31
     default 0
     help
         Long press: enter Wi-Fi provisioning mode.

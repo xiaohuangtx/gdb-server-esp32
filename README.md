@@ -1,9 +1,9 @@
 # gdb-server-esp32
 
-把 ESP32-S3 做成 ARM Cortex-M 的调试器，通过 SWD 连接目标芯片：
+把 ESP32 做成 ARM Cortex-M 的调试器，通过 SWD 连接目标芯片（主要在 ESP32-S3 上开发和实测，也支持 ESP32、S2、S31、C3、C5、C6、C61）：
 
 - **无线**：在 Wi-Fi 上直接提供 **GDB server** 和 **SEGGER RTT** 端口。电脑端只需要 `arm-none-eabi-gdb` 和 `nc`，不用装 OpenOCD、pyOCD 或任何 USB 驱动
-- **有线**：原生 USB 口是一个 **CMSIS-DAP v2** 探针，OpenOCD、pyOCD、probe-rs、Keil 都能直接用，支持的芯片范围由这些工具决定
+- **有线**：原生 USB 口是一个 **CMSIS-DAP v2** 探针，OpenOCD、pyOCD、probe-rs、Keil 都能直接用，支持的芯片范围由这些工具决定（需要带 USB OTG 的 ESP32-S2 / S3 / S31）
 
 ## 功能
 
@@ -28,8 +28,8 @@
 ```
 gdb-server-esp32/
 ├── CMakeLists.txt
-├── sdkconfig.defaults[.esp32|.esp32s3|.esp32c3|.esp32c6]
-├── partitions/            # 4m / 8m / 16m 分区表，都带 flm 分区（4m 没有 OTA），ESP32-S3 默认 16m，ESP32 / C3 / C6 默认 4m
+├── sdkconfig.defaults[.esp32|.esp32s2|.esp32s3|.esp32s31|.esp32c3|.esp32c5|.esp32c6|.esp32c61]
+├── partitions/            # 4m / 8m / 16m 分区表，都带 flm 分区（4m 没有 OTA），ESP32-S3 / S31 默认 16m，其他默认 4m
 ├── tools/skill/           # 给 AI Agent 用的 MCU 调试 skill（SKILL.md + 脚本），见「用 AI Agent 调试」
 └── main/
     ├── main.cc            # NVS 初始化，启动 Application
@@ -88,7 +88,17 @@ gdb-server-esp32/
 | GPIO17 | RX | 可选，串口透传：ESP32 发送 → 目标接收 |
 | GPIO18 | TX | 可选，串口透传：目标发送 → ESP32 接收，内部已上拉 |
 
-引脚和驱动强度可在 `menuconfig > GDB Server Configuration > SWD` 中修改，串口透传的引脚、端口和默认波特率在 `UART bridge` 中（不需要时可以关闭）。ESP32-C3 / C6 默认 TX GPIO3、RX GPIO2，ESP32 默认 TX GPIO26、RX GPIO27。ESP32 的 GPIO6~11 接模组内部的 Flash，所以 ESP32 的 NRST 默认是 **GPIO25**。
+引脚和驱动强度可在 `menuconfig > GDB Server Configuration > SWD` 中修改，串口透传的引脚、端口和默认波特率在 `UART bridge` 中（不需要时可以关闭）。其他芯片的默认引脚：
+
+| 芯片 | SWCLK / SWDIO / NRST | 串口透传 TX / RX | BOOT 按键 |
+|---|---|---|---|
+| ESP32-S3 | GPIO4 / 5 / 6 | GPIO17 / 18 | GPIO0 |
+| ESP32 | GPIO4 / 5 / **25** | GPIO26 / 27 | GPIO0 |
+| ESP32-S2 / S31 | GPIO4 / 5 / 6 | GPIO3 / 2 | GPIO0 / GPIO61 |
+| ESP32-C3 / C6 / C61 | GPIO4 / 5 / 6 | GPIO3 / 2 | GPIO9 |
+| ESP32-C5 | GPIO4 / 5 / 6 | GPIO**23** / **24** | GPIO28 |
+
+ESP32 的 GPIO6~11 接模组内部的 Flash，所以 NRST 改用 GPIO25；ESP32-C5 的 GPIO2 / GPIO3 是启动配置（strapping）引脚，所以串口透传改用 GPIO23 / GPIO24。
 
 > **驱动强度**：ESP32 默认的 GPIO 驱动（约 20 mA）边沿很陡，在杜邦线上会振铃，有的目标会把振铃当成额外的 SWCLK 边沿而失去同步（表现为校验错、无应答，目标运行时更明显）。实测一颗兼容 STM32F072：驱动强度 2 时 2~15% 的传输出错，3 时全部出错，0 和 1 在所有时钟下都没有错误。所以默认用 1（约 10 mA），连线很长或频繁出错时再试 0。
 
@@ -96,7 +106,7 @@ gdb-server-esp32/
 
 ## 编译烧录
 
-需要 ESP-IDF v6.1 及以上。已在 ESP-IDF v6.1 + ESP32-S3（16 MB Flash，8 MB PSRAM）上实测，目标是一颗兼容 STM32F072 的芯片（Cortex-M0+，DEV_ID 0x448），见文末[实测](#实测)。
+需要 ESP-IDF v6.1 及以上。ESP32-S31 在 v6.1 中还是预览目标，要用 `idf.py --preview set-target esp32s31`。已在 ESP-IDF v6.1 + ESP32-S3（16 MB Flash，8 MB PSRAM）上实测，其他芯片只验证了能编译，目标是一颗兼容 STM32F072 的芯片（Cortex-M0+，DEV_ID 0x448），见文末[实测](#实测)。
 
 ```bash
 idf.py set-target esp32s3
@@ -114,11 +124,11 @@ idf.py -p /dev/cu.usbmodemXXXX flash monitor
 | `partitions/8m.csv` | 两个约 3MB 的 OTA 分区 + `flm` |
 | `partitions/16m.csv` | 两个约 4MB 的 OTA 分区 + `flm` |
 
-默认配置：ESP32-S3 按 16MB Flash、八线 PSRAM（N16R8）；ESP32 / C3 / C6 按 4MB Flash（这几种芯片的常见板子大多是 4MB）。ESP32 和 ESP32-S3 开了 PSRAM，容量自动识别，没有 PSRAM 的模组也能运行。其他组合在 menuconfig 中改 Flash 大小和分区表。
+默认配置：ESP32-S3 按 16MB Flash、八线 PSRAM（N16R8），ESP32-S31 按 16MB Flash、八线 PSRAM；ESP32 / S2 / C3 / C5 / C6 / C61 按 4MB Flash（这几种芯片有 4MB 的模组，4MB 版本在更大的 Flash 上也能用）。支持 PSRAM 的芯片都开了 PSRAM（C3 / C6 不支持），容量自动识别，没有 PSRAM 的模组也能运行。ESP32-S3 的 PSRAM 只能编译时选四线（R2 型号）或八线（R8 / R16 型号），选错了 PSRAM 用不上，但固件照常运行。其他组合在 menuconfig 中改 Flash 大小、分区表和 PSRAM 模式。
 
 > 分区表只能用串口烧录（`idf.py flash`），OTA 升级不会更新它。从旧的 4MB / 8MB 分区表（没有 `flm`）升级过来的设备，要用串口烧一次完整固件才有 `flm` 分区。
 
-> 启用 USB CMSIS-DAP 后，原生 USB 口由 TinyUSB 接管，不再是 USB-Serial-JTAG，所以要通过开发板的 **UART 口**（CH343 / CP2102 等）烧录和看日志。只有原生 USB 口的板子：按住 BOOT 再复位进入下载模式后烧录，或者在 menuconfig 中关闭 `USB CMSIS-DAP`。
+> ESP32-S3 启用 USB CMSIS-DAP 后，原生 USB 口由 TinyUSB 接管，不再是 USB-Serial-JTAG，所以要通过开发板的 **UART 口**（CH343 / CP2102 等）烧录和看日志。只有原生 USB 口的板子：按住 BOOT 再复位进入下载模式后烧录，或者在 menuconfig 中关闭 `USB CMSIS-DAP`。ESP32-S2 本来就没有 USB-Serial-JTAG；ESP32-S31 的 USB OTG 和 USB-Serial-JTAG 是两组独立的引脚，互不影响。
 
 ## 使用
 
@@ -188,7 +198,7 @@ nc gdb-a1b2c3.local 19022
 
 ### USB CMSIS-DAP
 
-把开发板的原生 USB 口（ESP32-S3 为 GPIO19 / GPIO20）接到电脑，会识别为 `GDB-XXXXXX CMSIS-DAP`：
+把开发板的原生 USB 口（ESP32-S3 / S2 为 GPIO19 / GPIO20，ESP32-S31 为专用的高速 USB OTG 引脚）接到电脑，会识别为 `GDB-XXXXXX CMSIS-DAP`：
 
 ```bash
 # OpenOCD

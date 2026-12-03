@@ -9,15 +9,6 @@ CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 CONFIG_SPIRAM_MEMTEST=n
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 
-# USB CMSIS-DAP: one vendor interface, unbuffered, so that every 64-byte USB
-# packet is one CMSIS-DAP command
-CONFIG_TINYUSB_VENDOR_COUNT=1
-CONFIG_TINYUSB_VENDOR_RX_BUFSIZE=0
-CONFIG_TINYUSB_VENDOR_TX_BUFSIZE=0
-CONFIG_TINYUSB_VENDOR_EPSIZE=64
-# USB serial port (CONFIG_USB_SERIAL_ENABLE turns CDC on): room for bursts of
-# target output while the host is slow to poll
-CONFIG_TINYUSB_CDC_RX_BUFSIZE=1024
-CONFIG_TINYUSB_CDC_TX_BUFSIZE=4096
-# The native USB port belongs to TinyUSB, the console stays on the UART
+# The native USB port belongs to TinyUSB (USB CMSIS-DAP, shares the PHY with
+# the USB-Serial-JTAG), the console stays on the UART
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y

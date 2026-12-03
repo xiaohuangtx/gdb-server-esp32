@@ -31,3 +31,16 @@ CONFIG_LWIP_MAX_SOCKETS=24
 # UART bridge: the RX interrupt also runs while the cache is off (NVS, OTA,
 # FLM writes), so that the hardware FIFO does not overflow meanwhile
 CONFIG_UART_ISR_IN_IRAM=y
+
+# USB CMSIS-DAP (chips with USB OTG: ESP32-S2 / S3 / S31): one vendor
+# interface, unbuffered, so that every USB transfer is one CMSIS-DAP command.
+# The endpoint size is left to esp_tinyusb: 64 at full speed, 512 on the
+# high-speed port of the ESP32-S31. The chips without USB OTG print an
+# "unknown kconfig symbol" note for these lines, which is harmless.
+CONFIG_TINYUSB_VENDOR_COUNT=1
+CONFIG_TINYUSB_VENDOR_RX_BUFSIZE=0
+CONFIG_TINYUSB_VENDOR_TX_BUFSIZE=0
+# USB serial port (CONFIG_USB_SERIAL_ENABLE turns CDC on): room for bursts of
+# target output while the host is slow to poll
+CONFIG_TINYUSB_CDC_RX_BUFSIZE=1024
+CONFIG_TINYUSB_CDC_TX_BUFSIZE=4096
