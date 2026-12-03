@@ -88,7 +88,7 @@ gdb-server-esp32/
 | GPIO17 | RX | 可选，串口透传：ESP32 发送 → 目标接收 |
 | GPIO18 | TX | 可选，串口透传：目标发送 → ESP32 接收，内部已上拉 |
 
-引脚和驱动强度可在 `menuconfig > GDB Server Configuration > SWD` 中修改，串口透传的引脚、端口和默认波特率在 `UART bridge` 中（不需要时可以关闭）。ESP32-C3 / C6 默认 TX GPIO3、RX GPIO2，ESP32 默认 TX GPIO26、RX GPIO27。
+引脚和驱动强度可在 `menuconfig > GDB Server Configuration > SWD` 中修改，串口透传的引脚、端口和默认波特率在 `UART bridge` 中（不需要时可以关闭）。ESP32-C3 / C6 默认 TX GPIO3、RX GPIO2，ESP32 默认 TX GPIO26、RX GPIO27。ESP32 的 GPIO6~11 接模组内部的 Flash，所以 ESP32 的 NRST 默认是 **GPIO25**。
 
 > **驱动强度**：ESP32 默认的 GPIO 驱动（约 20 mA）边沿很陡，在杜邦线上会振铃，有的目标会把振铃当成额外的 SWCLK 边沿而失去同步（表现为校验错、无应答，目标运行时更明显）。实测一颗兼容 STM32F072：驱动强度 2 时 2~15% 的传输出错，3 时全部出错，0 和 1 在所有时钟下都没有错误。所以默认用 1（约 10 mA），连线很长或频繁出错时再试 0。
 

@@ -15,11 +15,14 @@ config SWD_SWDIO_GPIO
 config SWD_NRST_GPIO
     int "NRST GPIO (-1 to disable)"
     range -1 48
+    default 25 if IDF_TARGET_ESP32
     default 6
     help
         Drives the target reset pin (open drain). Without it, "monitor reset"
         resets the target through AIRCR.SYSRESETREQ only, which does not work
         when the target is locked up or has disabled its debug port.
+        On the ESP32, GPIO6-11 are wired to the module's flash, so the
+        default there is GPIO25.
 
 config SWD_DRIVE_STRENGTH
     int "SWCLK / SWDIO drive strength (0-3)"
