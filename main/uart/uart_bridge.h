@@ -10,6 +10,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <vector>
 
 /**
  * A UART of the target on TCP (CONFIG_UART_BRIDGE_PORT), like a serial
@@ -26,6 +27,11 @@
  * What the target sends is always kept in RAM for the admin page (GetLog),
  * client or not: unlike RTT, reading it does not touch the target. One
  * client at a time; a new connection replaces the current one.
+ *
+ * Nothing waits for the network: what the client has not taken yet is
+ * queued (64 KB with PSRAM, else 8 KB); what does not fit is dropped for the
+ * client only, so a slow client never holds up the UART, the USB serial port
+ * or the page. A client that takes nothing for 5 s is dropped.
  */
 class UartBridge {
 public:
@@ -50,8 +56,33 @@ public:
     // keep up.
     size_t Send(const uint8_t* data, size_t length);
 
-    // What the target sent
+    // What the target sent, exactly the bytes
     TextRing& GetLog() { return log_; }
+    // Line coding changes, for the page to mark where output with the new
+    // settings starts: position in GetLog(), e.g. "115200 8N1". The latest
+    // kMaxNotes, oldest first.
+    struct Note {
+        uint64_t position;
+        std::string text;
+    };
+    static constexpr size_t kMaxNotes = 16;
+    std::vector<Note> GetNotes();
+    // Pauses on the line of at least kMinGapMs before data from the target,
+    // so that the page can start a new line there (output without line
+    // ends, binary frames): position in GetLog() of the data after the pause,
+    // and how long the line was idle. Those at "since" or later, oldest first.
+    struct Gap {
+        uint64_t position;
+        uint32_t ms;
+    };
+    static constexpr uint32_t kMinGapMs = 10;
+    std::vector<Gap> GetGaps(uint64_t since);
+    // The page starts a new line after a pause this long (ms, 0: never),
+    // kept in NVS. Only the page uses it; the device records every pause.
+    static constexpr uint32_t kMaxBreakMs = 60000;
+    static constexpr uint32_t kDefaultBreakMs = 100;
+    uint32_t GetBreakMs();
+    void SetBreakMs(uint32_t ms);
     // Called in the bridge task whenever GetLog() has new output. Set before Start().
     void SetOutputCallback(std::function<void()> callback) { output_callback_ = std::move(callback); }
 
@@ -92,17 +123,41 @@ private:
     void ApplyLineCoding();
     // Sends data from the target to the client, the USB serial port and the page
     void Forward(int& fd, const std::string& client, const uint8_t* data, size_t length);
+    // Queues data for the client; drops what does not fit
+    void Queue(const uint8_t* data, size_t length);
+    // Sends what the client takes without waiting; drops the client if it
+    // took nothing for 5 s
+    void Flush(int& fd, const std::string& client);
     void Connected(int fd, const std::string& client);
     void Disconnected(int& fd);
     // Appends to log_, then signals the page
     void Log(const char* data, size_t length);
+    // Notes the pause on the line before the data from the target that is
+    // waiting now (length bytes, all of it), if there was one
+    void NoteGap(size_t length);
 
     int listen_fd_ = -1;
     TextRing log_;
     std::function<void()> output_callback_;
-    bool log_line_start_ = true;  // The last byte in log_ ends a line
+    // For the client, in the bridge task only: ring of queue_size_ bytes
+    uint8_t* queue_ = nullptr;
+    size_t queue_size_ = 0;
+    size_t queue_head_ = 0;    // Oldest byte
+    size_t queue_length_ = 0;
+    int64_t stalled_since_ = 0;  // esp_timer time the client stopped taking data, 0: it takes it
+    uint64_t dropped_ = 0;       // Bytes dropped for the client, not logged yet
+    int64_t drop_logged_ = 0;
+    int64_t last_rx_us_ = 0;     // When data from the target came last, 0: not yet
+    int64_t char_ns_ = 0;        // Time of one character with the current line coding
     std::mutex mutex_;  // Guards the fields below
     LineCoding coding_;   // Current
+    std::vector<Note> notes_;
+    // Ring of gaps_size_ pauses: gaps_count_ of them from gaps_head_ on
+    Gap* gaps_ = nullptr;
+    size_t gaps_size_ = 0;
+    size_t gaps_head_ = 0;
+    size_t gaps_count_ = 0;
+    uint32_t break_ms_ = kDefaultBreakMs;
     // Set by SetLineCoding, applied by the bridge task
     LineCoding pending_coding_;
     bool coding_pending_ = false;

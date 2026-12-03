@@ -4,6 +4,7 @@
 #include <esp_random.h>
 
 #include <algorithm>
+#include <cctype>
 
 bool TextRing::Init(size_t psram_size, size_t internal_size) {
     if (buffer_ != nullptr) {
@@ -43,8 +44,30 @@ uint64_t TextRing::GetPosition() {
     return total;
 }
 
-TextRing::ReadResult TextRing::Read(uint64_t since) {
-    ReadResult result = {{}, since, false};
+// "\033[0;32m" style color code at text[i] (ESC): its length; 0 if it is
+// not one; -1 if text ends before the code does (the rest may follow)
+static int ColorCodeLength(const std::string& text, size_t i) {
+    static constexpr size_t kMaxLength = 16;
+    size_t j = i + 1;
+    if (j == text.size()) {
+        return -1;
+    }
+    if (text[j] != '[') {
+        return 0;
+    }
+    for (j++; j < text.size() && j - i < kMaxLength; j++) {
+        if (text[j] == 'm') {
+            return j + 1 - i;
+        }
+        if (!isdigit((unsigned char)text[j]) && text[j] != ';') {
+            return 0;
+        }
+    }
+    return j == text.size() && j - i < kMaxLength ? -1 : 0;
+}
+
+TextRing::ReadResult TextRing::Read(uint64_t since, bool raw_bytes) {
+    ReadResult result = {{}, since, since, false};
     taskENTER_CRITICAL(&lock_);
     bool ready = buffer_ != nullptr;
     uint64_t total = total_;
@@ -80,22 +103,38 @@ TextRing::ReadResult TextRing::Read(uint64_t since) {
         start = now_oldest;
         result.reset = true;
     }
+    if (raw_bytes) {
+        result.start = start;
+        result.text = std::move(raw);
+        return result;
+    }
     if (result.reset && start > 0) {
         // The first line was partly overwritten
         size_t newline = raw.find('\n');
-        raw.erase(0, newline == std::string::npos ? raw.size() : newline + 1);
+        size_t cut = newline == std::string::npos ? raw.size() : newline + 1;
+        raw.erase(0, cut);
+        start += cut;
     }
+    result.start = start;
 
-    // Strip "\033[0;32m" style color codes
+    // Strip "\033[0;32m" style color codes. Only whole ones: a stray ESC
+    // (noise, binary data) must not take the text after it along.
     result.text.reserve(raw.size());
     for (size_t i = 0; i < raw.size(); i++) {
-        if (raw[i] == '\033') {
-            while (i < raw.size() && raw[i] != 'm') {
-                i++;
-            }
+        if (raw[i] != '\033') {
+            result.text += raw[i];
             continue;
         }
-        result.text += raw[i];
+        int length = ColorCodeLength(raw, i);
+        if (length < 0) {
+            // Cut off at the end: the next read returns it whole
+            result.next = start + i;
+            break;
+        }
+        if (length > 0) {
+            i += length - 1;
+        }
+        // Else the ESC alone is dropped
     }
     return result;
 }

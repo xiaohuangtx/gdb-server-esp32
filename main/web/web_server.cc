@@ -425,6 +425,7 @@ static void AddTargetStatus(cJSON* json) {
     char parity[2] = {uart.parity, '\0'};
     cJSON_AddStringToObject(uart_json, "parity", parity);
     cJSON_AddNumberToObject(uart_json, "stop_bits", uart.stop_bits / 10.0);
+    cJSON_AddNumberToObject(uart_json, "break_ms", UartBridge::GetInstance().GetBreakMs());
 #if CONFIG_USB_SERIAL_ENABLE
     cJSON_AddBoolToObject(uart_json, "usb", true);
 #else
@@ -489,18 +490,23 @@ esp_err_t WebServer::HandleStatus(httpd_req_t* req) {
     return SendJson(req, json);
 }
 
-// Text output read piece by piece, see TextRing. The page passes
-// ?boot=<X-Log-Boot>&since=<X-Log-Next> from the previous response.
-static esp_err_t SendTextRing(httpd_req_t* req, TextRing& ring) {
-    uint64_t since = 0;
+// Where the page's previous read of a TextRing ended: ?boot=<X-Log-Boot>&since=<X-Log-Next>
+// from the previous response; 0 (everything) without them or after a reboot
+static uint64_t GetSince(httpd_req_t* req, TextRing& ring) {
     char query[64];
     char value[24];
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
         httpd_query_key_value(query, "boot", value, sizeof(value)) == ESP_OK &&
         strtoul(value, nullptr, 10) == ring.GetBootId() &&
         httpd_query_key_value(query, "since", value, sizeof(value)) == ESP_OK) {
-        since = strtoull(value, nullptr, 10);
+        return strtoull(value, nullptr, 10);
     }
+    return 0;
+}
+
+// Text output read piece by piece, see TextRing and GetSince
+static esp_err_t SendTextRing(httpd_req_t* req, TextRing& ring) {
+    uint64_t since = GetSince(req, ring);
     auto result = ring.Read(since);
     // The header values must live until the response is sent
     std::string boot = std::to_string(ring.GetBootId());
@@ -531,13 +537,57 @@ esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
     return SendTextRing(req, rtt.GetLog());
 }
 
-// What the target sent on the bridged UART
+// What the target sent on the bridged UART, read piece by piece like
+// SendTextRing, for the page to show as text or hex. The body: exactly the
+// bytes, then X-Uart-Gaps pauses before data (UartBridge::GetGaps) of 8 bytes
+// each, little endian: u32 offset in the bytes, u32 ms the line was idle.
+// X-Log-Start: position of the first byte. X-Uart-Notes: where the line
+// coding changed, "<position> <baud> <format>" separated by ",", e.g.
+// "1024 115200 8N1,5000 9600 7E1".
 esp_err_t WebServer::HandleUart(httpd_req_t* req) {
     if (!Self(req)->CheckAuth(req)) {
         return ESP_OK;
     }
 #if CONFIG_UART_BRIDGE_ENABLE
-    return SendTextRing(req, UartBridge::GetInstance().GetLog());
+    auto& uart = UartBridge::GetInstance();
+    TextRing& ring = uart.GetLog();
+    uint64_t since = GetSince(req, ring);
+    auto result = ring.Read(since, true);
+    std::string notes;
+    for (const auto& note : uart.GetNotes()) {
+        if (note.position >= result.start) {
+            notes += (notes.empty() ? "" : ",") + std::to_string(note.position) + " " + note.text;
+        }
+    }
+    auto gaps = uart.GetGaps(result.start);
+    std::string& body = result.text;
+    size_t length = body.size();
+    body.reserve(length + gaps.size() * 8);
+    size_t gap_count = 0;
+    for (const auto& gap : gaps) {
+        if (gap.position >= result.start + length) {
+            break;  // Before data that came after the read
+        }
+        uint32_t entry[2] = {(uint32_t)(gap.position - result.start), gap.ms};
+        body.append(reinterpret_cast<const char*>(entry), sizeof(entry));
+        gap_count++;
+    }
+    // The header values must live until the response is sent
+    std::string boot = std::to_string(ring.GetBootId());
+    std::string next = std::to_string(result.next);
+    std::string start = std::to_string(result.start);
+    std::string count = std::to_string(gap_count);
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Log-Boot", boot.c_str());
+    httpd_resp_set_hdr(req, "X-Log-Next", next.c_str());
+    httpd_resp_set_hdr(req, "X-Log-Reset", since == 0 || result.reset ? "1" : "0");
+    httpd_resp_set_hdr(req, "X-Log-Start", start.c_str());
+    httpd_resp_set_hdr(req, "X-Uart-Gaps", count.c_str());
+    if (!notes.empty()) {
+        httpd_resp_set_hdr(req, "X-Uart-Notes", notes.c_str());
+    }
+    return httpd_resp_send(req, body.data(), body.size());
 #else
     return SendError(req, "404 Not Found", "固件没有启用串口透传");
 #endif
@@ -567,7 +617,7 @@ esp_err_t WebServer::HandleUartSend(httpd_req_t* req) {
                 break;
             }
         }
-        if (digits.size() % 2) {
+        if (error.empty() && digits.size() % 2) {
             error = "十六进制要成对，例如 05 10 或 0510";
         }
         data.resize(digits.size() / 2);
@@ -989,6 +1039,7 @@ esp_err_t WebServer::HandleGetConfig(httpd_req_t* req) {
     char parity[2] = {uart.parity, '\0'};
     cJSON_AddStringToObject(json, "uart_parity", parity);
     cJSON_AddNumberToObject(json, "uart_stop_bits", uart.stop_bits / 10.0);
+    cJSON_AddNumberToObject(json, "uart_break_ms", UartBridge::GetInstance().GetBreakMs());
 #endif
     cJSON_AddBoolToObject(json, "has_password", self->HasPassword());
     auto& app = Application::GetInstance();
@@ -999,9 +1050,10 @@ esp_err_t WebServer::HandleGetConfig(httpd_req_t* req) {
 
 // Every field is optional: {"swd_clock_khz", "rtt_search_start",
 // "rtt_search_size", "uart_baud", "uart_data_bits" (5-8), "uart_parity"
-// ("N", "O", "E"), "uart_stop_bits" (1, 1.5, 2), "password", "mdns_name"
-// (without ".local", empty for the default)}. UART fields left out keep their
-// current value; the UART settings and the mDNS name are stored.
+// ("N", "O", "E"), "uart_stop_bits" (1, 1.5, 2), "uart_break_ms" (the serial
+// page starts a new line after a pause this long, 0: never), "password",
+// "mdns_name" (without ".local", empty for the default)}. UART fields left out
+// keep their current value; the UART settings and the mDNS name are stored.
 esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
     auto* self = Self(req);
     if (!self->CheckAuth(req)) {
@@ -1020,6 +1072,7 @@ esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
     cJSON* uart_data_bits = cJSON_GetObjectItem(json, "uart_data_bits");
     cJSON* uart_parity = cJSON_GetObjectItem(json, "uart_parity");
     cJSON* uart_stop_bits = cJSON_GetObjectItem(json, "uart_stop_bits");
+    cJSON* uart_break_ms = cJSON_GetObjectItem(json, "uart_break_ms");
     cJSON* mdns_name = cJSON_GetObjectItem(json, "mdns_name");
     bool uart_set = uart_baud != nullptr || uart_data_bits != nullptr || uart_parity != nullptr || uart_stop_bits != nullptr;
 
@@ -1074,8 +1127,15 @@ esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
             stop_bits = (int)(v * 10 + 0.5);
         }
     }
+    if (uart_break_ms != nullptr &&
+        (!cJSON_IsNumber(uart_break_ms) || uart_break_ms->valuedouble != uart_break_ms->valueint ||
+         (uart_break_ms->valueint != 0 && (uart_break_ms->valueint < (int)UartBridge::kMinGapMs ||
+                                           uart_break_ms->valueint > (int)UartBridge::kMaxBreakMs)))) {
+        error = "超时换行必须是 0（不换行）或 " + std::to_string(UartBridge::kMinGapMs) + " 到 " +
+                std::to_string(UartBridge::kMaxBreakMs) + " 之间的整数（毫秒）";
+    }
 #else
-    if (uart_set) {
+    if (uart_set || uart_break_ms != nullptr) {
         error = "固件没有启用串口透传";
     }
 #endif
@@ -1109,6 +1169,9 @@ esp_err_t WebServer::HandleSetConfig(httpd_req_t* req) {
 #if CONFIG_UART_BRIDGE_ENABLE
     if (uart_set) {
         UartBridge::GetInstance().SetLineCoding(baud, data_bits, parity, stop_bits, true);
+    }
+    if (uart_break_ms != nullptr) {
+        UartBridge::GetInstance().SetBreakMs(uart_break_ms->valueint);
     }
 #endif
     if (password != nullptr) {

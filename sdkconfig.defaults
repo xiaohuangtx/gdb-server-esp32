@@ -27,3 +27,7 @@ CONFIG_LIBC_NEWLIB=y
 # client), RTT, UART bridge and elaphureLink (listen + client + a replacing
 # client each), provisioning DNS
 CONFIG_LWIP_MAX_SOCKETS=24
+
+# UART bridge: the RX interrupt also runs while the cache is off (NVS, OTA,
+# FLM writes), so that the hardware FIFO does not overflow meanwhile
+CONFIG_UART_ISR_IN_IRAM=y

@@ -24,12 +24,15 @@ public:
 
     struct ReadResult {
         std::string text;  // Oldest first, ANSI color codes removed
+        uint64_t start;    // Position of the first byte of text (raw_bytes)
         uint64_t next;     // Pass as "since" to get only what comes after
         bool reset;        // From the oldest line kept rather than from "since"
     };
     // Output written since position "since" (bytes written since Init). When
     // that part is gone or "since" is from another boot, everything kept.
-    ReadResult Read(uint64_t since);
+    // raw_bytes: exactly the bytes written, without removing color codes or a
+    // partly overwritten first line (binary data).
+    ReadResult Read(uint64_t since, bool raw_bytes = false);
     // Bytes written since Init: changes whenever there is new output
     uint64_t GetPosition();
     // Random per boot: positions from another boot mean nothing

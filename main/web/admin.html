@@ -43,6 +43,7 @@ button:disabled { opacity:.5; cursor:not-allowed; }
 .badge.red { background:#fff0f0; color:var(--danger); }
 .log { margin:0; max-height:420px; overflow:auto; padding:10px; background:#f6f7fa; border-radius:6px; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; word-break:break-all; user-select:text; }
 .log .E { color:var(--danger); } .log .W { color:#c76a00; } .log .I { color:#1a8a3a; } .log .D, .log .V { color:var(--muted); }
+.log.hex { white-space:pre; word-break:normal; } .log .note { color:var(--muted); }
 .empty { color:var(--muted); text-align:center; padding:32px 0; }
 .progress { height:8px; background:#eef0f4; border-radius:4px; overflow:hidden; margin-top:12px; display:none; }
 .progress div { height:100%; width:0; background:var(--primary); transition:width .2s; }
@@ -117,6 +118,13 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
 <section id="uart">
   <div class="card">
     <h2>串口输出 <span id="uartstate"></span><span class="spacer"></span>
+      <span style="font-size:13px;font-weight:normal;color:var(--muted)">超时换行</span>
+      <input type="number" id="ubreak" min="0" max="60000" step="10" style="width:84px;padding:6px 8px;font-weight:normal"
+        title="两次收到数据之间的间隔超过这么多毫秒，就另起一行显示（十六进制显示时另起一行，即按包显示）；0 为不换行">
+      <span style="font-size:13px;font-weight:normal;color:var(--muted)">ms</span>
+      <select id="uview" style="width:auto;padding:6px 8px" title="显示方式：二进制数据用十六进制查看，不会出现乱码">
+        <option value="text">文本</option><option value="hex">十六进制</option>
+      </select>
       <button id="uclear">清屏</button><button id="urefresh">刷新</button><button id="udownload">下载</button></h2>
     <pre class="log" id="uartlog"></pre>
     <div class="actions">
@@ -144,7 +152,7 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
       <button id="ubaudsave">应用并保存</button>
       <span class="msg" id="umsg"></span>
     </div>
-    <div class="hint" id="uarthint">目标串口收到的内容，没有客户端连接时也一直记录，保存在内存中，本设备重启后清空。这里的设置（波特率、数据位、校验、停止位）会保存，重启后仍然有效。通过 USB 串口连接时，电脑串口工具的设置也会生效但不保存，以最后一次设置为准。</div>
+    <div class="hint" id="uarthint">目标串口收到的内容，没有客户端连接时也一直记录，保存在内存中，本设备重启后清空。收到数据前线路空闲超过「超时换行」的时间就另起一行，适合不带换行的输出和二进制数据包（十六进制显示时每包一行）。这里的设置（波特率、数据位、校验、停止位）会保存，重启后仍然有效。通过 USB 串口连接时，电脑串口工具的设置也会生效但不保存，以最后一次设置为准。</div>
   </div>
 </section>
 
@@ -445,6 +453,10 @@ const loadStatus = single(async () => {
     if (!uartEdited && !UART_CONTROLS.includes(document.activeElement?.id)) {
       $('ubaud').value = u.baud; $('udata').value = u.data_bits; $('uparity').value = u.parity; $('ustop').value = u.stop_bits;
     }
+    if (document.activeElement?.id !== 'ubreak' && u.break_ms !== undefined) {
+      $('ubreak').value = u.break_ms;
+      uartLog.setBreak(u.break_ms);
+    }
   }
 
   const host = s.hostname, ip = s.wifi.ip;
@@ -689,7 +701,144 @@ const rttLog = logView('rttlog', '/api/rtt', 'rtt', '（暂无输出）');
 $('rrefresh').onclick = rttLog.load;
 $('rdownload').onclick = rttLog.download;
 $('rclear').onclick = rttLog.clear;
-const uartLog = logView('uartlog', '/api/uart', 'uart', '（暂无输出）');
+// The target's serial output: /api/uart returns exactly the bytes, shown as
+// text or as hex (binary data). Where the line coding changed comes
+// separately (X-Uart-Notes) and is marked in both views; so do the pauses on
+// the line (after the bytes, X-Uart-Gaps entries): one of breakMs or more
+// starts a new line.
+function uartView(id, url, file, empty) {
+  const el = $(id);
+  const KEEP = 65536;  // Bytes kept on the page
+  let boot = '', next = 0;
+  let data = new Uint8Array(0), base = 0;  // base: device position of data[0]
+  let notes = [];  // { pos, text }, ascending
+  let gaps = [];   // { pos, ms }: the line was idle ms before the byte at pos, ascending
+  let shown = false;
+  const v = { follow:true, mode:localStorage.getItem('uartView') === 'hex' ? 'hex' : 'text', breakMs:100 };
+  el.onscroll = () => { v.follow = el.scrollTop + el.clientHeight >= el.scrollHeight - 8; };
+  const html = t => t.replace(/[&<>]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;' })[c]);
+  const noteLine = n => `--- ${n.text} ---`;
+  // data split where the line coding changed (note) and after long pauses
+  // (brk): [{ note } | { brk:true } | { bytes, pos }]
+  const segments = () => {
+    const marks = notes.map(n => ({ pos:n.pos, note:n }));
+    if (v.breakMs > 0) {
+      for (const g of gaps) {
+        // Not at the very start, nor where a note starts a line anyway
+        if (g.ms >= v.breakMs && g.pos > base && !notes.some(n => n.pos === g.pos)) marks.push({ pos:g.pos, brk:true });
+      }
+    }
+    marks.sort((a, b) => a.pos - b.pos);
+    const out = []; let from = 0;
+    for (const m of marks) {
+      const at = Math.min(Math.max(m.pos - base, 0), data.length);
+      if (at > from) out.push({ bytes:data.subarray(from, at), pos:base + from });
+      out.push(m.note ? { note:m.note } : { brk:true }); from = at;
+    }
+    out.push({ bytes:data.subarray(from), pos:base + from });
+    return out.filter(s => s.note || s.brk || s.bytes.length);
+  };
+  // Text: UTF-8, "\033[0;32m" color codes removed, a stray ESC dropped alone
+  const decode = bytes => new TextDecoder().decode(bytes)
+    .replace(/\x1b\[[0-9;]{0,14}m/g, '').replace(/\x1b(\[[0-9;]{0,14})?$/, '').replace(/\x1b/g, '');
+  v.text = () => {
+    let t = '';
+    for (const s of segments()) {
+      if (s.note) t += (t && !t.endsWith('\n') ? '\n' : '') + noteLine(s.note) + '\n';
+      else if (s.brk) t += t && !t.endsWith('\n') ? '\n' : '';
+      else t += decode(s.bytes);
+    }
+    return t;
+  };
+  const renderText = () => v.text().split('\n').map(line => {
+    const m = /^([EWIDV]) \(\d+\)/.exec(line);
+    return m ? `<span class="${m[1]}">${html(line)}</span>` : /^--- .+ ---$/.test(line) ? `<span class="note">${html(line)}</span>` : html(line);
+  }).join('\n');
+  // Hex: 16 bytes a line, position, bytes, printable ASCII
+  const HEX = Array.from({ length:256 }, (_, i) => i.toString(16).padStart(2, '0'));
+  const renderHex = () => {
+    const lines = [];
+    for (const s of segments()) {
+      if (s.note) { lines.push(`<span class="note">${html(noteLine(s.note))}</span>`); continue; }
+      if (s.brk) continue;  // The next bytes start a row anyway
+      for (let i = 0; i < s.bytes.length; i += 16) {
+        const row = s.bytes.subarray(i, i + 16);
+        let hx = '', ascii = '';
+        for (let j = 0; j < 16; j++) {
+          hx += (j < row.length ? HEX[row[j]] : '  ') + (j === 7 ? '  ' : ' ');
+          if (j < row.length) ascii += row[j] >= 0x20 && row[j] < 0x7f ? String.fromCharCode(row[j]) : '.';
+        }
+        lines.push((s.pos + i).toString(16).padStart(8, '0') + '  ' + hx + ' ' + html(ascii));
+      }
+    }
+    return lines.join('\n');
+  };
+  v.render = () => {
+    el.classList.toggle('hex', v.mode === 'hex');
+    el.innerHTML = data.length || notes.length ? (v.mode === 'hex' ? renderHex() : renderText()) : empty;
+    if (v.follow) el.scrollTop = el.scrollHeight;
+    shown = true;
+  };
+  v.setMode = mode => { v.mode = mode; localStorage.setItem('uartView', mode); v.follow = true; v.render(); };
+  v.setBreak = ms => { if (ms !== v.breakMs) { v.breakMs = ms; if (shown) v.render(); } };
+  v.load = single(async () => {
+    let bytes, reset, start, got, pauses;
+    try {
+      const r = await fetch(`${url}?boot=${boot}&since=${next}`, { cache:'no-store' });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const body = await r.arrayBuffer();
+      const count = Number(r.headers.get('X-Uart-Gaps') || 0);
+      bytes = new Uint8Array(body, 0, body.byteLength - count * 8);
+      reset = r.headers.get('X-Log-Reset') === '1';
+      boot = r.headers.get('X-Log-Boot') || '';
+      next = Number(r.headers.get('X-Log-Next') || 0);
+      start = Number(r.headers.get('X-Log-Start') || next - bytes.length);
+      const table = new DataView(body, bytes.length);
+      pauses = Array.from({ length:count }, (_, i) => ({ pos:start + table.getUint32(i * 8, true), ms:table.getUint32(i * 8 + 4, true) }));
+      got = (r.headers.get('X-Uart-Notes') || '').split(',').filter(Boolean).map(t => {
+        const i = t.indexOf(' ');
+        return { pos:Number(t.slice(0, i)), text:t.slice(i + 1) };
+      });
+    } catch (e) {
+      if (!data.length) { el.textContent = '读取失败：' + e.message; shown = false; }
+      return;
+    }
+    const fresh = got.filter(n => !notes.some(o => o.pos === n.pos && o.text === n.text));
+    if (!reset && !bytes.length && !fresh.length && shown) return;  // Nothing new: keep the page (and any selection)
+    if (reset) {
+      data = bytes.slice(); base = start; notes = got; gaps = pauses;
+    } else {
+      const joined = new Uint8Array(data.length + bytes.length);
+      joined.set(data); joined.set(bytes, data.length);
+      data = joined; notes = notes.concat(fresh).sort((a, b) => a.pos - b.pos); gaps = gaps.concat(pauses);
+    }
+    if (data.length > KEEP) { base += data.length - KEEP; data = data.slice(data.length - KEEP); }
+    notes = notes.filter(n => n.pos >= base);
+    gaps = gaps.filter(g => g.pos >= base);
+    v.render();
+  });
+  // Text view: the text as shown; hex view: the bytes themselves (.bin)
+  v.download = () => {
+    const a = document.createElement('a');
+    const binary = v.mode === 'hex';
+    a.href = URL.createObjectURL(new Blob([binary ? data : v.text()], { type:binary ? 'application/octet-stream' : 'text/plain' }));
+    a.download = ($('devname').textContent || 'gdb-server') + '-' + file + (binary ? '.bin' : '.txt');
+    a.click(); URL.revokeObjectURL(a.href);
+  };
+  // Only on the page: the next load continues after what was there
+  v.clear = () => { base += data.length; data = new Uint8Array(0); notes = []; gaps = []; v.follow = true; v.render(); };
+  return v;
+}
+const uartLog = uartView('uartlog', '/api/uart', 'uart', '（暂无输出）');
+$('uview').value = uartLog.mode;
+$('uview').onchange = () => uartLog.setMode($('uview').value);
+$('ubreak').onchange = async () => {
+  const ms = Number($('ubreak').value);
+  if (!Number.isInteger(ms) || ms < 0 || (ms > 0 && ms < 10) || ms > 60000) return show('umsg', '超时换行请输入 0（不换行）或 10 到 60000 之间的毫秒数');
+  uartLog.setBreak(ms);
+  try { await postJson('/api/config', { uart_break_ms:ms }); show('umsg', ms ? `间隔超过 ${ms} ms 另起一行，已保存` : '已关闭超时换行', true); }
+  catch (e) { show('umsg', e.message); }
+};
 // Serial settings changed on the page and not applied yet: status updates leave them alone
 const UART_CONTROLS = ['ubaud', 'udata', 'uparity', 'ustop'];
 let uartEdited = false;

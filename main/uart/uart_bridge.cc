@@ -8,7 +8,9 @@
 
 #include <driver/gpio.h>
 #include <driver/uart.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <lwip/sockets.h>
@@ -25,13 +27,29 @@ static constexpr int kTaskPriority = 5;
 // Driver buffers. At 921600 baud (about 90 KB/s) the RX buffer holds some 90 ms.
 static constexpr int kRxBufferSize = 8192;
 static constexpr int kTxBufferSize = 2048;
+// The RX interrupt comes when the 128-byte hardware FIFO holds this many
+// bytes. The driver's default (120) leaves 8 bytes, 40 us at 2 Mbaud: Wi-Fi
+// interrupts delay the UART one more than that and the FIFO overflows (seen
+// from 460800 baud on). 32 leaves 1 ms at 921600, which in a loopback test
+// lost nothing; at 2 Mbaud and more a few bytes still go missing, the same
+// with 64 or with the interrupt on core 1.
+static constexpr int kRxFullThreshold = 32;
 // How often the UART is read while nothing arrives on the network
 static constexpr int kPollIntervalMs = 5;
-// A client that takes no data for this long is dropped, so the UART is not held up
-static constexpr int kSendTimeoutMs = 5000;
+// A client that takes no data for this long is dropped
+static constexpr int64_t kSendTimeoutUs = 5000 * 1000;
+// Data for the client that the network has not taken yet: with Wi-Fi pauses
+// of a few hundred ms at 921600 baud (90 KB/s), PSRAM when there is some
+static constexpr size_t kClientQueuePsramSize = 64 * 1024;
+static constexpr size_t kClientQueueInternalSize = 8 * 1024;
+static constexpr int64_t kDropLogIntervalUs = 5000 * 1000;
 // What the target sent, kept for the admin page
 static constexpr size_t kLogPsramSize = 32 * 1024;
 static constexpr size_t kLogInternalSize = 4 * 1024;
+// Pauses before data from the target, kept for the page: as many as there
+// can be in the log with packets of 8 bytes, fewer without PSRAM
+static constexpr size_t kGapsPsramCount = kLogPsramSize / 8;
+static constexpr size_t kGapsInternalCount = 128;
 
 static_assert(CONFIG_UART_BRIDGE_TX_GPIO != CONFIG_UART_BRIDGE_RX_GPIO, "UART bridge TX and RX on the same GPIO");
 static_assert(CONFIG_UART_BRIDGE_TX_GPIO != CONFIG_SWD_SWCLK_GPIO && CONFIG_UART_BRIDGE_TX_GPIO != CONFIG_SWD_SWDIO_GPIO &&
@@ -60,6 +78,12 @@ static uart_parity_t Parity(char parity) {
     return parity == 'O' ? UART_PARITY_ODD : parity == 'E' ? UART_PARITY_EVEN : UART_PARITY_DISABLE;
 }
 
+// Time of one character: start bit, data bits, parity, stop bits
+static int64_t CharNs(uint32_t baud, int data_bits, char parity, int stop_bits) {
+    int tenths = 10 * (1 + data_bits + (parity == 'N' ? 0 : 1)) + stop_bits;
+    return (int64_t)tenths * 100000000LL / baud;
+}
+
 static uart_stop_bits_t StopBits(int stop_bits) {
     return stop_bits == 15 ? UART_STOP_BITS_1_5 : stop_bits == 20 ? UART_STOP_BITS_2 : UART_STOP_BITS_1;
 }
@@ -83,7 +107,23 @@ void UartBridge::SetStatus(const LineCoding& coding) {
 
 void UartBridge::Start() {
     log_.Init(kLogPsramSize, kLogInternalSize);
+    queue_ = static_cast<uint8_t*>(heap_caps_malloc(kClientQueuePsramSize, MALLOC_CAP_SPIRAM));
+    queue_size_ = kClientQueuePsramSize;
+    if (queue_ == nullptr) {
+        queue_ = static_cast<uint8_t*>(heap_caps_malloc(kClientQueueInternalSize, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        queue_size_ = queue_ != nullptr ? kClientQueueInternalSize : 0;
+        if (queue_ == nullptr) {
+            ESP_LOGE(TAG, "No memory for the client queue: the TCP client gets nothing");
+        }
+    }
+    gaps_ = static_cast<Gap*>(heap_caps_malloc(kGapsPsramCount * sizeof(Gap), MALLOC_CAP_SPIRAM));
+    gaps_size_ = kGapsPsramCount;
+    if (gaps_ == nullptr) {
+        gaps_ = static_cast<Gap*>(heap_caps_malloc(kGapsInternalCount * sizeof(Gap), MALLOC_CAP_INTERNAL));
+        gaps_size_ = gaps_ != nullptr ? kGapsInternalCount : 0;
+    }
     Settings settings("uart");
+    break_ms_ = std::min<uint32_t>(settings.GetInt("break_ms", kDefaultBreakMs), kMaxBreakMs);
     LineCoding coding = Normalize(settings.GetInt("baud", CONFIG_UART_BRIDGE_BAUD), settings.GetInt("data_bits", 8),
                                   (char)settings.GetInt("parity", 'N'), settings.GetInt("stop_bits", 10));
     uart_config_t config = {};
@@ -98,6 +138,9 @@ void UartBridge::Start() {
         err = uart_param_config(kPort, &config);
     }
     if (err == ESP_OK) {
+        err = uart_set_rx_full_threshold(kPort, kRxFullThreshold);
+    }
+    if (err == ESP_OK) {
         err = uart_set_pin(kPort, CONFIG_UART_BRIDGE_TX_GPIO, CONFIG_UART_BRIDGE_RX_GPIO, UART_PIN_NO_CHANGE,
                            UART_PIN_NO_CHANGE);
     }
@@ -108,6 +151,7 @@ void UartBridge::Start() {
     // Idle (high) while nothing is connected, instead of picking up noise
     gpio_pullup_en(static_cast<gpio_num_t>(CONFIG_UART_BRIDGE_RX_GPIO));
     std::string format = FormatText(coding.data_bits, coding.parity, coding.stop_bits);
+    char_ns_ = CharNs(coding.baud, coding.data_bits, coding.parity, coding.stop_bits);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         coding_ = coding;
@@ -184,16 +228,71 @@ void UartBridge::ApplyLineCoding() {
     uart_set_word_length(kPort, WordLength(coding.data_bits));
     uart_set_parity(kPort, Parity(coding.parity));
     uart_set_stop_bits(kPort, StopBits(coding.stop_bits));
+    char_ns_ = CharNs(coding.baud, coding.data_bits, coding.parity, coding.stop_bits);
     std::string format = FormatText(coding.data_bits, coding.parity, coding.stop_bits);
     ESP_LOGI(TAG, "%lu baud %s", (unsigned long)coding.baud, format.c_str());
-    // Marks where output with the new settings starts on the page
-    char note[48];
-    int n = snprintf(note, sizeof(note), "%s--- %lu %s ---\n", log_line_start_ ? "" : "\n",
-                     (unsigned long)coding.baud, format.c_str());
-    Log(note, n);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        coding_ = coding;
+        SetStatus(coding);
+        // Where output with the new settings starts, for the page. Not in
+        // log_ itself: that holds exactly the bytes from the target.
+        notes_.push_back({log_.GetPosition(), std::to_string(coding.baud) + " " + format});
+        if (notes_.size() > kMaxNotes) {
+            notes_.erase(notes_.begin());
+        }
+    }
+    if (output_callback_) {
+        output_callback_();
+    }
+}
+
+std::vector<UartBridge::Note> UartBridge::GetNotes() {
     std::lock_guard<std::mutex> lock(mutex_);
-    coding_ = coding;
-    SetStatus(coding);
+    return notes_;
+}
+
+void UartBridge::NoteGap(size_t length) {
+    int64_t now = esp_timer_get_time();
+    // Since the last data the line was busy with these bytes for a while:
+    // a steady stream comes in pieces, with no pause between them
+    int64_t idle_us = last_rx_us_ == 0 ? now : now - last_rx_us_ - (int64_t)length * char_ns_ / 1000;
+    last_rx_us_ = now;
+    if (idle_us < kMinGapMs * 1000LL || gaps_size_ == 0) {
+        return;
+    }
+    Gap gap = {log_.GetPosition(), (uint32_t)std::min<int64_t>(idle_us / 1000, UINT32_MAX)};
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (gaps_count_ == gaps_size_) {
+        gaps_head_ = (gaps_head_ + 1) % gaps_size_;
+        gaps_count_--;
+    }
+    gaps_[(gaps_head_ + gaps_count_) % gaps_size_] = gap;
+    gaps_count_++;
+}
+
+std::vector<UartBridge::Gap> UartBridge::GetGaps(uint64_t since) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<Gap> gaps;
+    for (size_t i = 0; i < gaps_count_; i++) {
+        const Gap& gap = gaps_[(gaps_head_ + i) % gaps_size_];
+        if (gap.position >= since) {
+            gaps.push_back(gap);
+        }
+    }
+    return gaps;
+}
+
+uint32_t UartBridge::GetBreakMs() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return break_ms_;
+}
+
+void UartBridge::SetBreakMs(uint32_t ms) {
+    ms = std::min(ms, kMaxBreakMs);
+    Settings("uart", true).SetInt("break_ms", ms);
+    std::lock_guard<std::mutex> lock(mutex_);
+    break_ms_ = ms;
 }
 
 void UartBridge::Forward(int& fd, const std::string& client, const uint8_t* data, size_t length) {
@@ -205,17 +304,56 @@ void UartBridge::Forward(int& fd, const std::string& client, const uint8_t* data
 #if CONFIG_USB_SERIAL_ENABLE
     UsbDap::SerialWrite(data, length);
 #endif
-    const uint8_t* p = data;
-    size_t left = fd >= 0 ? length : 0;
-    while (left > 0) {
-        int sent = send(fd, p, left, 0);
-        if (sent <= 0) {
-            ESP_LOGW(TAG, "Sending to %s failed, errno %d", client.c_str(), errno);
-            Disconnected(fd);
-            break;
+    if (fd >= 0) {
+        Queue(data, length);
+        Flush(fd, client);
+    }
+}
+
+void UartBridge::Queue(const uint8_t* data, size_t length) {
+    size_t room = queue_size_ - queue_length_;
+    size_t n = std::min(length, room);
+    for (size_t i = 0; i < n; i++) {
+        queue_[(queue_head_ + queue_length_ + i) % queue_size_] = data[i];
+    }
+    queue_length_ += n;
+    if (n < length) {
+        dropped_ += length - n;
+        int64_t now = esp_timer_get_time();
+        if (now - drop_logged_ >= kDropLogIntervalUs) {
+            ESP_LOGW(TAG, "Client too slow: %llu bytes dropped for it", (unsigned long long)dropped_);
+            dropped_ = 0;
+            drop_logged_ = now;
         }
-        p += sent;
-        left -= sent;
+    }
+}
+
+void UartBridge::Flush(int& fd, const std::string& client) {
+    while (fd >= 0 && queue_length_ > 0) {
+        size_t chunk = std::min(queue_length_, queue_size_ - queue_head_);
+        int sent = send(fd, queue_ + queue_head_, chunk, MSG_DONTWAIT);
+        if (sent > 0) {
+            queue_head_ = (queue_head_ + sent) % queue_size_;
+            queue_length_ -= sent;
+            stalled_since_ = 0;
+            continue;
+        }
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int64_t now = esp_timer_get_time();
+            if (stalled_since_ == 0) {
+                stalled_since_ = now;
+            } else if (now - stalled_since_ >= kSendTimeoutUs) {
+                ESP_LOGW(TAG, "%s took no data for %lld s, closing", client.c_str(),
+                         (long long)(kSendTimeoutUs / 1000000));
+                Disconnected(fd);
+            }
+            return;
+        }
+        ESP_LOGW(TAG, "Sending to %s failed, errno %d", client.c_str(), errno);
+        Disconnected(fd);
+    }
+    if (queue_length_ == 0) {
+        stalled_since_ = 0;
     }
 }
 
@@ -228,8 +366,6 @@ void UartBridge::Connected(int fd, const std::string& client) {
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
-    struct timeval timeout = {.tv_sec = kSendTimeoutMs / 1000, .tv_usec = 0};
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     ESP_LOGI(TAG, "Client connected from %s", client.c_str());
     std::lock_guard<std::mutex> lock(mutex_);
     status_.connected = true;
@@ -239,6 +375,10 @@ void UartBridge::Connected(int fd, const std::string& client) {
 void UartBridge::Disconnected(int& fd) {
     close(fd);
     fd = -1;
+    // What the old client did not take is not for the next one
+    queue_head_ = 0;
+    queue_length_ = 0;
+    stalled_since_ = 0;
     ESP_LOGI(TAG, "Client disconnected");
     std::lock_guard<std::mutex> lock(mutex_);
     status_.connected = false;
@@ -250,7 +390,6 @@ void UartBridge::Log(const char* data, size_t length) {
         return;
     }
     log_.Append(data, length);
-    log_line_start_ = data[length - 1] == '\n';
     if (output_callback_) {
         output_callback_();
     }
@@ -285,15 +424,23 @@ void UartBridge::Run() {
             }
         }
 
-        // Data from the client, or a new client, or the next look at the UART
+        // Data from the client, or a new client, or room for queued data, or
+        // the next look at the UART
         fd_set fds;
+        fd_set write_fds;
         FD_ZERO(&fds);
+        FD_ZERO(&write_fds);
         FD_SET(listen_fd_, &fds);
         if (fd >= 0) {
             FD_SET(fd, &fds);
+            if (queue_length_ > 0) {
+                FD_SET(fd, &write_fds);
+            }
         }
         struct timeval tv = {.tv_sec = 0, .tv_usec = kPollIntervalMs * 1000};
-        int ready = select(std::max(fd, listen_fd_) + 1, &fds, nullptr, nullptr, &tv);
+        int ready = select(std::max(fd, listen_fd_) + 1, &fds, &write_fds, nullptr, &tv);
+        // Also notices a client that has taken nothing for too long
+        Flush(fd, client);
         if (ready > 0 && fd >= 0 && FD_ISSET(fd, &fds)) {
             int n = recv(fd, buffer, sizeof(buffer), 0);
             if (n <= 0) {
@@ -331,10 +478,17 @@ void UartBridge::Run() {
 #endif
 
         // From the target
+        bool first = true;
         while (true) {
             size_t available = 0;
             if (uart_get_buffered_data_len(kPort, &available) != ESP_OK || available == 0) {
                 break;
+            }
+            if (first) {
+                // All that waits, also what the next reads take: the task
+                // may have been held up (writing to a slow UART) meanwhile
+                NoteGap(available);
+                first = false;
             }
             int n = uart_read_bytes(kPort, buffer, std::min(available, sizeof(buffer)), 0);
             if (n <= 0) {
