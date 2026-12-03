@@ -1,6 +1,7 @@
 #include "web_server.h"
 #include "application.h"
 #include "probe.h"
+#include "fault_analyzer.h"
 #include "flm_store.h"
 #include "flm_flash.h"
 #include "flash_programmer.h"
@@ -159,6 +160,8 @@ void WebServer::Start() {
         {"/api/config", HTTP_POST, HandleSetConfig, this},
         {"/api/target/connect", HTTP_POST, HandleTargetConnect, this},
         {"/api/target/reset", HTTP_POST, HandleTargetReset, this},
+        {"/api/fault", HTTP_GET, HandleGetFault, this},
+        {"/api/fault", HTTP_POST, HandleAnalyzeFault, this},
         {"/api/ota", HTTP_POST, HandleOta, this},
         {"/api/reboot", HTTP_POST, HandleReboot, this},
         {"/api/wifi/config-mode", HTTP_POST, HandleWifiConfigMode, this},
@@ -347,6 +350,8 @@ static void AddTargetStatus(cJSON* json) {
     cJSON_AddNumberToObject(target_json, "flash_size", target.flash_size);
     cJSON_AddNumberToObject(target_json, "flm_id", target.flm_id);
     cJSON_AddStringToObject(target_json, "state", CoreStateName(target.state));
+    cJSON_AddNumberToObject(target_json, "fault", target.attached ? target.fault : 0);
+    cJSON_AddNumberToObject(target_json, "fault_seq", FaultAnalyzer::GetInstance().GetSequence());
     cJSON_AddNumberToObject(target_json, "rdp_level", target.attached ? target.rdp_level : -1);
     cJSON_AddStringToObject(target_json, "error", target.last_error.c_str());
     cJSON_AddBoolToObject(target_json, "external", target.external);
@@ -937,7 +942,8 @@ static size_t StatusFingerprint() {
     key += Application::GetInstance().GetMdnsHostname();
     double values[] = {
         (double)target.attached, (double)target.idcode, (double)target.state, (double)target.external,
-        (double)target.flm_id, (double)target.rdp_level,
+        (double)target.flm_id, (double)target.rdp_level, (double)target.fault,
+        (double)FaultAnalyzer::GetInstance().GetSequence(),
         (double)CmsisDap::Usb().IsConnected(), (double)CmsisDap::Network().IsConnected(),
 #if CONFIG_USB_DAP_ENABLE
         (double)UsbDap::IsMounted(),
@@ -1217,6 +1223,91 @@ esp_err_t WebServer::HandleTargetReset(httpd_req_t* req) {
         return SendError(req, "409 Conflict", status.last_error.empty() ? "复位失败" : status.last_error);
     }
     return SendOk(req);
+}
+
+static cJSON* FaultReportJson(const FaultReport& report) {
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddBoolToObject(json, "fault", report.fault);
+    cJSON_AddNumberToObject(json, "exception", report.exception);
+    cJSON_AddStringToObject(json, "exception_name", FaultAnalyzer::GetExceptionName(report.exception).c_str());
+    cJSON_AddBoolToObject(json, "lockup", report.lockup);
+    cJSON_AddBoolToObject(json, "at_entry", report.at_entry);
+    cJSON_AddStringToObject(json, "source", report.source.c_str());
+    cJSON_AddNumberToObject(json, "age", (double)((esp_timer_get_time() - report.time_us) / 1000000));
+    if (report.frame) {
+        static const char* const kNames[] = {"r0", "r1", "r2", "r3", "r12", "lr", "pc", "xpsr"};
+        cJSON* frame = cJSON_AddObjectToObject(json, "frame");
+        for (int i = 0; i < 8; i++) {
+            cJSON_AddNumberToObject(frame, kNames[i], report.stacked[i]);
+        }
+        cJSON_AddNumberToObject(frame, "sp", report.sp);
+        cJSON_AddBoolToObject(frame, "psp", report.psp);
+        cJSON_AddNumberToObject(frame, "exception", report.stacked[7] & 0x1FF);
+        cJSON_AddStringToObject(frame, "exception_name",
+                                FaultAnalyzer::GetExceptionName(report.stacked[7] & 0x1FF).c_str());
+    }
+    if (report.has_status) {
+        cJSON* status = cJSON_AddObjectToObject(json, "status");
+        cJSON_AddNumberToObject(status, "cfsr", report.cfsr);
+        cJSON_AddNumberToObject(status, "hfsr", report.hfsr);
+        cJSON_AddNumberToObject(status, "mmfar", report.mmfar);
+        cJSON_AddNumberToObject(status, "bfar", report.bfar);
+    }
+    cJSON_AddStringToObject(json, "instruction", report.instruction.c_str());
+    cJSON* findings = cJSON_AddArrayToObject(json, "findings");
+    for (const auto& finding : report.findings) {
+        cJSON* item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "code", FaultAnalyzer::GetFindingKey(finding.code));
+        if (finding.has_address) {
+            cJSON_AddNumberToObject(item, "address", finding.address);
+        }
+        cJSON_AddNumberToObject(item, "extra", finding.extra);
+        cJSON_AddItemToArray(findings, item);
+    }
+    return json;
+}
+
+// {"report": the last fault analyzed (by GDB or this page), or null}
+esp_err_t WebServer::HandleGetFault(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    FaultReport report;
+    cJSON* json = cJSON_CreateObject();
+    if (FaultAnalyzer::GetInstance().GetLast(&report)) {
+        cJSON_AddItemToObject(json, "report", FaultReportJson(report));
+    } else {
+        cJSON_AddNullToObject(json, "report");
+    }
+    return SendJson(req, json);
+}
+
+// Analyzes the target now: {"report": ...}. A core in a fault handler is
+// halted for it and resumed after.
+esp_err_t WebServer::HandleAnalyzeFault(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    if (!HasContentType(req, "application/json")) {
+        return SendError(req, "400 Bad Request", "Content-Type 必须为 application/json");
+    }
+    auto& probe = Probe::GetInstance();
+    FaultReport report;
+    {
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        if (!probe.Attach()) {
+            auto status = probe.GetStatus();
+            return SendError(req, "409 Conflict", status.last_error.empty() ? "目标未连接" : status.last_error);
+        }
+        if (!FaultAnalyzer::GetInstance().AnalyzeNow("web", &report)) {
+            probe.OnError();
+            return SendError(req, "409 Conflict", "读取目标失败");
+        }
+    }
+    Self(req)->CheckSoon();
+    cJSON* json = cJSON_CreateObject();
+    cJSON_AddItemToObject(json, "report", FaultReportJson(report));
+    return SendJson(req, json);
 }
 
 esp_err_t WebServer::HandleReboot(httpd_req_t* req) {

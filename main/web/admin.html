@@ -73,6 +73,10 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
 .usage { margin:0; padding:10px; background:#f6f7fa; border-radius:6px; font:12px/1.7 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; word-break:break-all; user-select:text; }
 .state { display:inline-block; width:8px; height:8px; border-radius:50%; background:#c9cdd4; margin-right:6px; vertical-align:middle; }
 .state.on { background:var(--ok); } .state.warn { background:#ff9f0a; } .state.bad { background:var(--danger); }
+.fault h3 { display:flex; align-items:center; gap:8px; color:var(--danger); }
+.fault h3 button { margin-left:auto; padding:2px 10px; font-size:12px; font-weight:normal; }
+.fault ul { margin:0 0 12px; padding-left:20px; } .fault li { margin:4px 0; }
+.fault .usage { margin-top:12px; }
 </style>
 </head>
 <body>
@@ -93,9 +97,10 @@ code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-mono
 <section id="overview" class="active">
   <div class="card">
     <h2>调试目标 <span id="tstate"></span><span class="spacer"></span>
-      <button id="tconnect">重新连接</button><button id="treset">复位运行</button><button id="tresethalt">复位并暂停</button></h2>
+      <button id="tconnect">重新连接</button><button id="treset">复位运行</button><button id="tresethalt">复位并暂停</button><button id="tfault">故障分析</button></h2>
     <div class="grid" id="target"></div>
     <div class="actions" style="margin-top:8px"><span class="msg" id="tmsg"></span></div>
+    <div class="group fault" id="fault" style="display:none"></div>
   </div>
   <div class="card"><h2>GDB 与 RTT</h2><div class="grid" id="servers"></div></div>
   <div class="card">
@@ -401,6 +406,81 @@ const RESET = { power_on:'上电', software:'软件重启', panic:'崩溃', inte
   watchdog:'看门狗', brownout:'电压过低', deep_sleep:'深度睡眠唤醒', external:'外部复位', other:'其他' };
 function dot(cls, text) { return `<span class="state ${cls}"></span>${esc(text)}`; }
 
+const EXCEPTIONS = { 0:'线程模式', 1:'Reset', 2:'NMI', 3:'HardFault', 4:'MemManage', 5:'BusFault', 6:'UsageFault', 7:'SecureFault',
+  11:'SVCall', 12:'DebugMonitor', 14:'PendSV', 15:'SysTick' };
+function excName(n) { return n >= 16 ? 'IRQ ' + (n - 16) : EXCEPTIONS[n] || '异常 ' + n; }
+// The analysis findings (FaultAnalyzer), by code
+const FAULT_TEXT = {
+  lockup: () => '内核锁死（Lockup）：HardFault 或 NMI 处理函数里又出错，或者复位时向量表有问题',
+  iaccviol: () => 'MPU：从禁止执行或受保护的区域取指令',
+  daccviol: f => 'MPU：禁止访问' + (f.address !== undefined ? ' ' + hex(f.address) : ''),
+  munstkerr: () => '异常返回出栈时 MPU 错误',
+  mstkerr: () => '异常入栈时 MPU 错误（栈溢出？）',
+  mlsperr: () => '惰性保存 FPU 现场时 MPU 错误',
+  ibuserr: () => '取指令时总线错误',
+  preciserr: f => '数据访问总线错误' + (f.address !== undefined ? '，地址 ' + hex(f.address) : ''),
+  impreciserr: () => '数据访问总线错误（不精确）：压栈的 PC 已经越过了出错的写操作，出错的指令在它前面几条',
+  unstkerr: () => '异常返回出栈时总线错误',
+  stkerr: () => '异常入栈时总线错误（栈溢出？），压栈的寄存器不可信',
+  lsperr: () => '惰性保存 FPU 现场时总线错误',
+  undefinstr: () => '未定义指令',
+  invstate: () => '非法状态：在 Thumb 位为 0 的状态下执行了指令',
+  invpc: () => '异常返回时 EXC_RETURN 或 PC 非法（栈被破坏？）',
+  nocp: () => '协处理器没有使能（使用 FPU 前没有设置 CPACR？）',
+  stkof: () => '栈超出 MSPLIM / PSPLIM（栈溢出）',
+  unaligned: () => '非对齐访问',
+  divbyzero: () => '除以零',
+  vecttbl: () => '读取向量表时总线错误',
+  forced: () => '由其他故障升级为 HardFault：对应的故障处理函数没有使能，或者无法执行',
+  debugevt: () => '调试事件（没有调试器时执行了 BKPT？）',
+  null_call: () => '调用了空函数指针（跳转到地址 0）',
+  thumb_clear: f => `跳转到了偶数地址 ${hex(f.address)}（Thumb 位为 0）：函数指针错误，或者向量表里的地址最低位没有置 1`,
+  pc_xn: f => `PC ${hex(f.address)} 在不能执行代码的区域（外设 / 系统区）：跳转到了错误的地址`,
+  pc_no_memory: f => `PC ${hex(f.address)} 指向不存在的地址：跳转到了错误的地址（函数指针或栈被破坏？）`,
+  wrong_arch: f => `指令 ${hex(f.address)} 在这个内核上不存在：固件是按其他 Cortex-M 编译的？`,
+  udf: () => '执行了 UDF 指令（如 __builtin_trap()）',
+  unaligned_access: f => `非对齐访问：${f.extra} 字节访问 ${hex(f.address)}（Cortex-M0 / M0+ 不支持非对齐访问，检查指针强制转换和 packed 结构体）`,
+  no_memory_access: f => `访问的地址 ${hex(f.address)} 不存在（空指针或野指针？）`,
+  peripheral_access: f => `访问了外设区的 ${hex(f.address)}：保留地址，或者外设时钟没有打开`,
+  read_only_write: f => `写入 ${hex(f.address)}：这个地址能读，可能是只读区域（直接写了 Flash？）`,
+  frame_unreadable: f => `压栈的寄存器在 ${hex(f.address)}，读不到（栈溢出？）`,
+  frame_not_found: () => '找不到压栈的寄存器：处理函数已经改动了 LR 和栈',
+  not_at_entry: () => '处理函数已经执行了一段，寄存器可能已被改动，结论仅供参考。连接 GDB 时会在故障发生的那一刻暂停，结果最准',
+  bad_initial_sp: f => `向量表里的初始 SP 无效：${hex(f.address)}`,
+  bad_vector: f => `向量 ${f.extra}（${excName(f.extra)}）无效：${hex(f.address)}，应为奇数并指向代码`,
+  bad_vector_table: f => `向量表 ${hex(f.address)} 读不到`,
+  no_fault: () => '内核当前不在故障处理中',
+  stale_flags: () => '故障状态寄存器里有之前的故障留下的标志（处理函数已经返回）',
+};
+function ago(s) { return s < 60 ? s + ' 秒前' : s < 3600 ? Math.floor(s / 60) + ' 分钟前' : Math.floor(s / 3600) + ' 小时前'; }
+// Last fault report shown, by FaultAnalyzer's sequence number
+let faultSeq = 0;
+function renderFault(r) {
+  const box = $('fault');
+  if (!r) { box.style.display = 'none'; return; }
+  const title = r.fault ? excName(r.exception) + (r.lockup ? '，内核锁死' : '') : '没有故障';
+  const findings = r.findings.filter(f => f.code !== 'no_fault' || !r.fault)
+    .map(f => `<li>${esc((FAULT_TEXT[f.code] || (() => f.code))(f))}</li>`).join('');
+  let html = `<h3>${esc(title)}<span class="badge gray">${r.source === 'gdb' ? 'GDB 捕获' : '后台分析'}，${ago(r.age)}</span>` +
+    `<button id="faultclose">关闭</button></h3><ul>${findings}</ul>`;
+  const fr = r.frame, items = [];
+  if (fr) {
+    items.push(['出错位置 PC', hex(fr.pc)], ['LR（调用者）', hex(fr.lr)], [`SP（${fr.psp ? 'PSP' : 'MSP'}）`, hex(fr.sp)],
+      ['xPSR', hex(fr.xpsr)], ['出错时在', excName(fr.exception)]);
+    if (r.instruction) items.push(['出错的指令', r.instruction]);
+    items.push(['r0', hex(fr.r0)], ['r1', hex(fr.r1)], ['r2', hex(fr.r2)], ['r3', hex(fr.r3)], ['r12', hex(fr.r12)]);
+  }
+  if (r.status) items.push(['CFSR', hex(r.status.cfsr)], ['HFSR', hex(r.status.hfsr)], ['MMFAR', hex(r.status.mmfar)], ['BFAR', hex(r.status.bfar)]);
+  html += `<div class="grid">${kv(items)}</div>`;
+  if (fr) html += `<pre class="usage"># 查看出错的源码行（PC 和调用它的位置）\narm-none-eabi-addr2line -f -C -e firmware.elf ${hex(fr.pc)} ${hex(fr.lr)}</pre>`;
+  box.innerHTML = html;
+  box.style.display = '';
+  $('faultclose').onclick = () => { box.style.display = 'none'; };
+}
+async function loadFault() {
+  try { renderFault((await api('/api/fault')).report); } catch (e) {}
+}
+
 const loadStatus = single(async () => {
   try { status = await api('/api/status'); } catch (e) { return; }
   const s = status, t = s.target, g = s.gdb, r = s.rtt, u = s.uart;
@@ -408,7 +488,11 @@ const loadStatus = single(async () => {
   $('devname').textContent = s.device; document.title = s.device + ' 管理后台';
 
   if (t.attached) {
-    const [text, cls] = STATE[t.state] || STATE.unknown;
+    let [text, cls] = STATE[t.state] || STATE.unknown;
+    if (t.fault) {
+      text = t.state === 'halted' ? `已暂停在 ${excName(t.fault)}` : `卡在 ${excName(t.fault)} 中`;
+      cls = 'bad';
+    }
     $('tstate').innerHTML = `<span class="badge${cls === 'bad' ? ' red' : ''}">${dot(cls, text)}</span>`;
   } else if (t.external) {
     $('tstate').innerHTML = `<span class="badge">${esc(t.external_host)} 使用中</span>`;
@@ -422,6 +506,8 @@ const loadStatus = single(async () => {
   if (!t.attached && t.error) target.push(['状态', t.error]);
   $('target').innerHTML = kv(target);
   $('tconnect').textContent = t.attached ? '重新连接' : '连接';
+  // A new fault was analyzed (caught by GDB, or from this page)
+  if (t.fault_seq !== faultSeq) { faultSeq = t.fault_seq; loadFault(); }
 
   // Services switched off in the access settings
   const ac = s.access, on = key => ac.services[key] !== false, off = '已关闭（「设置」页访问控制）';
@@ -508,6 +594,16 @@ async function targetAction(path, body, button, done) {
 $('tconnect').onclick = () => targetAction('/api/target/connect', null, $('tconnect'), '已连接');
 $('treset').onclick = () => targetAction('/api/target/reset', { halt:false }, $('treset'), '已复位，目标运行中');
 $('tresethalt').onclick = () => targetAction('/api/target/reset', { halt:true }, $('tresethalt'), '已复位并暂停在复位向量');
+$('tfault').onclick = async () => {
+  const button = $('tfault');
+  button.disabled = true;
+  try {
+    const r = (await postJson('/api/fault')).report;
+    renderFault(r);
+    show('tmsg', r.fault ? '已分析，见下方' : '内核当前不在故障处理中', true);
+  } catch (e) { show('tmsg', e.message); }
+  button.disabled = false;
+};
 
 async function loadConfig() {
   let c;

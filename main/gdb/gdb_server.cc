@@ -1,5 +1,6 @@
 #include "gdb_server.h"
 #include "probe.h"
+#include "fault_analyzer.h"
 #include "rtt_server.h"
 #include "encoding.h"
 #include "settings.h"
@@ -43,6 +44,14 @@ static constexpr int kFpuRegisterCount = 40;
 
 static constexpr uint16_t kBkptInstruction = 0xBE00;
 
+static constexpr int kSigInt = 2;
+static constexpr int kSigTrap = 5;
+static constexpr int kSigSegv = 11;
+// DHCSR.S_LOCKUP
+static constexpr uint32_t kSLockup = 1 << 19;
+// Console output per "O" packet
+static constexpr size_t kOutputChunk = 512;
+
 static std::string Hex32(uint32_t value) {
     return HexEncode(reinterpret_cast<const uint8_t*>(&value), 4);
 }
@@ -67,7 +76,9 @@ static const char* ParseAddressLength(const char* p, uint32_t* addr, uint32_t* l
 }
 
 void GdbServer::Start() {
-    incremental_ = Settings("gdb").GetBool("incremental", true);
+    Settings settings("gdb");
+    incremental_ = settings.GetBool("incremental", true);
+    fault_catch_ = settings.GetBool("faultcatch", true);
     // Away from Wi-Fi (core 0) on dual-core chips: steadier SWD timing
     xTaskCreatePinnedToCore([](void* arg) {
         static_cast<GdbServer*>(arg)->Run();
@@ -196,6 +207,7 @@ void GdbServer::StartPrimary(Session& session) {
     primary_ = &session;
     running_ = false;
     interrupted_ = false;
+    in_fault_ = false;
     sw_breakpoints_.clear();
 
     // GDB reads the registers right after connecting: the core must be halted
@@ -208,6 +220,7 @@ void GdbServer::StartPrimary(Session& session) {
         }
         has_fpu_ = probe.GetCore().HasFpu();
     }
+    probe.SetFaultCatch(fault_catch_);
 }
 
 void GdbServer::EndPrimary() {
@@ -219,8 +232,9 @@ void GdbServer::EndPrimary() {
                 probe.GetDap().WriteMemory(addr, reinterpret_cast<const uint8_t*>(&original), 2);
             }
             FlashAbort();
-            probe.Detach();
         }
+        // Also turns fault catch off while not connected
+        probe.Detach();
     }
     flash_loader_.reset();
     sw_breakpoints_.clear();
@@ -325,7 +339,7 @@ bool GdbServer::ServeSession(Session& session, std::string& packet) {
                 }
                 running_ = false;
                 interrupted_ = true;
-                SendStopReply();
+                SendStopReply(true);
             }
             return true;
         case GdbConnection::Event::kPacket:
@@ -378,7 +392,10 @@ void GdbServer::Fail() {
 }
 
 void GdbServer::Output(const std::string& text) {
-    connection_->Send("O" + HexEncode(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
+    for (size_t pos = 0; pos < text.size(); pos += kOutputChunk) {
+        size_t length = std::min(kOutputChunk, text.size() - pos);
+        connection_->Send("O" + HexEncode(reinterpret_cast<const uint8_t*>(text.data() + pos), length));
+    }
 }
 
 bool GdbServer::HandlePacket(std::string& packet) {
@@ -839,7 +856,7 @@ void GdbServer::Continue(bool step, const char* address) {
             Fail();
             return;
         }
-        SendStopReply();
+        SendStopReply(true);
         return;
     }
     if (!core.Resume()) {
@@ -852,43 +869,79 @@ void GdbServer::Continue(bool step, const char* address) {
 bool GdbServer::PollTarget() {
     auto& probe = Probe::GetInstance();
     bool halted = false;
+    bool lockup = false;
     {
         std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
         // Lost targets are reconnected here, e.g. after a power cycle
         if (!probe.Attach()) {
             return false;
         }
-        if (!probe.GetCore().IsHalted(&halted)) {
+        auto& core = probe.GetCore();
+        if (!core.IsHalted(&halted)) {
             probe.OnError();
             return false;
+        }
+        // A locked up core runs no more: stop it for GDB
+        lockup = !halted && (core.GetLastDhcsr() & kSLockup);
+        if (lockup) {
+            if (!core.Halt()) {
+                probe.OnError();
+                return false;
+            }
+            halted = true;
         }
     }
     if (halted) {
         running_ = false;
-        SendStopReply();
+        SendStopReply(true, lockup);
     }
     return true;
 }
 
-std::string GdbServer::StopReply() {
-    int signal = interrupted_ ? 2 : 5;  // SIGINT / SIGTRAP
+bool GdbServer::ReportFault(bool caught, bool lockup) {
+    auto& probe = Probe::GetInstance();
+    uint32_t xpsr = 0;
+    if (!probe.GetCore().ReadRegister(kRegXpsr, &xpsr)) {
+        probe.OnError();
+        return false;
+    }
+    // Not again for every step through a fault handler
+    bool fault = lockup || FaultAnalyzer::IsFault(xpsr & 0x1FF);
+    bool report = fault && (caught || lockup || !in_fault_);
+    in_fault_ = fault;
+    if (!report) {
+        return false;
+    }
+    FaultReport fault_report;
+    fault_report.lockup = lockup;
+    if (!FaultAnalyzer::GetInstance().Analyze("gdb", &fault_report)) {
+        probe.OnError();
+        return false;
+    }
+    ESP_LOGW(TAG, "%s%s, faulting pc 0x%08lx", FaultAnalyzer::GetExceptionName(fault_report.exception).c_str(),
+             fault_report.lockup ? " (lockup)" : "", (unsigned long)fault_report.stacked[6]);
+    Output(FaultAnalyzer::Format(fault_report));
+    return true;
+}
+
+void GdbServer::SendStopReply(bool check_fault, bool lockup) {
+    int signal = interrupted_ ? kSigInt : kSigTrap;
     char reply[48];
     auto& probe = Probe::GetInstance();
     std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
     HaltReason reason;
-    if (probe.IsAttached() && probe.GetCore().GetHaltReason(&reason) && reason.watchpoint) {
+    bool known = probe.IsAttached() && probe.GetCore().GetHaltReason(&reason);
+    if (check_fault && probe.IsAttached() && ReportFault(known && reason.vector_catch, lockup)) {
+        snprintf(reply, sizeof(reply), "T%02x", kSigSegv);
+    } else if (known && reason.watchpoint) {
         const char* kind = reason.watch_type == WatchType::kWrite  ? "watch"
                            : reason.watch_type == WatchType::kRead ? "rwatch"
                                                                    : "awatch";
         snprintf(reply, sizeof(reply), "T%02x%s:%lx;", signal, kind, (unsigned long)reason.watch_address);
-        return reply;
+    } else {
+        snprintf(reply, sizeof(reply), "T%02x", signal);
     }
-    snprintf(reply, sizeof(reply), "T%02x", signal);
-    return reply;
-}
-
-void GdbServer::SendStopReply() {
-    connection_->Send(StopReply());
+    connection_->Send(reply);
 }
 
 std::string GdbServer::TargetXml() {
@@ -1103,7 +1156,9 @@ void GdbServer::HandleMonitor(const std::string& command) {
             "info                 Target information\n"
             "connect              Connect to the target again\n"
             "rtt [start size]     Show / set the RTT control block search range\n"
-            "incremental [on|off] Show / set whether \"load\" skips sectors that already hold the data\n");
+            "incremental [on|off] Show / set whether \"load\" skips sectors that already hold the data\n"
+            "fault                Why the core is in a fault handler (HardFault...)\n"
+            "faultcatch [on|off]  Show / set whether the core halts when a fault happens\n");
     } else if (command == "reset" || command == "reset run" || command == "reset halt" || command == "reset init") {
         bool halt = command == "reset halt" || command == "reset init";
         if (probe.Reset(halt)) {
@@ -1179,6 +1234,25 @@ void GdbServer::HandleMonitor(const std::string& command) {
         }
         Output(incremental_ ? "Incremental load: on, sectors that already hold the data are skipped\n"
                             : "Incremental load: off, every sector is erased and programmed\n");
+    } else if (command == "fault") {
+        FaultReport report;
+        if (!probe.Attach() || !FaultAnalyzer::GetInstance().AnalyzeNow("gdb", &report)) {
+            probe.OnError();
+            Output("Target not connected\n");
+        } else {
+            Output(FaultAnalyzer::Format(report));
+        }
+    } else if (command.rfind("faultcatch", 0) == 0) {
+        std::string value = command.size() > 11 ? command.substr(11) : "";
+        if (value == "on" || value == "off") {
+            fault_catch_ = value == "on";
+            Settings("gdb", true).SetBool("faultcatch", fault_catch_);
+            probe.SetFaultCatch(fault_catch_);
+        } else if (!value.empty()) {
+            Output("Usage: faultcatch [on|off]\n");
+        }
+        Output(fault_catch_ ? "Fault catch: on, the core halts when a fault happens (HardFault...)\n"
+                            : "Fault catch: off\n");
     } else {
         Output("Unknown command, see \"monitor help\"\n");
     }

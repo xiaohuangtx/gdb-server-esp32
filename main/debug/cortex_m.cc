@@ -31,6 +31,15 @@ static constexpr uint32_t kSHalt = 1 << 17;
 static constexpr uint32_t kRegWrite = 1 << 16;
 // DEMCR
 static constexpr uint32_t kVcCoreReset = 1 << 0;
+static constexpr uint32_t kVcMmErr = 1 << 4;
+static constexpr uint32_t kVcNoCpErr = 1 << 5;
+static constexpr uint32_t kVcChkErr = 1 << 6;
+static constexpr uint32_t kVcStatErr = 1 << 7;
+static constexpr uint32_t kVcBusErr = 1 << 8;
+static constexpr uint32_t kVcIntErr = 1 << 9;
+static constexpr uint32_t kVcHardErr = 1 << 10;
+static constexpr uint32_t kVcFaults =
+    kVcMmErr | kVcNoCpErr | kVcChkErr | kVcStatErr | kVcBusErr | kVcIntErr | kVcHardErr;
 static constexpr uint32_t kTrcEna = 1 << 24;
 // AIRCR
 static constexpr uint32_t kVectKey = 0x05FA0000;
@@ -86,6 +95,7 @@ bool CortexM::Attach() {
     uint32_t architecture = (cpuid_ >> 16) & 0xF;
     v8m_ = (partno & 0xFF0) == 0xD20;
     v6m_ = architecture == 0xC && !v8m_;  // M23 (v8-M baseline) reports 0xC too
+    mainline_ = !v6m_ && partno != 0xD20;
 
     // Keep the core as it is: writing C_DEBUGEN alone would release a halt
     if (!dap_.Read32(kDhcsr, &dhcsr_)) {
@@ -94,9 +104,15 @@ bool CortexM::Attach() {
     if (!(dhcsr_ & kCDebugEn) && !WriteDhcsr(0)) {
         return false;
     }
-    // TRCENA powers the DWT
+    // TRCENA powers the DWT. Fault catch as asked for: a target power cycle
+    // cleared it, and one left over from before (this device rebooted during
+    // a session) is cleared.
     uint32_t demcr = 0;
-    if (!dap_.Read32(kDemcr, &demcr) || !dap_.Write32(kDemcr, demcr | kTrcEna)) {
+    if (!dap_.Read32(kDemcr, &demcr)) {
+        return false;
+    }
+    demcr = (demcr & ~kVcFaults) | kTrcEna | (fault_catch_ ? FaultCatchMask() : 0);
+    if (!dap_.Write32(kDemcr, demcr)) {
         return false;
     }
 
@@ -150,12 +166,14 @@ bool CortexM::Attach() {
 }
 
 bool CortexM::Detach() {
+    // Off even if the target is gone: not set up again on reconnecting
+    fault_catch_ = false;
     if (!ClearAll()) {
         return false;
     }
     uint32_t demcr = 0;
     if (dap_.Read32(kDemcr, &demcr)) {
-        dap_.Write32(kDemcr, demcr & ~kVcCoreReset);
+        dap_.Write32(kDemcr, demcr & ~(kVcCoreReset | kVcFaults));
     }
     // Resume, then turn debug off: a BKPT left in the code would otherwise
     // halt the core with nobody attached
@@ -226,6 +244,24 @@ bool CortexM::SetResetVectorCatch(bool enabled) {
         return false;
     }
     demcr = enabled ? (demcr | kVcCoreReset) : (demcr & ~kVcCoreReset);
+    return dap_.Write32(kDemcr, demcr | kTrcEna);
+}
+
+uint32_t CortexM::FaultCatchMask() const {
+    // ARMv6-M and ARMv8-M baseline have HardFault only
+    return mainline_ ? kVcFaults : kVcHardErr;
+}
+
+bool CortexM::SetFaultCatch(bool enabled, bool write) {
+    fault_catch_ = enabled;
+    if (!write) {
+        return true;
+    }
+    uint32_t demcr = 0;
+    if (!dap_.Read32(kDemcr, &demcr)) {
+        return false;
+    }
+    demcr = (demcr & ~kVcFaults) | (fault_catch_ ? FaultCatchMask() : 0);
     return dap_.Write32(kDemcr, demcr | kTrcEna);
 }
 

@@ -36,6 +36,11 @@
  * that already hold the data (see FlashLoader, "monitor incremental"),
  * memory CRCs for "compare-sections" (qCRC), and monitor commands
  * ("monitor help").
+ *
+ * Faults: while a primary session is open the core halts on entry to the
+ * fault handlers ("monitor faultcatch", on by default). GDB is then told
+ * SIGSEGV, after FaultAnalyzer's report on its console; so is a core found
+ * in a fault handler or locked up.
  */
 class GdbServer {
 public:
@@ -98,8 +103,12 @@ private:
     std::string ReadWatchRegisters();
 
     void Continue(bool step, const char* address);
-    std::string StopReply();
-    void SendStopReply();
+    // check_fault: after the core ran, report a fault it stopped in.
+    // lockup: it was locked up before it was halted.
+    void SendStopReply(bool check_fault = false, bool lockup = false);
+    // Whether the halted core is in a fault newly (caught: halted by fault
+    // catch); if so prints FaultAnalyzer's report to GDB's console
+    bool ReportFault(bool caught, bool lockup);
     bool PollTarget();
 
     std::string TargetXml();
@@ -131,6 +140,7 @@ private:
     std::string registers_cache_;
     bool running_ = false;      // Resumed, waiting for a halt
     bool interrupted_ = false;  // Halted by Ctrl-C
+    bool in_fault_ = false;     // The last stop was in a fault handler
     bool has_fpu_ = false;      // As told to GDB in target.xml
     uint32_t access_generation_ = 0;  // AccessControl::GetGeneration() last checked
     // Software breakpoints: address -> original instruction
@@ -141,6 +151,8 @@ private:
     int64_t flash_start_us_ = 0;
     // Skip sectors that already hold the data (NVS "gdb" / "incremental")
     bool incremental_ = true;
+    // Halt on entry to the fault handlers (NVS "gdb" / "faultcatch")
+    bool fault_catch_ = true;
 
     std::mutex status_mutex_;
     Status status_;

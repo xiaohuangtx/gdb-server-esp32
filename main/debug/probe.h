@@ -54,8 +54,12 @@ public:
     // waiting for a board to be taken away. If not, the next Attach()
     // connects again from scratch.
     bool CheckPresent();
-    // Breakpoints off, core running, debug disabled. Stays connected.
+    // Breakpoints and fault catch off, core running, debug disabled. Stays
+    // connected.
     void Detach();
+    // Halt on entry to the fault handlers (CortexM::SetFaultCatch): now if
+    // connected, else when connecting
+    void SetFaultCatch(bool enabled);
     // halt: stop at the reset vector. Uses NRST when wired, else SYSRESETREQ.
     bool Reset(bool halt);
 
@@ -105,6 +109,7 @@ public:
         FlmRule chip = {};  // GetChip(), valid while attached
         int rdp_level = -1;  // Read protection of an STM32F0 / F1 / F3 (or compatible), -1 if not one
         CoreState state = CoreState::kUnknown;
+        int fault = 0;  // Active exception if a fault handler (HardFault...), else 0
         std::string last_error;
         bool external = false;      // In use by a CMSIS-DAP host
         std::string external_host;  // Its name

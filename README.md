@@ -9,6 +9,7 @@
 
 - SWD：GPIO 模拟时序，时钟可调（默认 2 MHz，ESP32-S3 实测最高约 4.3 MHz）；GPIO 驱动强度可调（默认偏弱，避免杜邦线上的振铃）；支持 JTAG→SWD 切换和 dormant 唤醒（SWJ-DP v2）；可选 NRST 硬件复位，没接时自动改用 SYSRESETREQ
 - 调试：所有 Cortex-M（M0 / M0+ / M3 / M4 / M7 / M23 / M33 / M55…）通用。支持暂停 / 继续 / 单步、寄存器（含 FPU 的 d0–d15、fpscr，以及 msp / psp / primask / basepri / faultmask / control）、内存读写、FPB 硬件断点、RAM 中的软件断点（BKPT）、DWT 观察点（watch / rwatch / awatch）
+- 故障分析：GDB 连接时目标一出 HardFault（M3 及以上还有 MemManage / BusFault / UsageFault）就暂停在出错的那一刻，GDB 控制台打印出错位置和原因，`bt` 直接回溯到出错的函数。M3 / M4 等解读 CFSR / HFSR / MMFAR / BFAR；没有这些寄存器的 M0 / M0+ 从压栈的寄存器和出错的指令推断（非对齐访问、访问不存在的地址、空函数指针等）。管理后台也能发现目标卡在故障里并分析，见[故障分析](#故障分析)
 - 烧录：GDB `load` 通过 `vFlash` 命令写入 Flash，写完逐块读回校验。默认**增量烧录**：每个扇区先和 Flash 里现有的内容比对，没变的扇区不擦不写，重复 `load` 同一个或只改了一点的固件快得多，见[增量烧录](#增量烧录)。支持 `qCRC`，`compare-sections` 由设备计算 CRC，不用把内容读回电脑。内置 **STM32F0 / F1 / F3** 的驱动（及兼容芯片，包括用 Cortex-M0+ 内核、自报 F0 型号的兼容 F072）；其他芯片在管理后台上传芯片 CMSIS-Pack 里的 **FLM 烧录算法**即可 `load`，见[上传 FLM 烧录算法](#上传-flm-烧录算法)。不用 GDB 时也可以在管理后台直接烧录 `.hex` / `.bin` 文件，见[在管理后台烧录 hex / bin](#在管理后台烧录-hex--bin)
 - RTT：TCP 端口 19021（和 J-Link 的 RTT telnet 端口相同）转发通道 0，双向收发。目标运行中也能用，可以和 GDB 同时使用；目标复位或换固件后自动重新查找控制块。管理后台「RTT」页也能直接查看输出
 - 串口透传：目标的串口通过 TCP 端口 19022 双向收发（相当于一个 Wi-Fi 串口线），波特率、数据位、校验、停止位可在管理后台设置；收到的内容一直缓存，管理后台「串口」页可以查看、发送文本或十六进制。有原生 USB 的芯片上，同一个串口也出现在 USB 上（USB 虚拟串口），可以和 USB CMSIS-DAP 同时使用
@@ -40,7 +41,8 @@ gdb-server-esp32/
     ├── debug/
     │   ├── swd.*          # SWD 线协议：GPIO 时序、请求 / 应答 / 数据、线复位、JTAG→SWD
     │   ├── dap.*          # ADIv5 调试端口：DP / AP 寄存器、上电、MEM-AP 内存读写（自增、1KB 边界、字节 / 半字）
-    │   ├── cortex_m.*     # Cortex-M 内核：DHCSR 运行控制、DCRSR 寄存器、FPB 断点、DWT 观察点
+    │   ├── cortex_m.*     # Cortex-M 内核：DHCSR 运行控制、DCRSR 寄存器、FPB 断点、DWT 观察点、故障捕获
+    │   ├── fault_analyzer.* # 故障分析：故障状态寄存器、压栈的寄存器、出错的指令、向量表
     │   ├── flash_driver.* # Flash 驱动接口（扇区布局、写入单位、擦除值）
     │   ├── stm32_protect.* # STM32F0 / F1 / F3 读保护：读取等级和唯一 ID、烧录前解除、烧录后开启
     │   ├── stm32_flash.*  # STM32F0 / F1 / F3 Flash 驱动（按 DBGMCU_IDCODE 识别型号和容量）
@@ -237,6 +239,8 @@ openocd -c "adapter driver cmsis-dap" -c "cmsis-dap backend elaphurelink" \
 | `monitor connect` | 重新连接目标（例如目标重新上电后） |
 | `monitor rtt [start size]` | 查看 / 设置 RTT 控制块搜索范围 |
 | `monitor incremental [on\|off]` | 查看 / 设置增量烧录（默认 on），保存到 NVS |
+| `monitor fault` | 分析目标为什么进了故障处理（HardFault 等），见[故障分析](#故障分析) |
+| `monitor faultcatch [on\|off]` | 查看 / 设置发生故障时是否暂停（默认 on），保存到 NVS |
 
 > `monitor reset` 后 GDB 不知道寄存器已经变了，显示的可能还是旧值；`continue` 一次或执行 `flushregs` 即可。
 
@@ -352,6 +356,36 @@ openocd -f interface/cmsis-dap.cfg -c "transport select swd" -c "set CPUTAPID 0x
 
 管理后台「烧录」页不使用增量烧录（量产时芯片一般是空的或者内容不同）。
 
+### 故障分析
+
+**GDB 连接时**，目标一发生故障就暂停：设备在 DEMCR 中打开向量捕获（M0 / M0+ / M23 只有 HardFault；M3 及以上还有 MemManage、BusFault、UsageFault 和异常进入 / 返回时的故障），内核在压完栈、还没执行故障处理函数第一条指令时停下，所有寄存器都还是出错时的值。GDB 收到 SIGSEGV，控制台先打印分析结果：
+
+```
+*** HardFault ***
+Faulting code (Thread, main stack):
+  pc 0x08005a3c  lr 0x08005a11  sp 0x20001f80  xpsr 0x01000000
+  r0 0x20000102  r1 0x00000007  r2 0x00000002  r3 0x00000003  r12 0x0000000c
+  instruction at pc: str r1, [r0, #4]
+Causes:
+  - Unaligned 4-byte access to 0x20000106
+"bt" shows the call stack of the faulting code
+```
+
+GDB 认得异常栈帧，`bt` 会经过 `<signal handler called>` 回溯到出错的函数。Cortex-Debug 里表现为停在异常上。之后 `continue` 会进入固件自己的故障处理函数。
+
+分析的内容：
+
+- **M3 / M4 / M7 / M33 等**：逐位解释 CFSR、HFSR（精确 / 不精确总线错误、MPU 违规、未定义指令、非法状态、除零、非对齐、栈溢出、升级为 HardFault 等），有效时给出 MMFAR / BFAR 里的出错地址
+- **M0 / M0+（没有这些寄存器）**：读出压栈的 PC 处的指令，用出错时的寄存器算出访问的地址，判断是非对齐访问、访问不存在的地址、外设区的保留地址，还是写 Flash；M3 的 Thumb-2 代码跑在 M0 上会提示指令不存在
+- **所有内核**：Thumb 位为 0（空函数指针、函数指针错误、向量表地址最低位没置 1）、PC 跑到不能执行或不存在的地址、栈帧读不到（栈溢出），以及向量表里的初始 SP 和相关异常的向量是否有效
+- **Lockup**（M0 在 HardFault 里再出错，或复位时向量表有问题）：GDB 运行中目标锁死时，设备把它停下并按 SIGSEGV 报告
+
+`monitor fault` 随时重新打印分析结果；不在故障处理中时说明这一点，M3 及以上还会列出之前的故障留下的 CFSR / HFSR 标志。少数固件会故意触发故障（例如 bootloader 访问可能不存在的地址来探测内存容量），这时用 `monitor faultcatch off` 关闭捕获。
+
+**不连 GDB 时**，管理后台每次刷新状态会读一次 ICSR（目标运行时也能读），目标卡在故障处理函数里时状态显示为红色的「卡在 HardFault 中」。点「故障分析」，设备暂停目标、分析、再让它继续（它本来就卡在处理函数里），结果显示在「调试目标」卡片下方，附带查看出错源码行的 `addr2line` 命令。GDB 捕获的故障也会显示在这里。
+
+不在故障发生的那一刻暂停时，处理函数可能已经执行了一段：设备会跳过处理函数开头的 push / sub sp 找到压栈的寄存器；r4–r11 可能已被改动，依赖它们的推断会跳过，结果里会注明。
+
 ## 常见问题
 
 - **`目标无响应`**：检查 GND 是否共地、SWDIO / SWCLK 是否接反、目标是否上电。导线较长或用杜邦线时，把 SWD 时钟调到 500 kHz 试试。
@@ -368,6 +402,7 @@ openocd -f interface/cmsis-dap.cfg -c "transport select swd" -c "set CPUTAPID 0x
 - 只支持 AP 0（单核 Cortex-M）；ADIv6、SWD multidrop（如 RP2040）、多核芯片暂不支持
 - ARMv8-M 的观察点只支持 1 / 2 / 4 字节
 - 不支持 semihosting
+- 故障分析：M3 / M4 等的 CFSR / HFSR 解读按 ARM 文档实现，还没有在实际芯片上验证。TrustZone（SecureFault、安全状态的栈帧）不分析
 - 串口透传：921600 及以下的波特率在 GPIO17 / 18 短接的环回测试中没有丢数据；2 Mbaud 偶尔丢几个字节（约十万分之一），3 Mbaud 约丢 2%，高速串口请先实测
 - 只在有 RTT 客户端连接或打开管理后台「RTT」页时才读取 RTT，其余时间目标的输出留在目标自己的缓冲区里（满了按目标的 RTT 模式丢弃或阻塞）
 - USB 是全速（12 Mbps）、64 字节包，单条命令往返约 0.2 ms；还没有实现 DAP_QueueCommands 和 SWO
@@ -384,4 +419,5 @@ ESP32-S3 + 兼容 STM32F072（Cortex-M0+，CPUID 0x410CC601，DPIDR 0x0BC11477�
 | USB CMSIS-DAP | pyOCD（halt / step / reset halt / 读写内存 / 整片读 85 KB/s）、OpenOCD（烧录 + 校验）；目标运行中各时钟下 2000 次读 0 错误 |
 | 互斥 | USB 主机使用期间 GDB 访问被拒绝、管理后台显示「USB CMSIS-DAP 正在使用」，USB 结束后 GDB、RTT 自动恢复 |
 | mDNS | 用主机名连接：解析约 5 ms，GDB 连接 < 1 s |
+| 故障分析 | 测试程序放在 SRAM 里运行（不动 Flash）。GDB 连接时：非对齐写、空函数指针、读不存在的地址（0x30000000）、Thumb-2 指令、`udf`、栈指针指到不存在的地址、任务栈（PSP）里出错、IRQ 0 里出错、中断向量最低位为 0，都停在出错的那一刻，原因判断正确，`bt` 能穿过异常帧回溯；故障处理函数里再出错导致的 Lockup 被发现并报告。不连 GDB 时：管理后台显示卡在 HardFault 中，分析结果和连 GDB 时相同；处理函数是 `-O0` 的 C 函数（先 push 了寄存器）时也能找到压栈帧。写已锁定的 Flash 在这颗芯片上不触发故障 |
 

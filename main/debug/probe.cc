@@ -3,6 +3,7 @@
 #include "stm32_protect.h"
 #include "flm_flash.h"
 #include "flm_store.h"
+#include "fault_analyzer.h"
 #include "settings.h"
 
 #include <esp_log.h>
@@ -22,6 +23,8 @@ static constexpr uint32_t kSHalt = 1 << 17;
 static constexpr uint32_t kSSleep = 1 << 18;
 static constexpr uint32_t kSLockup = 1 << 19;
 static constexpr uint32_t kSResetSt = 1 << 25;
+static constexpr uint32_t kIcsr = 0xE000ED04;
+static constexpr uint32_t kVectActive = 0x1FF;
 
 void Probe::Initialize() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -207,6 +210,7 @@ void Probe::OnError() {
     std::lock_guard<std::mutex> lock(status_mutex_);
     status_.attached = false;
     status_.state = CoreState::kUnknown;
+    status_.fault = 0;
     status_.last_error = "访问目标失败，下次访问时重新连接";
 }
 
@@ -225,7 +229,15 @@ bool Probe::CheckPresent() {
 }
 
 void Probe::Detach() {
-    if (attached_ && !core_.Detach()) {
+    if (!attached_) {
+        core_.SetFaultCatch(false, false);
+    } else if (!core_.Detach()) {
+        OnError();
+    }
+}
+
+void Probe::SetFaultCatch(bool enabled) {
+    if (!core_.SetFaultCatch(enabled, attached_)) {
         OnError();
     }
 }
@@ -327,8 +339,15 @@ Probe::Status Probe::GetStatus() {
                     : dhcsr & kSHalt ? CoreState::kHalted
                     : dhcsr & kSSleep ? CoreState::kSleeping
                                       : CoreState::kRunning;
+            // Readable while the core runs: e.g. stuck in a HardFault handler
+            uint32_t icsr = 0;
+            int fault = 0;
+            if (dap_.Read32(kIcsr, &icsr) && FaultAnalyzer::IsFault(icsr & kVectActive)) {
+                fault = icsr & kVectActive;
+            }
             std::lock_guard<std::mutex> status_lock(status_mutex_);
             status_.state = state;
+            status_.fault = fault;
         } else {
             OnError();
         }

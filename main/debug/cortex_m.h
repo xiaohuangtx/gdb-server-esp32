@@ -54,6 +54,9 @@ public:
     std::string GetName() const;
     bool IsV6m() const { return v6m_; }
     bool IsV8m() const { return v8m_; }
+    // ARMv7-M or ARMv8-M mainline: configurable faults (MemManage, BusFault,
+    // UsageFault) and their status registers (CFSR, MMFAR, BFAR)
+    bool IsMainline() const { return mainline_; }
     bool HasFpu() const { return has_fpu_; }
     int GetBreakpointCount() const { return num_breakpoints_; }
     int GetWatchpointCount() const { return num_watchpoints_; }
@@ -67,6 +70,13 @@ public:
     bool Step();
     // Halt at the reset vector on the next reset
     bool SetResetVectorCatch(bool enabled);
+    // Halt on entry to the fault handlers (vector catch: HardFault, and on
+    // mainline cores MemManage, BusFault, UsageFault and the faults on
+    // exception entry / return). Kept after a reconnection, Attach() sets it
+    // up again; Detach() turns it off. write: set it up now, else on the
+    // next Attach().
+    bool SetFaultCatch(bool enabled, bool write = true);
+    bool GetFaultCatch() const { return fault_catch_; }
     // Through AIRCR.SYSRESETREQ. Returns right away: the debug port may not
     // answer until the reset is over (Probe waits for it).
     void RequestReset();
@@ -107,12 +117,16 @@ private:
     bool WaitForHalt();
     bool WriteBreakpoint(int index);
     bool WriteWatchpoint(int index);
+    // DEMCR vector catch bits of SetFaultCatch() for this core
+    uint32_t FaultCatchMask() const;
 
     Dap& dap_;
     uint32_t cpuid_ = 0;
     uint32_t dhcsr_ = 0;
     bool v6m_ = false;
     bool v8m_ = false;
+    bool mainline_ = false;
+    bool fault_catch_ = false;
     bool has_fpu_ = false;
     int fpb_revision_ = 0;
     int num_breakpoints_ = 0;
