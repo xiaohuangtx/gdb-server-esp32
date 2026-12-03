@@ -44,6 +44,10 @@ public:
     TextRing& GetLog() { return log_; }
     // Called in the RTT task whenever GetLog() has new output. Set before Start().
     void SetOutputCallback(std::function<void()> callback) { output_callback_ = std::move(callback); }
+    // From the admin page: written to down buffer 0 like what a client sends.
+    // False with the reason when the control block is not found (yet), the
+    // target has no down buffer, or it does not read what is already queued.
+    bool Send(const uint8_t* data, size_t length, std::string& error);
 
     struct Status {
         bool active = false;     // The target is being polled (client or page)
@@ -113,6 +117,7 @@ private:
     uint32_t search_size_ = CONFIG_RTT_SEARCH_SIZE;
     bool search_changed_ = false;
     Status status_;
+    std::vector<uint8_t> page_pending_;  // From Send(), not moved to down_pending_ yet
 };
 
 #endif // RTT_SERVER_H

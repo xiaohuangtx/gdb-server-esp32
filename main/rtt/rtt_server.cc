@@ -71,6 +71,25 @@ void RttServer::Watch() {
     watch_until_us_ = esp_timer_get_time() + kWatchTimeoutUs;
 }
 
+bool RttServer::Send(const uint8_t* data, size_t length, std::string& error) {
+    Watch();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!status_.found) {
+        error = "还没找到目标的 RTT 控制块";
+        return false;
+    }
+    if (status_.down_size == 0) {
+        error = "目标没有 RTT 下行缓冲区";
+        return false;
+    }
+    if (page_pending_.size() + length > kMaxDownPending) {
+        error = "目标没有读取 RTT 下行缓冲区，待发送的数据已满";
+        return false;
+    }
+    page_pending_.insert(page_pending_.end(), data, data + length);
+    return true;
+}
+
 bool RttServer::IsWatched() const {
     return esp_timer_get_time() < watch_until_us_;
 }
@@ -136,6 +155,7 @@ void RttServer::Serve(int fd, std::string client) {
         status_ = Status();
         status_.active = true;
         search_changed_ = true;  // Start from the beginning
+        page_pending_.clear();
     }
     found_ = false;
     next_search_us_ = 0;
@@ -185,6 +205,15 @@ void RttServer::Serve(int fd, std::string client) {
                 client = new_client;
                 Connected(fd, client);
             }
+        }
+
+        // From the admin page, after what the client sent; the rest waits
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            size_t room = kMaxDownPending - std::min(kMaxDownPending, down_pending_.size());
+            size_t n = std::min(room, page_pending_.size());
+            down_pending_.insert(down_pending_.end(), page_pending_.begin(), page_pending_.begin() + n);
+            page_pending_.erase(page_pending_.begin(), page_pending_.begin() + n);
         }
 
         // After a change of the access settings

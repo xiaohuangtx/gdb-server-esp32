@@ -4,315 +4,721 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>gdb-server-esp32 管理后台</title>
+<script>(() => { const t = localStorage.getItem('theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; })();</script>
 <style>
-:root { --bg:#f4f5f7; --card:#fff; --text:#1f2329; --muted:#8a919f; --line:#e5e6eb; --primary:#3370ff; --danger:#f54a45; --ok:#34c724; }
+:root { --bg:#f4f5f7; --surface:#fff; --surface-2:#f8f9fb; --hover:#eff1f4; --border:#e5e7eb; --border-2:#d6dae1;
+  --text:#151820; --text-2:#4a5162; --muted:#868d9b; --accent:#3a5cff; --accent-2:#2c4ae6; --accent-weak:#edf0ff;
+  --ok:#15993f; --ok-weak:#e6f6ea; --warn:#c96f05; --warn-weak:#fdf2e1; --bad:#e0383e; --bad-weak:#fdeced; --info:#0b8ec9; --info-weak:#e5f4fb;
+  --shadow:0 1px 2px rgba(16,24,40,.04),0 1px 3px rgba(16,24,40,.05); --r:12px; --side:228px;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; color-scheme:light; }
+:root[data-theme=dark] { --bg:#0c0e12; --surface:#14171d; --surface-2:#191d24; --hover:#1f242c; --border:#252a33; --border-2:#333945;
+  --text:#e7e9ee; --text-2:#b2b8c4; --muted:#7f8796; --accent:#6d86ff; --accent-2:#8398ff; --accent-weak:rgba(109,134,255,.15);
+  --ok:#3fb950; --ok-weak:rgba(63,185,80,.14); --warn:#e3a008; --warn-weak:rgba(227,160,8,.14); --bad:#f2555a; --bad-weak:rgba(242,85,90,.14);
+  --info:#38bdf8; --info-weak:rgba(56,189,248,.14); --shadow:none; color-scheme:dark; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme=light]) { --bg:#0c0e12; --surface:#14171d; --surface-2:#191d24; --hover:#1f242c; --border:#252a33; --border-2:#333945;
+  --text:#e7e9ee; --text-2:#b2b8c4; --muted:#7f8796; --accent:#6d86ff; --accent-2:#8398ff; --accent-weak:rgba(109,134,255,.15);
+  --ok:#3fb950; --ok-weak:rgba(63,185,80,.14); --warn:#e3a008; --warn-weak:rgba(227,160,8,.14); --bad:#f2555a; --bad-weak:rgba(242,85,90,.14);
+  --info:#38bdf8; --info-weak:rgba(56,189,248,.14); --shadow:none; color-scheme:dark; } }
 * { box-sizing:border-box; }
-body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); }
-header { background:#1f2329; color:#fff; padding:12px 20px; display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
-header h1 { font-size:17px; margin:0; font-weight:600; }
-header .ver { color:#aab; font-size:12px; }
-nav { display:flex; gap:4px; background:var(--card); border-bottom:1px solid var(--line); padding:0 12px; overflow-x:auto; }
-nav a { padding:12px 14px; color:var(--muted); text-decoration:none; border-bottom:2px solid transparent; white-space:nowrap; cursor:pointer; }
-nav a.active { color:var(--primary); border-bottom-color:var(--primary); font-weight:600; }
-main { max-width:960px; margin:0 auto; padding:16px; }
-section { display:none; }
+body { margin:0; font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); -webkit-font-smoothing:antialiased; }
+.i { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; flex:none; }
+.mono { font-family:var(--mono); font-size:.93em; }
+code { background:var(--hover); padding:1px 6px; border-radius:5px; font:12.5px var(--mono); user-select:all; }
+
+/* Layout */
+.app { display:grid; grid-template-columns:var(--side) minmax(0,1fr); min-height:100vh; }
+.side { position:sticky; top:0; height:100vh; display:flex; flex-direction:column; background:var(--surface); border-right:1px solid var(--border); padding:16px 12px 12px; z-index:10; }
+.brand { display:flex; align-items:center; gap:10px; padding:2px 8px 14px; min-width:0; }
+.logo { width:34px; height:34px; border-radius:10px; background:linear-gradient(135deg,#3a5cff,#8b5cf6); color:#fff; display:grid; place-items:center; flex:none; }
+.logo .i { width:20px; height:20px; }
+.brand-t { min-width:0; }
+#devname { font-weight:650; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ver { font-size:12px; color:var(--muted); }
+nav { display:flex; flex-direction:column; gap:2px; flex:1; overflow:auto; }
+.nav-g { font-size:11.5px; font-weight:600; color:var(--muted); padding:14px 10px 6px; }
+nav a { display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:8px; color:var(--text-2); text-decoration:none; font-weight:500; }
+nav a:hover { background:var(--hover); color:var(--text); }
+nav a.active { background:var(--accent-weak); color:var(--accent); }
+.side-foot { display:flex; align-items:center; gap:8px; padding:12px 6px 0 10px; border-top:1px solid var(--border); margin-top:8px; }
+.live { flex:1; display:flex; align-items:center; gap:7px; font-size:12px; color:var(--muted); cursor:default; }
+.live::before { content:''; width:8px; height:8px; border-radius:50%; background:var(--muted); }
+.live.on::before { background:var(--ok); box-shadow:0 0 0 3px var(--ok-weak); }
+.icon-btn { width:32px; height:32px; display:grid; place-items:center; border:1px solid var(--border); border-radius:8px; background:var(--surface); color:var(--text-2); cursor:pointer; }
+.icon-btn:hover { background:var(--hover); color:var(--text); }
+main { padding:28px 32px 56px; min-width:0; }
+section { display:none; max-width:1180px; margin:0 auto; }
 section.active { display:block; }
-.card { background:var(--card); border-radius:8px; padding:16px 20px; margin-bottom:16px; box-shadow:0 1px 2px rgba(0,0,0,.04); }
-.card h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; gap:8px; }
-.card h2 .spacer { flex:1; }
-.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(200px,1fr)); gap:12px 24px; }
-.kv .k { color:var(--muted); font-size:12px; }
-.kv .v { font-size:15px; word-break:break-all; }
-.kv .v.bad { color:var(--danger); } .kv .v.good { color:#1a8a3a; }
-.group + .group { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
-.group h3 { margin:0 0 10px; font-size:13px; font-weight:600; color:var(--muted); }
-label { display:block; margin:12px 0 4px; color:var(--muted); font-size:13px; }
-input[type=text],input[type=password],input[type=number],input[type=url],textarea,select { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:6px; font-size:14px; font-family:inherit; background:#fff; }
-textarea { resize:vertical; font:13px/1.5 ui-monospace,Menlo,Consolas,monospace; }
-input:focus,textarea:focus,select:focus { outline:none; border-color:var(--primary); }
-.hint { color:var(--muted); font-size:12px; margin-top:4px; }
-button { padding:7px 16px; border-radius:6px; border:1px solid var(--line); background:#fff; cursor:pointer; font-size:14px; }
-button.primary { background:var(--primary); border-color:var(--primary); color:#fff; }
-button.danger { color:var(--danger); border-color:var(--danger); }
-button:disabled { opacity:.5; cursor:not-allowed; }
-.actions { margin-top:16px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-.msg { font-size:13px; }
-.msg.ok { color:var(--ok); } .msg.err { color:var(--danger); }
-.badge { display:inline-block; padding:0 8px; border-radius:10px; font-size:12px; background:#eef3ff; color:var(--primary); }
-.badge.gray { background:#f0f1f5; color:var(--muted); }
-.badge.red { background:#fff0f0; color:var(--danger); }
-.log { margin:0; max-height:420px; overflow:auto; padding:10px; background:#f6f7fa; border-radius:6px; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; word-break:break-all; user-select:text; }
-.log .E { color:var(--danger); } .log .W { color:#c76a00; } .log .I { color:#1a8a3a; } .log .D, .log .V { color:var(--muted); }
-.log.hex { white-space:pre; word-break:normal; } .log .note { color:var(--muted); }
-.empty { color:var(--muted); text-align:center; padding:32px 0; }
-.progress { height:8px; background:#eef0f4; border-radius:4px; overflow:hidden; margin-top:12px; display:none; }
-.progress div { height:100%; width:0; background:var(--primary); transition:width .2s; }
-.file { border:1px dashed var(--line); border-radius:8px; padding:20px; text-align:center; cursor:pointer; color:var(--muted); }
-.file:hover { border-color:var(--primary); }
-.file input { display:none; }
-.wifi { display:flex; align-items:center; gap:8px; flex-wrap:wrap; border-top:1px solid var(--line); padding:10px 0; }
-.wifi:first-of-type { border-top:none; }
-.wifi .name { font-weight:600; word-break:break-all; }
-.wifi .ops { margin-left:auto; display:flex; gap:8px; }
-.wifi .ops button { padding:4px 12px; font-size:13px; }
-.flm { border-top:1px solid var(--line); padding:10px 0; }
-.flm:first-of-type { border-top:none; }
-.flm .head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-.flm .name { font-weight:600; word-break:break-all; }
-.flm .ops { margin-left:auto; display:flex; gap:8px; }
-.flm .ops button { padding:4px 12px; font-size:13px; }
-.flm .hint { word-break:break-all; }
-.rule { display:flex; align-items:center; gap:8px; padding:6px 0; border-top:1px dashed var(--line); font-size:13px; word-break:break-all; }
-.rule:first-child { border-top:none; }
-.rule button { margin-left:auto; padding:2px 10px; font-size:12px; }
-.check { display:flex; align-items:center; gap:6px; margin-top:8px; color:var(--muted); font-size:13px; }
-header .live { margin-left:auto; color:#aab; font-size:12px; }
-header .live::before { content:''; display:inline-block; width:8px; height:8px; border-radius:50%; background:#667; margin-right:6px; }
-header .live.on::before { background:var(--ok); }
-code { background:#f0f1f5; padding:1px 6px; border-radius:4px; font:12px ui-monospace,Menlo,Consolas,monospace; user-select:all; }
-.usage { margin:0; padding:10px; background:#f6f7fa; border-radius:6px; font:12px/1.7 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; word-break:break-all; user-select:text; }
-.state { display:inline-block; width:8px; height:8px; border-radius:50%; background:#c9cdd4; margin-right:6px; vertical-align:middle; }
-.state.on { background:var(--ok); } .state.warn { background:#ff9f0a; } .state.bad { background:var(--danger); }
-.fault h3 { display:flex; align-items:center; gap:8px; color:var(--danger); }
-.fault h3 button { margin-left:auto; padding:2px 10px; font-size:12px; font-weight:normal; }
-.fault ul { margin:0 0 12px; padding-left:20px; } .fault li { margin:4px 0; }
-.fault .usage { margin-top:12px; }
+section > * + * { margin-top:16px; }
+.page-h { display:flex; align-items:flex-end; gap:12px 16px; flex-wrap:wrap; margin-bottom:22px; }
+.page-h h1 { margin:0; font-size:22px; font-weight:650; letter-spacing:-.01em; }
+.page-h p { margin:4px 0 0; color:var(--muted); }
+.page-a { margin-left:auto; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.grid2 { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+.cols { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(0,1fr); gap:16px; align-items:start; }
+.cols.eq { align-items:stretch; }
+.grid2 > .card, .card.fill, .cols.eq > .card { display:flex; flex-direction:column; }
+.grid2 > .card > .actions:last-child, .card.fill > .actions:last-child, .cols.eq > .card > .actions:last-child { margin-top:auto; padding-top:18px; }
+.card-foot { margin-top:auto !important; padding-top:14px; }
+.stack { display:flex; flex-direction:column; gap:16px; min-width:0; }
+.sec-t { font-size:13px; font-weight:600; color:var(--muted); margin:24px 0 -6px !important; }
+
+/* Cards */
+.card { background:var(--surface); border:1px solid var(--border); border-radius:var(--r); padding:20px; box-shadow:var(--shadow); min-width:0; }
+.card-h { display:flex; align-items:center; gap:8px 10px; flex-wrap:wrap; min-height:28px; margin-bottom:16px; }
+.card-h h2 { margin:0; font-size:15px; font-weight:600; }
+.card-h .sp { flex:1; }
+.card-d { margin:-10px 0 16px; color:var(--muted); font-size:13px; }
+.divider { border-top:1px solid var(--border); margin:20px 0; }
+.sub-t { font-size:13px; font-weight:600; color:var(--text-2); margin:0 0 10px; }
+
+/* Buttons */
+.btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; height:36px; padding:0 14px; border-radius:8px; border:1px solid var(--border-2);
+  background:var(--surface); color:var(--text); font:inherit; font-weight:500; cursor:pointer; white-space:nowrap; transition:background .15s,border-color .15s,color .15s; }
+.btn:hover { background:var(--hover); }
+.btn .i { width:16px; height:16px; }
+.btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+.btn.primary:hover { background:var(--accent-2); border-color:var(--accent-2); }
+.btn.danger { color:var(--bad); }
+.btn.danger:hover { background:var(--bad-weak); border-color:var(--bad); }
+.btn.ghost { border-color:transparent; background:transparent; color:var(--text-2); }
+.btn.ghost:hover { background:var(--hover); color:var(--text); }
+.btn.sm { height:28px; padding:0 10px; font-size:13px; border-radius:7px; }
+.btn.lg { height:44px; width:100%; font-size:15px; border-radius:10px; }
+.btn:disabled { opacity:.5; cursor:not-allowed; }
+.btn:disabled:hover { background:var(--surface); }
+.btn.primary:disabled:hover { background:var(--accent); }
+.btns { display:flex; gap:8px; flex-wrap:wrap; }
+
+/* Status */
+.pill { display:inline-flex; align-items:center; gap:6px; height:24px; padding:0 10px; border-radius:999px; font-size:12px; font-weight:500; background:var(--hover); color:var(--text-2); white-space:nowrap; }
+.pill > i { width:7px; height:7px; border-radius:50%; background:currentColor; }
+.pill.ok { background:var(--ok-weak); color:var(--ok); } .pill.warn { background:var(--warn-weak); color:var(--warn); }
+.pill.bad { background:var(--bad-weak); color:var(--bad); } .pill.info { background:var(--info-weak); color:var(--info); }
+.pill.accent { background:var(--accent-weak); color:var(--accent); }
+.badge { display:inline-flex; align-items:center; height:20px; padding:0 8px; border-radius:6px; font-size:12px; font-weight:500; background:var(--accent-weak); color:var(--accent); white-space:nowrap; }
+.badge.gray { background:var(--hover); color:var(--text-2); font-weight:400; } .badge.red { background:var(--bad-weak); color:var(--bad); } .badge.green { background:var(--ok-weak); color:var(--ok); }
+.chips .badge.gray { white-space:normal; height:auto; min-height:22px; padding:2px 8px; font-family:var(--mono); font-size:11.5px; }
+.dot { width:8px; height:8px; border-radius:50%; background:var(--muted); flex:none; }
+.dot.ok { background:var(--ok); } .dot.warn { background:var(--warn); } .dot.bad { background:var(--bad); } .dot.info { background:var(--info); }
+.msg { font-size:13px; color:var(--text-2); }
+.msg.ok { color:var(--ok); } .msg.err { color:var(--bad); }
+.msg:empty { display:none; }
+.msg.block { display:block; margin-top:14px; padding:10px 12px; border-radius:8px; background:var(--surface-2); border:1px solid var(--border); word-break:break-all; }
+.msg.block.ok { background:var(--ok-weak); border-color:transparent; } .msg.block.err { background:var(--bad-weak); border-color:transparent; }
+.msg.block:empty { display:none; }
+.callout { display:flex; gap:10px; align-items:flex-start; padding:10px 12px; border-radius:10px; background:var(--surface-2); border:1px solid var(--border); color:var(--text-2); font-size:13px; }
+.callout .i { width:16px; height:16px; margin-top:2px; color:var(--muted); }
+.callout.warn { background:var(--warn-weak); border-color:transparent; } .callout.warn .i { color:var(--warn); }
+.callout.ok { background:var(--ok-weak); border-color:transparent; } .callout.ok .i { color:var(--ok); }
+
+/* Forms */
+.field { margin-top:14px; }
+.field:first-child, .card-h + .field { margin-top:0; }
+.field > label:not(.chk), .lbl { display:block; font-size:13px; font-weight:500; color:var(--text-2); margin-bottom:6px; }
+input[type=text],input[type=password],input[type=number],textarea,select { width:100%; height:36px; padding:0 11px; border:1px solid var(--border-2);
+  border-radius:8px; background:var(--surface); color:var(--text); font:inherit; transition:border-color .15s,box-shadow .15s; }
+textarea { height:auto; padding:8px 11px; font:13px/1.6 var(--mono); resize:vertical; }
+select { appearance:none; -webkit-appearance:none; padding-right:30px; cursor:pointer; text-overflow:ellipsis;
+  background:var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23868d9b' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") no-repeat right 10px center; }
+input:focus,textarea:focus,select:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-weak); }
+input:disabled,select:disabled { opacity:.6; cursor:not-allowed; }
+input::placeholder,textarea::placeholder { color:var(--muted); opacity:.8; }
+.help { font-size:12.5px; color:var(--muted); margin-top:6px; }
+.actions { display:flex; align-items:center; gap:8px 10px; margin-top:18px; flex-wrap:wrap; }
+.row2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+.inline { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.form-row { display:grid; grid-template-columns:minmax(120px,1.4fr) repeat(3,minmax(90px,1fr)) auto; gap:12px; align-items:end; }
+.inline > input, .inline > select { width:auto; }
+input.sw { appearance:none; -webkit-appearance:none; width:34px; height:20px; border-radius:999px; background:var(--border-2); position:relative; cursor:pointer; flex:none; margin:1px 0 0; transition:background .15s; }
+input.sw::after { content:''; position:absolute; top:2px; left:2px; width:16px; height:16px; border-radius:50%; background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.25); transition:transform .15s; }
+input.sw:checked { background:var(--accent); }
+input.sw:checked::after { transform:translateX(14px); }
+input.sw:disabled { opacity:.4; cursor:not-allowed; }
+.opt { display:flex; gap:12px; align-items:flex-start; padding:12px 0; border-top:1px solid var(--border); cursor:pointer; }
+.opt:first-child, .sub-t + .opt { border-top:0; padding-top:4px; }
+.opt b { display:block; font-weight:500; }
+.opt span { display:block; font-size:12.5px; color:var(--muted); margin-top:1px; }
+.chk { display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; color:var(--text-2); }
+.toggles { display:flex; flex-wrap:wrap; gap:8px; }
+.toggles .chk { padding:7px 12px; border:1px solid var(--border); border-radius:8px; background:var(--surface-2); }
+.drop { display:flex; flex-direction:column; align-items:center; gap:6px; padding:26px 16px; border:1.5px dashed var(--border-2); border-radius:var(--r);
+  background:var(--surface-2); cursor:pointer; text-align:center; transition:border-color .15s,background .15s; }
+.drop:hover, .drop.over { border-color:var(--accent); background:var(--accent-weak); }
+.drop input { display:none; }
+.drop-ic { width:44px; height:44px; border-radius:12px; background:var(--accent-weak); color:var(--accent); display:grid; place-items:center; margin-bottom:4px; }
+.drop-ic .i { width:22px; height:22px; }
+.drop-t { font-weight:500; word-break:break-all; }
+.drop-s { font-size:12px; color:var(--muted); }
+.progress { height:6px; background:var(--hover); border-radius:99px; overflow:hidden; margin-top:14px; display:none; }
+.progress div { height:100%; width:0; background:linear-gradient(90deg,var(--accent),#8b5cf6); border-radius:inherit; transition:width .2s; }
+details.more { margin-top:14px; }
+details.more summary { cursor:pointer; color:var(--accent); font-size:13px; font-weight:500; list-style:none; }
+details.more summary::-webkit-details-marker { display:none; }
+details.more summary::before { content:'+ '; }
+details.more[open] summary::before { content:'− '; }
+details.more .box { margin-top:10px; padding:14px; border:1px solid var(--border); border-radius:10px; background:var(--surface-2); }
+
+/* Notes */
+details.notes { background:var(--surface); border:1px solid var(--border); border-radius:var(--r); padding:0 18px; box-shadow:var(--shadow); }
+details.notes summary { list-style:none; cursor:pointer; display:flex; align-items:center; gap:8px; padding:13px 0; color:var(--text-2); font-weight:500; font-size:13px; }
+details.notes summary::-webkit-details-marker { display:none; }
+details.notes summary .i { width:16px; height:16px; color:var(--muted); }
+details.notes summary::after { content:''; margin-left:auto; width:7px; height:7px; border-right:1.5px solid var(--muted); border-bottom:1.5px solid var(--muted); transform:rotate(45deg); transition:transform .15s; }
+details.notes[open] summary::after { transform:rotate(-135deg); }
+details.notes p { margin:0 0 12px; color:var(--text-2); font-size:13px; line-height:1.75; }
+details.notes p:last-child { margin-bottom:16px; }
+
+/* Overview */
+.hero-top { display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+.hero-ic { width:54px; height:54px; border-radius:14px; display:grid; place-items:center; background:var(--hover); color:var(--muted); flex:none; }
+.hero-ic .i { width:28px; height:28px; stroke-width:1.6; }
+.hero-ic.ok { background:var(--ok-weak); color:var(--ok); } .hero-ic.warn { background:var(--warn-weak); color:var(--warn); }
+.hero-ic.bad { background:var(--bad-weak); color:var(--bad); } .hero-ic.info { background:var(--info-weak); color:var(--info); }
+.hero-t { flex:1; min-width:220px; }
+.eyebrow { font-size:12px; color:var(--muted); }
+.hero-name { display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:20px; font-weight:650; margin:1px 0 2px; }
+.hero-sub { color:var(--text-2); font-size:13px; word-break:break-all; }
+.stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-top:18px; }
+.stats:empty { display:none; }
+.stat { padding:10px 14px; background:var(--surface-2); border:1px solid var(--border); border-radius:10px; min-width:0; }
+.stat .k { font-size:12px; color:var(--muted); }
+.stat .v { margin-top:2px; font-weight:500; overflow-wrap:anywhere; }
+.tmsg { margin-top:14px; }
+.tiles { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; }
+.tile { display:block; padding:16px 18px; background:var(--surface); border:1px solid var(--border); border-radius:var(--r); color:inherit; text-decoration:none; box-shadow:var(--shadow); transition:border-color .15s; min-width:0; }
+a.tile:hover { border-color:var(--accent); }
+.tile-h { display:flex; align-items:center; gap:9px; font-weight:600; }
+.tile-ic { width:30px; height:30px; border-radius:8px; display:grid; place-items:center; background:var(--hover); color:var(--text-2); }
+.tile-ic .i { width:16px; height:16px; }
+.tile-ic.ok { background:var(--ok-weak); color:var(--ok); } .tile-ic.warn { background:var(--warn-weak); color:var(--warn); }
+.tile-ic.bad { background:var(--bad-weak); color:var(--bad); } .tile-ic.info { background:var(--info-weak); color:var(--info); }
+.port { margin-left:auto; font:12px var(--mono); color:var(--muted); font-weight:400; }
+.tile-s { display:flex; align-items:center; gap:7px; margin-top:12px; font-weight:500; }
+.tile-d { margin-top:2px; color:var(--muted); font-size:12.5px; overflow-wrap:anywhere; }
+.seg { display:inline-flex; background:var(--hover); border-radius:8px; padding:3px; gap:2px; flex-wrap:wrap; }
+.seg button { border:0; background:transparent; padding:4px 12px; border-radius:6px; font:inherit; font-size:13px; color:var(--text-2); cursor:pointer; }
+.seg button.on { background:var(--surface); color:var(--text); box-shadow:0 1px 2px rgba(0,0,0,.1); font-weight:500; }
+.code { border:1px solid var(--border); border-radius:10px; overflow:hidden; background:var(--surface-2); }
+.code + .code { margin-top:10px; }
+.code-h { display:flex; align-items:center; gap:8px; padding:5px 6px 5px 12px; font-size:12px; color:var(--muted); border-bottom:1px solid var(--border); }
+.code-h span { flex:1; }
+.code pre { margin:0; padding:12px 14px; font:12.5px/1.75 var(--mono); white-space:pre-wrap; word-break:break-all; color:var(--text); user-select:text; }
+.copy.done { color:var(--ok); }
+.usage-foot { margin-top:12px; font-size:12.5px; color:var(--muted); }
+.dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:9px 16px; margin:0; font-size:13px; }
+.dl dt { color:var(--muted); }
+.dl dd { margin:0; text-align:right; font-weight:500; word-break:break-all; }
+.netw { display:flex; align-items:center; gap:12px; padding:12px 14px; margin-bottom:14px; border-radius:10px; background:var(--surface-2); border:1px solid var(--border); }
+.netw .n { font-weight:600; word-break:break-all; }
+.netw .s { font-size:12px; color:var(--muted); }
+.sig { display:inline-flex; align-items:flex-end; gap:2px; height:16px; flex:none; }
+.sig i { width:4px; border-radius:1px; background:var(--border-2); }
+.sig i:nth-child(1) { height:5px; } .sig i:nth-child(2) { height:8px; } .sig i:nth-child(3) { height:12px; } .sig i:nth-child(4) { height:16px; }
+.sig.b1 i:nth-child(-n+1) { background:var(--bad); } .sig.b2 i:nth-child(-n+2) { background:var(--warn); }
+.sig.b3 i:nth-child(-n+3), .sig.b4 i { background:var(--ok); }
+.meter { margin-top:16px; }
+.meter-h { display:flex; justify-content:space-between; gap:8px; font-size:13px; }
+.meter-h span:last-child { color:var(--muted); }
+.bar { height:6px; border-radius:99px; background:var(--hover); overflow:hidden; margin-top:6px; }
+.bar div { height:100%; background:var(--accent); border-radius:inherit; }
+.bar div.warn { background:var(--warn); } .bar div.bad { background:var(--bad); }
+.fault { margin-top:18px; padding:16px; border-radius:var(--r); background:var(--bad-weak); border:1px solid color-mix(in srgb,var(--bad) 30%,transparent); }
+.fault.none { background:var(--surface-2); border-color:var(--border); }
+.fault-h { display:flex; align-items:center; gap:12px; }
+.fault-h > .i { width:22px; height:22px; color:var(--bad); }
+.fault.none .fault-h > .i { color:var(--ok); }
+.fault-h > div { flex:1; }
+.fault-t { font-weight:650; font-size:15px; color:var(--bad); }
+.fault.none .fault-t { color:var(--text); }
+.fault-s { font-size:12px; color:var(--muted); }
+.fault ul { margin:12px 0 14px; padding-left:20px; }
+.fault li { margin:4px 0; }
+.regs { display:grid; grid-template-columns:repeat(auto-fill,minmax(140px,1fr)); gap:8px; }
+.reg { padding:6px 10px; background:var(--surface); border:1px solid var(--border); border-radius:8px; min-width:0; }
+.reg .k { font-size:11.5px; color:var(--muted); }
+.reg .v { font:13px var(--mono); word-break:break-all; }
+.reg.wide { grid-column:span 2; }
+.fault .code { margin-top:12px; background:var(--surface); }
+
+/* Terminal */
+.term { background:#0d1117; border:1px solid #20262f; border-radius:var(--r); overflow:hidden; box-shadow:var(--shadow); }
+.term-bar { display:flex; align-items:center; gap:8px; padding:8px 10px 8px 14px; background:#161b22; border-bottom:1px solid #20262f; color:#8b949e; flex-wrap:wrap; font-size:12.5px; }
+.term-t { display:flex; align-items:center; gap:8px; color:#c9d1d9; font-weight:500; font-size:13px; margin-right:auto; }
+.term-bar .sep { width:1px; height:18px; background:#30363d; margin:0 4px; }
+.tlbl { display:inline-flex; align-items:center; gap:6px; color:#8b949e; }
+.term-t .i { width:16px; height:16px; color:#8b949e; }
+.tbtn { display:inline-flex; align-items:center; gap:5px; height:28px; padding:0 10px; border-radius:6px; border:1px solid #30363d; background:#21262d; color:#c9d1d9; font:inherit; font-size:12.5px; cursor:pointer; white-space:nowrap; }
+.tbtn:hover { background:#30363d; }
+.tbtn .i { width:14px; height:14px; }
+.tbtn.primary { background:#2f6feb; border-color:#2f6feb; color:#fff; }
+.tbtn.primary:hover { background:#3b7af0; }
+.term .tin { width:auto; height:28px; padding:0 8px; border:1px solid #30363d; border-radius:6px; background-color:#0d1117; color:#c9d1d9; font-size:12.5px; box-shadow:none; }
+.term select.tin { padding-right:26px; }
+.term .tin:focus { border-color:#2f6feb; }
+.term .seg { background:#0d1117; border:1px solid #30363d; padding:2px; }
+.term .seg button { color:#8b949e; height:22px; padding:0 10px; font-size:12.5px; }
+.term .seg button.on { background:#30363d; color:#e6edf3; box-shadow:none; }
+.term .chk { color:#8b949e; font-size:12.5px; }
+.term input.sw { background:#30363d; }
+.term input.sw:checked { background:#2f6feb; }
+.log { margin:0; height:calc(100vh - 340px); min-height:300px; overflow:auto; padding:12px 16px; font:12.5px/1.6 var(--mono); color:#c9d1d9; white-space:pre-wrap; word-break:break-all; user-select:text; }
+#uartlog { height:calc(100vh - 430px); }
+#logs { height:calc(100vh - 360px); }
+.log .E { color:#ff7b72; } .log .W { color:#e3b341; } .log .I { color:#7ee787; } .log .D, .log .V, .log .note { color:#6e7681; }
+.log .hl { display:grid; grid-template-columns:max-content max-content minmax(0,1fr); column-gap:12px; margin:0 -16px; padding:0 16px; }
+.log .hl .ts, .log .hl .dir { color:#6e7681; user-select:none; }
+.log .hl.tx { background:rgba(56,139,253,.1); }
+.log .hl.tx .dir, .log .hl.tx > span:last-child { color:#79c0ff; }
+.log .hl > span:last-child { min-height:1.6em; word-break:normal; overflow-wrap:anywhere; }
+.log::-webkit-scrollbar { width:10px; height:10px; } .log::-webkit-scrollbar-thumb { background:#30363d; border-radius:5px; border:2px solid #0d1117; }
+.log::-webkit-scrollbar-corner { background:#0d1117; }
+.term-send { display:flex; gap:8px; padding:10px; border-top:1px solid #20262f; background:#161b22; flex-wrap:wrap; align-items:center; }
+.term-send .tin[type=text] { flex:1; min-width:200px; font-family:var(--mono); }
+.term-foot { padding:7px 14px; border-top:1px solid #20262f; background:#161b22; font-size:12.5px; }
+.term-foot:has(.msg:empty) { display:none; }
+.term .msg.ok { color:#7ee787; } .term .msg.err { color:#ff7b72; }
+
+/* Lists */
+.item { display:flex; gap:14px; padding:14px 0; border-top:1px solid var(--border); }
+.item:first-child { border-top:0; padding-top:2px; }
+.item:last-child { padding-bottom:2px; }
+.item-ic { width:38px; height:38px; border-radius:10px; background:var(--hover); color:var(--text-2); display:grid; place-items:center; flex:none; }
+.item-ic.on { background:var(--accent-weak); color:var(--accent); }
+.item-b { flex:1; min-width:0; }
+.item-t { display:flex; align-items:center; gap:6px 8px; flex-wrap:wrap; }
+.item-t .name { font-weight:600; word-break:break-all; margin-right:2px; }
+.item-m { margin-top:3px; color:var(--muted); font-size:12.5px; word-break:break-all; }
+.chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+.item-ops { display:flex; gap:6px; flex-wrap:wrap; margin-top:10px; }
+.item-r { display:flex; gap:6px; align-items:center; flex:none; }
+.empty { text-align:center; color:var(--muted); padding:32px 0; }
+.rule { display:flex; align-items:center; gap:8px; padding:7px 8px 7px 12px; border-radius:8px; background:var(--surface-2); border:1px solid var(--border); font-size:13px; word-break:break-all; }
+.rule + .rule { margin-top:6px; }
+.rule > span { flex:1; }
+.rule .btn { flex:none; }
+.none { font-size:13px; color:var(--muted); }
+
+@media (max-width: 1080px) { .cols { grid-template-columns:1fr; } .tiles { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media (max-width: 900px) {
+  .app { grid-template-columns:minmax(0,1fr); }
+  .side { height:auto; flex-direction:row; flex-wrap:wrap; align-items:center; padding:10px 12px 0; border-right:0; border-bottom:1px solid var(--border); }
+  .brand { flex:1; padding:0 4px 8px; }
+  .side-foot { border:0; margin:0; padding:0 4px 8px; order:2; }
+  .live { flex:none; }
+  nav { order:3; flex:0 0 100%; min-width:0; flex-direction:row; overflow-x:auto; gap:4px; padding-bottom:8px; }
+  .nav-g { display:none; }
+  nav a { white-space:nowrap; padding:6px 10px; }
+  nav a .i { display:none; }
+  main { padding:20px 14px 40px; }
+  .grid2, .row2, .tiles { grid-template-columns:1fr; }
+  .form-row { grid-template-columns:1fr 1fr; }
+  .form-row > :first-child { grid-column:1 / -1; }
+  .stats { grid-template-columns:repeat(auto-fill,minmax(140px,1fr)); }
+  .page-a { margin-left:0; }
+  .log, #uartlog, #logs { height:60vh; }
+}
 </style>
 </head>
 <body>
-<header><h1 id="devname">gdb-server-esp32</h1><span class="ver" id="hdrver"></span><span class="live" id="live"></span></header>
-<nav>
-  <a data-tab="overview" class="active">概览</a>
-  <a data-tab="rtt">RTT</a>
-  <a data-tab="uart" id="uarttab">串口</a>
-  <a data-tab="settings">设置</a>
-  <a data-tab="program">烧录</a>
-  <a data-tab="flm">Flash 算法</a>
-  <a data-tab="wifi">Wi-Fi</a>
-  <a data-tab="ota">固件升级</a>
-  <a data-tab="system">系统</a>
-</nav>
+<svg style="display:none" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-dash" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></symbol>
+  <symbol id="i-term" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9.5l2.5 2.5L7 14.5M12.5 15h4"/></symbol>
+  <symbol id="i-serial" viewBox="0 0 24 24"><path d="M9 2v4M15 2v4"/><rect x="6" y="6" width="12" height="8" rx="2"/><path d="M12 14v3a4 4 0 0 1-4 4H6"/></symbol>
+  <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2L4.5 13.5H11L10 22l8.5-11.5H12L13 2z"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 12.5l9 5 9-5"/><path d="M3 17l9 5 9-5"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></symbol>
+  <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2 8.8a15 15 0 0 1 20 0M5.2 12.3a10 10 0 0 1 13.6 0M8.6 15.8a5 5 0 0 1 6.8 0"/><path d="M12 19.5h.01" stroke-width="3"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V4M7.5 8.5L12 4l4.5 4.5"/><path d="M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+  <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9.5 2.5V6M14.5 2.5V6M9.5 18v3.5M14.5 18v3.5M2.5 9.5H6M2.5 14.5H6M18 9.5h3.5M18 14.5h3.5"/></symbol>
+  <symbol id="i-bug" viewBox="0 0 24 24"><rect x="7.5" y="7" width="9" height="13" rx="4.5"/><path d="M12 11v9M9 4l1.5 2.5M15 4l-1.5 2.5M3 13h4.5M16.5 13H21M4 7.5l3.5 2M20 7.5l-3.5 2M4 19l3.5-2M20 19l-3.5-2"/></symbol>
+  <symbol id="i-usb" viewBox="0 0 24 24"><circle cx="12" cy="19" r="2"/><path d="M12 17V3M9.5 5.5L12 3l2.5 2.5M12 14l-4.5-3V8.5M12 12l4.5-3V7"/><circle cx="7.5" cy="7.5" r="1.2"/><path d="M15.3 5.8h2.4v2.4h-2.4z"/></symbol>
+  <symbol id="i-radio" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6l8-3z"/><path d="M9 12l2 2 4-4"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11.5A8 8 0 0 0 5.3 7M4 4v4h4M4 12.5A8 8 0 0 0 18.7 17M20 20v-4h-4"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 20h14"/></symbol>
+  <symbol id="i-eraser" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M21 3L10 14M21 3l-6.5 18-4.5-7-7-4.5L21 3z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8M6.3 6.3a8 8 0 1 0 11.4 0"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6L6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4L6 18M18 6l1.4-1.4"/></symbol>
+  <symbol id="i-auto" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 4.2L2.6 18a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z"/><path d="M12 10v4M12 17.5h.01"/></symbol>
+  <symbol id="i-ok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5-12-7.5z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3.2-3.2a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3.2 3.2a4.5 4.5 0 0 0 6.4 6.4l1-1"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5h.01"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M14.5 8.5l2 2"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></symbol>
+</svg>
+
+<div class="app">
+<aside class="side">
+  <div class="brand">
+    <div class="logo"><svg class="i"><use href="#i-chip"/></svg></div>
+    <div class="brand-t"><div id="devname">gdb-server-esp32</div><div class="ver" id="hdrver"></div></div>
+  </div>
+  <nav>
+    <div class="nav-g">调试</div>
+    <a data-tab="overview" href="#/overview"><svg class="i"><use href="#i-dash"/></svg>概览</a>
+    <a data-tab="rtt" href="#/rtt"><svg class="i"><use href="#i-term"/></svg>RTT</a>
+    <a data-tab="uart" href="#/uart" id="uarttab"><svg class="i"><use href="#i-serial"/></svg>串口</a>
+    <a data-tab="program" href="#/program"><svg class="i"><use href="#i-zap"/></svg>烧录</a>
+    <a data-tab="flm" href="#/flm"><svg class="i"><use href="#i-layers"/></svg>Flash 算法</a>
+    <div class="nav-g">设备</div>
+    <a data-tab="settings" href="#/settings"><svg class="i"><use href="#i-sliders"/></svg>设置</a>
+    <a data-tab="wifi" href="#/wifi"><svg class="i"><use href="#i-wifi"/></svg>Wi-Fi</a>
+    <a data-tab="ota" href="#/ota"><svg class="i"><use href="#i-upload"/></svg>固件升级</a>
+    <a data-tab="system" href="#/system"><svg class="i"><use href="#i-activity"/></svg>系统</a>
+  </nav>
+  <div class="side-foot">
+    <span class="live" id="live"></span>
+    <button class="icon-btn" id="theme"></button>
+  </div>
+</aside>
+
 <main>
 
-<section id="overview" class="active">
+<section id="overview">
+  <div class="page-h"><div><h1>概览</h1><p>调试目标和各项服务的实时状态</p></div></div>
   <div class="card">
-    <h2>调试目标 <span id="tstate"></span><span class="spacer"></span>
-      <button id="tconnect">重新连接</button><button id="treset">复位运行</button><button id="tresethalt">复位并暂停</button><button id="tfault">故障分析</button></h2>
-    <div class="grid" id="target"></div>
-    <div class="actions" style="margin-top:8px"><span class="msg" id="tmsg"></span></div>
-    <div class="group fault" id="fault" style="display:none"></div>
+    <div class="hero-top">
+      <div class="hero-ic" id="ticon"><svg class="i"><use href="#i-chip"/></svg></div>
+      <div class="hero-t">
+        <div class="eyebrow">调试目标</div>
+        <div class="hero-name"><span id="tname">—</span><span id="tstate"></span></div>
+        <div class="hero-sub" id="tsub"></div>
+      </div>
+      <div class="btns">
+        <button class="btn" id="tconnect"></button>
+        <button class="btn" id="treset"><svg class="i"><use href="#i-play"/></svg>复位运行</button>
+        <button class="btn" id="tresethalt"><svg class="i"><use href="#i-pause"/></svg>复位并暂停</button>
+        <button class="btn" id="tfault"><svg class="i"><use href="#i-search"/></svg>故障分析</button>
+      </div>
+    </div>
+    <div class="stats" id="target"></div>
+    <div class="msg block tmsg" id="tmsg"></div>
+    <div class="fault" id="fault" style="display:none"></div>
   </div>
-  <div class="card"><h2>GDB 与 RTT</h2><div class="grid" id="servers"></div></div>
+  <div class="sec-t">服务</div>
+  <div class="tiles" id="servers"></div>
+  <div class="grid2">
+    <div class="card"><div class="card-h"><h2>网络与内存</h2></div><div id="net"></div></div>
+    <div class="card"><div class="card-h"><h2>设备</h2></div><dl class="dl" id="dev"></dl></div>
+  </div>
   <div class="card">
-    <h2>使用方法</h2>
-    <pre class="usage" id="usage"></pre>
+    <div class="card-h"><h2>快速上手</h2><span class="sp"></span><div class="seg" id="usagetabs"></div></div>
+    <div id="usage"></div>
   </div>
-  <div class="card"><h2>设备</h2><div class="grid" id="dev"></div></div>
-  <div class="card"><h2>网络与内存</h2><div class="grid" id="net"></div></div>
 </section>
 
 <section id="rtt">
-  <div class="card">
-    <h2>RTT 输出 <span id="rttstate"></span><span class="spacer"></span>
-      <button id="rclear">清屏</button><button id="rrefresh">刷新</button><button id="rdownload">下载</button></h2>
+  <div class="page-h"><div><h1>RTT</h1><p>目标 RTT 通道 0 的收发，不需要 RTT 客户端</p></div><div class="page-a" id="rttstate"></div></div>
+  <div class="term">
+    <div class="term-bar">
+      <span class="term-t"><svg class="i"><use href="#i-term"/></svg>RTT</span>
+      <div class="seg" id="rview" title="显示方式：二进制数据用十六进制查看，不会出现乱码"><button data-v="text">文本</button><button data-v="hex">十六进制</button></div>
+      <span class="sep"></span>
+      <button class="tbtn" id="rclear"><svg class="i"><use href="#i-eraser"/></svg>清屏</button>
+      <button class="tbtn" id="rrefresh"><svg class="i"><use href="#i-refresh"/></svg>刷新</button>
+      <button class="tbtn" id="rdownload"><svg class="i"><use href="#i-download"/></svg>下载</button>
+    </div>
     <pre class="log" id="rttlog"></pre>
-    <div class="hint">目标 RTT 上行通道 0 的输出。打开本页时设备会读取目标（不需要 RTT 客户端），离开本页约 15 秒后停止；有 RTT 客户端连接时收到的也会显示在这里。保存在内存中，本设备重启后清空。</div>
+    <div class="term-send">
+      <input type="text" class="tin" id="rsend" autocomplete="off">
+      <select class="tin" id="reol" title="文本末尾追加">
+        <option value="none">无换行</option><option value="crlf">CR LF</option><option value="lf">LF</option><option value="cr">CR</option>
+      </select>
+      <label class="chk"><input type="checkbox" class="sw" id="rhex">十六进制</label>
+      <button class="tbtn primary" id="rsendbtn"><svg class="i"><use href="#i-send"/></svg>发送</button>
+    </div>
+    <div class="term-foot"><span class="msg" id="rmsg"></span></div>
   </div>
+  <details class="notes"><summary><svg class="i"><use href="#i-info"/></svg>说明</summary>
+    <p>打开本页时设备会读取目标（不需要 RTT 客户端），离开本页约 15 秒后停止；有 RTT 客户端连接时收到的也会显示在这里。发送的内容写入目标的 RTT 下行通道 0，目标用 SEGGER_RTT_Read() 读取。</p>
+    <p>每行开头是浏览器收到这行数据的时间；打开本页前设备上已有的输出，显示的是打开本页的时间。「收」是目标的输出，「发」（蓝色）是在本页发送的内容，按发送时的位置插在输出中间；刷新本页后不再显示。</p>
+    <p>输出保存在设备内存中，本设备重启后清空。控制块的搜索范围在「设置」页修改。</p>
+  </details>
 </section>
 
 <section id="uart">
-  <div class="card">
-    <h2>串口输出 <span id="uartstate"></span><span class="spacer"></span>
-      <span style="font-size:13px;font-weight:normal;color:var(--muted)">超时换行</span>
-      <input type="number" id="ubreak" min="0" max="60000" step="10" style="width:84px;padding:6px 8px;font-weight:normal"
-        title="两次收到数据之间的间隔超过这么多毫秒，就另起一行显示（十六进制显示时另起一行，即按包显示）；0 为不换行">
-      <span style="font-size:13px;font-weight:normal;color:var(--muted)">ms</span>
-      <select id="uview" style="width:auto;padding:6px 8px" title="显示方式：二进制数据用十六进制查看，不会出现乱码">
-        <option value="text">文本</option><option value="hex">十六进制</option>
-      </select>
-      <button id="uclear">清屏</button><button id="urefresh">刷新</button><button id="udownload">下载</button></h2>
-    <pre class="log" id="uartlog"></pre>
-    <div class="actions">
-      <input type="text" id="usend" placeholder="发送到目标串口，回车发送" autocomplete="off" style="flex:1;min-width:180px;width:auto">
-      <select id="ueol" style="width:auto" title="文本末尾追加">
-        <option value="crlf">CR LF</option><option value="lf">LF</option><option value="cr">CR</option><option value="none">无换行</option>
-      </select>
-      <label class="check" style="margin:0"><input type="checkbox" id="uhex">十六进制</label>
-      <button class="primary" id="usendbtn">发送</button>
+  <div class="page-h"><div><h1>串口</h1><p>目标串口的收发，没有客户端连接时也一直记录</p></div><div class="page-a" id="uartstate"></div></div>
+  <div class="term">
+    <div class="term-bar">
+      <span class="term-t"><svg class="i"><use href="#i-serial"/></svg>串口</span>
+      <div class="seg" id="uview" title="显示方式：二进制数据用十六进制查看，不会出现乱码"><button data-v="text">文本</button><button data-v="hex">十六进制</button></div>
+      <span class="sep"></span>
+      <label class="tlbl" title="两次收到数据之间的间隔超过这么多毫秒，就另起一行显示；0 为不换行">超时换行
+        <input type="number" class="tin" id="ubreak" min="0" max="60000" step="10" style="width:72px">ms</label>
+      <span class="sep"></span>
+      <button class="tbtn" id="uclear"><svg class="i"><use href="#i-eraser"/></svg>清屏</button>
+      <button class="tbtn" id="urefresh"><svg class="i"><use href="#i-refresh"/></svg>刷新</button>
+      <button class="tbtn" id="udownload"><svg class="i"><use href="#i-download"/></svg>下载</button>
     </div>
-    <div class="actions" style="margin-top:8px">
-      <span>波特率</span>
-      <input type="number" id="ubaud" list="ubauds" min="300" max="5000000" style="width:140px">
+    <pre class="log" id="uartlog"></pre>
+    <div class="term-send">
+      <input type="text" class="tin" id="usend" autocomplete="off">
+      <select class="tin" id="ueol" title="文本末尾追加">
+        <option value="none">无换行</option><option value="crlf">CR LF</option><option value="lf">LF</option><option value="cr">CR</option>
+      </select>
+      <label class="chk"><input type="checkbox" class="sw" id="uhex">十六进制</label>
+      <button class="tbtn primary" id="usendbtn"><svg class="i"><use href="#i-send"/></svg>发送</button>
+    </div>
+    <div class="term-foot"><span class="msg" id="umsg"></span></div>
+  </div>
+  <div class="card">
+    <div class="card-h"><h2>串口参数</h2><span class="sp"></span><span class="none">保存后重启仍然有效</span></div>
+    <div class="form-row">
+      <div><label class="lbl">波特率</label><input type="number" id="ubaud" list="ubauds" min="300" max="5000000"></div>
       <datalist id="ubauds"><option value="9600"><option value="19200"><option value="38400"><option value="57600">
         <option value="115200"><option value="230400"><option value="460800"><option value="921600"><option value="1000000"><option value="2000000"></datalist>
-      <select id="udata" style="width:auto" title="数据位">
-        <option value="8">8 位数据</option><option value="7">7 位数据</option><option value="6">6 位数据</option><option value="5">5 位数据</option>
-      </select>
-      <select id="uparity" style="width:auto" title="校验">
-        <option value="N">无校验</option><option value="O">奇校验</option><option value="E">偶校验</option>
-      </select>
-      <select id="ustop" style="width:auto" title="停止位">
-        <option value="1">1 位停止</option><option value="1.5">1.5 位停止</option><option value="2">2 位停止</option>
-      </select>
-      <button id="ubaudsave">应用并保存</button>
-      <span class="msg" id="umsg"></span>
+      <div><label class="lbl">数据位</label><select id="udata">
+        <option value="8">8</option><option value="7">7</option><option value="6">6</option><option value="5">5</option>
+      </select></div>
+      <div><label class="lbl">校验</label><select id="uparity">
+        <option value="N">无</option><option value="O">奇校验</option><option value="E">偶校验</option>
+      </select></div>
+      <div><label class="lbl">停止位</label><select id="ustop">
+        <option value="1">1</option><option value="1.5">1.5</option><option value="2">2</option>
+      </select></div>
+      <div class="form-row-btn"><button class="btn primary" id="ubaudsave">应用并保存</button></div>
     </div>
-    <div class="hint" id="uarthint">目标串口收到的内容，没有客户端连接时也一直记录，保存在内存中，本设备重启后清空。收到数据前线路空闲超过「超时换行」的时间就另起一行，适合不带换行的输出和二进制数据包（十六进制显示时每包一行）。这里的设置（波特率、数据位、校验、停止位）会保存，重启后仍然有效。通过 USB 串口连接时，电脑串口工具的设置也会生效但不保存，以最后一次设置为准。</div>
+    <div class="msg block" id="ubaudmsg"></div>
   </div>
-</section>
-
-<section id="settings">
-  <div class="card">
-    <h2>SWD</h2>
-    <div class="grid" id="pins"></div>
-    <label>SWD 时钟（kHz）</label><input type="number" id="clock" min="0" max="20000" step="100">
-    <div class="hint">0 表示尽可能快。连接不稳定（导线长、杜邦线）时调低，例如 500。也可以在 GDB 里用 <code>monitor speed 1000</code> 修改。</div>
-    <div class="actions"><button class="primary" id="clocksave">保存</button><span class="msg" id="clockmsg"></span></div>
-  </div>
-  <div class="card">
-    <h2>RTT</h2>
-    <label>控制块搜索起始地址</label><input type="text" id="rttstart" placeholder="0x20000000" autocomplete="off">
-    <label>搜索长度（字节）</label><input type="text" id="rttsize" placeholder="0x10000" autocomplete="off">
-    <div class="hint">在这段 RAM 里查找 "SEGGER RTT" 控制块，一般设为目标芯片的 RAM 范围。只在有 RTT 客户端连接或打开「RTT」页时才会读取目标。</div>
-    <div class="actions"><button class="primary" id="rttsave">保存</button><span class="msg" id="rttmsg"></span></div>
-  </div>
-  <div class="card">
-    <h2>mDNS 名称 <span class="badge" id="mdnsstate"></span></h2>
-    <label>名称</label><input type="text" id="mdnsname" maxlength="63" autocomplete="off" spellcheck="false">
-    <div class="hint">局域网内用 <code id="mdnshost"></code> 访问本设备（本页面、GDB、RTT 等）。只能用字母、数字和 -，不区分大小写。留空恢复默认名称（由 MAC 地址生成）。保存后立即生效，改名后请用新地址访问。</div>
-    <div class="actions"><button class="primary" id="mdnssave">保存</button><button id="mdnsreset">恢复默认</button><span class="msg" id="mdnsmsg"></span></div>
-  </div>
-  <div class="card">
-    <h2>管理密码 <span class="badge" id="pwstate"></span></h2>
-    <div class="hint">设置后访问本页面需要登录，用户名为 admin。</div>
-    <label>新密码</label><input type="password" id="pw1" maxlength="64" autocomplete="new-password">
-    <label>确认新密码</label><input type="password" id="pw2" maxlength="64" autocomplete="new-password">
-    <div class="actions"><button class="primary" id="pwsave">设置密码</button><button class="danger" id="pwclear">取消密码</button><span class="msg" id="pwmsg"></span></div>
-  </div>
-  <div class="card">
-    <h2>访问控制 <span id="acstate"></span><span class="spacer"></span><button id="acrefresh">刷新</button></h2>
-    <div class="hint" id="achint"></div>
-    <label>开放的服务</label>
-    <div class="actions" style="margin-top:4px" id="acservices"></div>
-    <label>登录后台后放行（小时）</label><input type="number" id="achours" min="1" max="720" step="1">
-    <label>白名单（每行一个，不用登录就能连接）</label>
-    <textarea id="acwhite" rows="4" placeholder="192.168.1.50&#10;192.168.1.0/24&#10;fe80::1c2b:3cff:fe4d:5e6f&#10;aa:bb:cc:dd:ee:ff"></textarea>
-    <div class="hint">可以写 IP 地址、网段（如 192.168.1.0/24）、IPv6 地址或 MAC 地址。MAC 地址同时匹配这台电脑的 IPv4 和 IPv6 地址，但只在同一个局域网内有效（经过路由器的连接看不到 MAC）。<span id="acyou"></span></div>
-    <div class="actions"><button class="primary" id="acsave">保存</button><span class="msg" id="acmsg"></span></div>
-    <div class="group"><h3>已放行（登录过后台）</h3><div id="acgrants"></div></div>
-    <div class="group"><h3>最近被拒绝的连接</h3><div id="acrefused"></div></div>
-  </div>
+  <details class="notes"><summary><svg class="i"><use href="#i-info"/></svg>说明</summary>
+    <p>每行开头是浏览器收到这行数据的时间；打开本页前设备上已有的内容，显示的是打开本页的时间。「收」是目标发来的，「发」（蓝色）是在本页发送的内容，按发送时的位置插在收到的数据中间；刷新本页后不再显示，网络端口和 USB 串口发送的不显示。</p>
+    <p>收到数据前线路空闲超过「超时换行」的时间就另起一行，适合不带换行的输出和二进制数据包（十六进制显示时每包一行）；数据里有换行（0a）时也另起一行。</p>
+    <p>目标串口收到的内容保存在设备内存中，本设备重启后清空。</p>
+    <p>串口参数会保存，重启后仍然有效。通过 USB 串口连接时，电脑串口工具的设置也会生效但不保存，以最后一次设置为准。</p>
+  </details>
 </section>
 
 <section id="program">
-  <div class="card">
-    <h2>烧录文件到目标 <span id="pstate"></span></h2>
-    <label class="file" id="pdrop"><input type="file" id="pfile" accept=".hex,.ihex,.ihx,.bin">
-      <span id="pfilename">点击选择待烧录文件（.hex / .bin）</span></label>
-    <div class="grid" id="pinfo" style="margin-top:12px"></div>
-    <label>Flash 算法</label><select id="palgo"></select>
-    <div class="hint" id="palgohint"></div>
-    <div id="paddrrow" style="display:none">
-      <label>烧录起始地址（.bin 文件）</label><input type="text" id="paddr" placeholder="留空：连上目标后用它的 Flash 起始地址" autocomplete="off">
-      <div class="hint">.bin 文件不含地址，从这里开始写入。默认是所选算法的 Flash 起始地址；选「自动」而目标还没连上时留空，连上后自动取目标的 Flash 起始地址。</div>
+  <div class="page-h"><div><h1>烧录</h1><p>把 .hex / .bin 文件烧录到目标，支持连续烧录多片</p></div><div class="page-a" id="pstate"></div></div>
+  <div class="cols">
+    <div class="card">
+      <div class="card-h"><h2>烧录文件</h2></div>
+      <label class="drop" id="pdrop"><input type="file" id="pfile" accept=".hex,.ihex,.ihx,.bin">
+        <span class="drop-ic"><svg class="i"><use href="#i-file"/></svg></span>
+        <span class="drop-t" id="pfilename">点击选择或拖入待烧录文件</span>
+        <span class="drop-s">支持 Intel HEX（.hex）和二进制（.bin），在浏览器里解析</span></label>
+      <div class="stats" id="pinfo"></div>
+      <div class="field" style="margin-top:18px"><label>Flash 算法</label><select id="palgo"></select><div class="help" id="palgohint"></div></div>
+      <div class="field" id="paddrrow" style="display:none">
+        <label>烧录起始地址（.bin 文件）</label><input type="text" id="paddr" placeholder="留空：连上目标后用它的 Flash 起始地址" autocomplete="off">
+        <div class="help">.bin 文件不含地址，从这里开始写入。默认是所选算法的 Flash 起始地址；选「自动」而目标还没连上时留空，连上后自动取目标的 Flash 起始地址。</div>
+      </div>
+      <div class="divider"></div>
+      <div class="sub-t">选项</div>
+      <label class="opt"><input type="checkbox" class="sw" id="pchip"><div><b>整片擦除</b><span>不勾选时只擦除文件用到的扇区，其余内容保留</span></div></label>
+      <label class="opt"><input type="checkbox" class="sw" id="preset" checked><div><b>完成后复位运行</b><span>不勾选则停在复位向量</span></div></label>
+      <label class="opt"><input type="checkbox" class="sw" id="punlock"><div><b>烧录前解除读保护</b><span>芯片开了读保护（Level 1）时先解除再烧录，解除会擦除整片 Flash</span></div></label>
+      <label class="opt"><input type="checkbox" class="sw" id="pprotect"><div><b>烧录后开启读保护（Level 1）</b><span>开启后调试器连着时目标不运行，重新上电后正常运行</span></div></label>
+      <label class="opt"><input type="checkbox" class="sw" id="ploop"><div><b>连续烧录</b><span>烧完一片后等它取下，再等下一片连上自动烧录</span></div></label>
     </div>
-    <label class="check"><input type="checkbox" id="pchip"> 整片擦除（不勾选时只擦除文件用到的扇区，其余内容保留）</label>
-    <label class="check"><input type="checkbox" id="preset" checked> 烧录完成后复位运行（不勾选则停在复位向量）</label>
-    <label class="check"><input type="checkbox" id="punlock"> 烧录前解除读保护：芯片开了读保护（Level 1）时先解除再烧录，解除会擦除整片 Flash</label>
-    <label class="check"><input type="checkbox" id="pprotect"> 烧录后开启读保护（Level 1）：开启后调试器连着时目标不运行，重新上电后正常运行</label>
-    <label class="check"><input type="checkbox" id="ploop"> 连续烧录：烧完一片后等它取下，再等下一片连上自动烧录</label>
-    <div class="progress" id="pprog"><div></div></div>
-    <div class="actions"><button class="primary" id="pstart" disabled>开始烧录</button><button id="pstop" style="display:none">停止</button><span class="msg" id="pmsg"></span></div>
-    <div class="hint" id="ptally"></div>
-    <div class="hint">点「开始烧录」后设备反复检测目标，连上目标（例如用探针顶住烧录口）并稳定后自动开始烧录；目标已经连着时立即开始。烧录完成前不要松开探针。</div>
-    <div class="hint">连续烧录时，一片烧完（或失败）后要先检测到它被取下，才会等下一片。新连上的芯片和上一片是同一颗（例如松开后又顶上）时跳过不烧：STM32F0 / F1 / F3 及兼容芯片按 96 位唯一 ID 判断，开了读保护也能读；其他芯片比对 Flash 内容（CRC），和文件完全一致就当作同一片。烧录中点「停止」会在当前这片烧完后停止。</div>
-    <div class="hint">读保护只支持 STM32F0 / F1 / F3 及兼容芯片（APM32、GD32 等）；其他芯片勾选「开启读保护」会报错，不会写入任何东西。解除时芯片自己擦除整片 Flash；「无保护」的值 ST 原厂和 F0 兼容芯片是 0xAA，F1 兼容芯片（GD32F10x、APM32F1）多数是 0xA5，设备先试最可能的，不行再试另一个。开启时写入 0xBB（Level 1），保留 USER、DATA、写保护选项字节。设备从不写 0xCC（Level 2，永久锁死），写到一半断电也不会变成 0xCC。F1 系列的读保护变化要给目标重新上电才生效。</div>
-    <div class="hint">文件在浏览器里解析，设备边接收边烧录：先复位并暂停目标，擦除，再逐页写入并读回校验。GDB 连接时不能在这里烧录。烧录期间设备不响应本页面的其他请求；进度条是已发出的数据，文件小时会一下子到头，之后等设备写完。</div>
+    <div class="stack">
+      <div class="card">
+        <div class="card-h"><h2>执行</h2></div>
+        <button class="btn primary lg" id="pstart" disabled><svg class="i"><use href="#i-zap"/></svg>开始烧录</button>
+        <button class="btn lg" id="pstop" style="display:none;margin-top:8px"><svg class="i"><use href="#i-stop"/></svg>停止</button>
+        <div class="progress" id="pprog"><div></div></div>
+        <div class="msg block" id="pmsg"></div>
+        <div class="help" id="ptally"></div>
+        <div class="help" style="margin-top:14px">点「开始烧录」后设备反复检测目标，连上目标（例如用探针顶住烧录口）并稳定后自动开始；目标已经连着时立即开始。烧录完成前不要松开探针。</div>
+      </div>
+      <details class="notes"><summary><svg class="i"><use href="#i-info"/></svg>连续烧录</summary>
+        <p>一片烧完（或失败）后要先检测到它被取下，才会等下一片。新连上的芯片和上一片是同一颗（例如松开后又顶上）时跳过不烧：STM32F0 / F1 / F3 及兼容芯片按 96 位唯一 ID 判断，开了读保护也能读；其他芯片比对 Flash 内容（CRC），和文件完全一致就当作同一片。</p>
+        <p>烧录中点「停止」会在当前这片烧完后停止。</p>
+      </details>
+      <details class="notes"><summary><svg class="i"><use href="#i-info"/></svg>读保护</summary>
+        <p>只支持 STM32F0 / F1 / F3 及兼容芯片（APM32、GD32 等）；其他芯片勾选「开启读保护」会报错，不会写入任何东西。</p>
+        <p>解除时芯片自己擦除整片 Flash；「无保护」的值 ST 原厂和 F0 兼容芯片是 0xAA，F1 兼容芯片（GD32F10x、APM32F1）多数是 0xA5，设备先试最可能的，不行再试另一个。</p>
+        <p>开启时写入 0xBB（Level 1），保留 USER、DATA、写保护选项字节。设备从不写 0xCC（Level 2，永久锁死），写到一半断电也不会变成 0xCC。F1 系列的读保护变化要给目标重新上电才生效。</p>
+      </details>
+      <details class="notes"><summary><svg class="i"><use href="#i-info"/></svg>烧录过程</summary>
+        <p>文件在浏览器里解析，设备边接收边烧录：先复位并暂停目标，擦除，再逐页写入并读回校验。GDB 连接时不能在这里烧录。</p>
+        <p>烧录期间设备不响应本页面的其他请求；进度条是已发出的数据，文件小时会一下子到头，之后等设备写完。</p>
+      </details>
+    </div>
   </div>
 </section>
 
 <section id="flm">
-  <div class="card">
-    <h2>已上传的 Flash 算法 <span class="badge gray" id="fcount"></span><span class="spacer"></span><button id="frefresh">刷新</button></h2>
-    <div class="hint" id="fchip" style="margin:0 0 8px"></div>
-    <div id="flist"><div class="empty">加载中…</div></div>
-    <div class="actions" style="margin-top:4px"><span class="msg" id="flistmsg"></span></div>
-    <div class="hint">连接目标时按这个顺序选择烧录驱动：强制使用的算法 → 绑定了这颗芯片（规则命中）的算法 → 内置驱动（STM32F0 / F1 / F3）→ 默认算法（没设默认时取第一个没有规则的）。最后一步会先检查算法的 Flash 和 RAM 地址在芯片上能不能读，读不了就跳过。修改后立即对目标生效；已连接的 GDB 要重新连接才能拿到新的 Flash 布局。</div>
+  <div class="page-h"><div><h1>Flash 算法</h1><p>上传芯片 CMSIS-Pack 里的 FLM，让内置驱动不支持的芯片也能烧录</p></div></div>
+  <div class="cols">
+    <div class="stack">
+      <div class="card">
+        <div class="card-h"><h2>已上传的算法</h2><span class="badge gray" id="fcount"></span><span class="sp"></span>
+          <button class="btn sm ghost" id="frefresh"><svg class="i"><use href="#i-refresh"/></svg>刷新</button></div>
+        <div class="callout" style="margin-bottom:14px"><svg class="i"><use href="#i-chip"/></svg><span id="fchip"></span></div>
+        <div id="flist"><div class="empty">加载中…</div></div>
+        <div class="msg block" id="flistmsg"></div>
+      </div>
+      <details class="notes"><summary><svg class="i"><use href="#i-info"/></svg>选择顺序</summary>
+        <p>连接目标时按这个顺序选择烧录驱动：强制使用的算法 → 绑定了这颗芯片（规则命中）的算法 → 内置驱动（STM32F0 / F1 / F3）→ 默认算法（没设默认时取第一个没有规则的）。</p>
+        <p>最后一步会先检查算法的 Flash 和 RAM 地址在芯片上能不能读，读不了就跳过。修改后立即对目标生效；已连接的 GDB 要重新连接才能拿到新的 Flash 布局。</p>
+      </details>
+    </div>
+    <div class="card">
+      <div class="card-h"><h2 id="fformtitle">上传 FLM</h2></div>
+      <label class="drop" id="fdrop"><input type="file" id="flmfile" accept=".flm,.FLM,.elf,.axf">
+        <span class="drop-ic"><svg class="i"><use href="#i-upload"/></svg></span>
+        <span class="drop-t" id="flmname">点击选择或拖入 .FLM 文件</span>
+        <span class="drop-s">在芯片 CMSIS-Pack 的 Flash 目录下</span></label>
+      <div class="stats" id="flminfo"></div>
+      <div class="field" style="margin-top:18px"><label>名称</label><input type="text" id="fname" autocomplete="off"></div>
+      <div class="row2 field">
+        <div><label class="lbl">目标 RAM 起始地址</label><input type="text" id="framstart" placeholder="0x20000000" autocomplete="off"></div>
+        <div><label class="lbl">RAM 大小（字节）</label><input type="text" id="framsize" placeholder="0x2000" autocomplete="off"></div>
+      </div>
+      <div class="help" id="framhint">算法代码、一页数据缓冲和栈都放在这段 RAM 里，烧录时其中的内容会被覆盖。</div>
+      <div class="field"><label>适用的芯片（规则）</label>
+        <label class="chk" id="fbindrow" style="align-items:flex-start;color:var(--text)"><input type="checkbox" class="sw" id="fbind" checked><span id="fbindtext"></span></label>
+        <div id="frules" style="margin-top:10px"></div>
+      </div>
+      <details class="more" id="fmanual"><summary>手动添加规则</summary><div class="box">
+        <div class="field"><label>ID 寄存器地址</label><input type="text" id="fmaddr" placeholder="0xE0042000" autocomplete="off"></div>
+        <div class="row2 field">
+          <div><label class="lbl">掩码</label><input type="text" id="fmmask" placeholder="0xFFF" autocomplete="off"></div>
+          <div><label class="lbl">值</label><input type="text" id="fmvalue" autocomplete="off"></div>
+        </div>
+        <div class="actions" style="margin-top:12px"><button class="btn sm" id="fmread">从当前目标读取值</button><button class="btn sm" id="fmadd">添加这条规则</button><span class="msg" id="fmreadmsg"></span></div>
+        <div class="help" style="margin-top:10px">连接目标时读取该地址，(读到的值 &amp; 掩码) 等于设定值就算命中。STM32 一般用 DBGMCU_IDCODE 的 DEV_ID（掩码 0xFFF）：F0 / G0 / L0 在 0x40015800，F1 / F2 / F3 / F4 / F7 / L1 / L4 等在 0xE0042000，H7 在 0x5C001000。</div>
+      </div></details>
+      <div class="help" style="margin-top:12px">一个算法可以有多条规则，芯片命中任意一条就用它；多颗芯片共用一个算法时，连上每颗芯片后在列表里点「绑定当前芯片」。同一颗芯片只会绑定在一个算法上，绑定到新算法时自动从旧的移除。</div>
+      <div class="actions"><button class="btn primary" id="fsave" disabled>上传</button><button class="btn" id="fcancel" style="display:none">取消</button></div>
+      <div class="msg block" id="fmsg"></div>
+    </div>
+  </div>
+</section>
+
+<section id="settings">
+  <div class="page-h"><div><h1>设置</h1><p>SWD、RTT、网络名称、管理密码和访问控制</p></div></div>
+  <div class="grid2">
+    <div class="card fill">
+      <div class="card-h"><h2>SWD</h2></div>
+      <div class="stats" id="pins" style="margin:0 0 2px;grid-template-columns:repeat(3,minmax(0,1fr))"></div>
+      <div class="field"><label>SWD 时钟（kHz）</label><input type="number" id="clock" min="0" max="20000" step="100">
+        <div class="help">0 表示尽可能快。连接不稳定（导线长、杜邦线）时调低，例如 500。也可以在 GDB 里用 <code>monitor speed 1000</code> 修改。</div></div>
+      <div class="actions"><button class="btn primary" id="clocksave">保存</button><span class="msg" id="clockmsg"></span></div>
+    </div>
+    <div class="card fill">
+      <div class="card-h"><h2>RTT</h2></div>
+      <div class="row2">
+        <div><label class="lbl">控制块搜索起始地址</label><input type="text" id="rttstart" placeholder="0x20000000" autocomplete="off"></div>
+        <div><label class="lbl">搜索长度（字节）</label><input type="text" id="rttsize" placeholder="0x10000" autocomplete="off"></div>
+      </div>
+      <div class="help">在这段 RAM 里查找 "SEGGER RTT" 控制块，一般设为目标芯片的 RAM 范围。只在有 RTT 客户端连接或打开「RTT」页时才会读取目标。</div>
+      <div class="actions"><button class="btn primary" id="rttsave">保存</button><span class="msg" id="rttmsg"></span></div>
+    </div>
+    <div class="card fill">
+      <div class="card-h"><h2>mDNS 名称</h2><span class="badge" id="mdnsstate"></span></div>
+      <div class="field"><label>名称</label><input type="text" id="mdnsname" maxlength="63" autocomplete="off" spellcheck="false">
+        <div class="help">局域网内用 <code id="mdnshost"></code> 访问本设备（本页面、GDB、RTT 等）。只能用字母、数字和 -，不区分大小写。留空恢复默认名称（由 MAC 地址生成）。保存后立即生效，改名后请用新地址访问。</div></div>
+      <div class="actions"><button class="btn primary" id="mdnssave">保存</button><button class="btn" id="mdnsreset">恢复默认</button><span class="msg" id="mdnsmsg"></span></div>
+    </div>
+    <div class="card fill">
+      <div class="card-h"><h2>管理密码</h2><span class="badge" id="pwstate"></span></div>
+      <div class="card-d">设置后访问本页面需要登录，用户名为 admin。</div>
+      <div class="row2">
+        <div><label class="lbl">新密码</label><input type="password" id="pw1" maxlength="64" autocomplete="new-password"></div>
+        <div><label class="lbl">确认新密码</label><input type="password" id="pw2" maxlength="64" autocomplete="new-password"></div>
+      </div>
+      <div class="actions"><button class="btn primary" id="pwsave">设置密码</button><button class="btn danger" id="pwclear">取消密码</button><span class="msg" id="pwmsg"></span></div>
+    </div>
   </div>
   <div class="card">
-    <h2 id="fformtitle">上传 FLM</h2>
-    <label class="file" id="fdrop"><input type="file" id="flmfile" accept=".flm,.FLM,.elf,.axf">
-      <span id="flmname">点击选择 Flash 算法文件（.FLM，在芯片 CMSIS-Pack 的 Flash 目录下）</span></label>
-    <div class="grid" id="flminfo" style="margin-top:12px"></div>
-    <label>名称</label><input type="text" id="fname" autocomplete="off">
-    <label>目标 RAM 起始地址</label><input type="text" id="framstart" placeholder="0x20000000" autocomplete="off">
-    <label>目标 RAM 大小（字节）</label><input type="text" id="framsize" placeholder="0x2000" autocomplete="off">
-    <div class="hint" id="framhint">算法代码、一页数据缓冲和栈都放在这段 RAM 里，烧录时其中的内容会被覆盖。</div>
-    <label>适用的芯片（规则）</label>
-    <label class="check" id="fbindrow"><input type="checkbox" id="fbind" checked> <span id="fbindtext"></span></label>
-    <div id="frules"></div>
-    <details id="fmanual" style="margin-top:8px"><summary class="hint" style="cursor:pointer">手动添加规则</summary>
-      <label>ID 寄存器地址</label><input type="text" id="fmaddr" placeholder="0xE0042000" autocomplete="off">
-      <label>掩码</label><input type="text" id="fmmask" placeholder="0xFFF" autocomplete="off">
-      <label>值</label><input type="text" id="fmvalue" autocomplete="off">
-      <div class="actions" style="margin-top:8px"><button id="fmread">从当前目标读取值</button><button id="fmadd">添加这条规则</button><span class="msg" id="fmreadmsg"></span></div>
-      <div class="hint">连接目标时读取该地址，(读到的值 &amp; 掩码) 等于设定值就算命中。STM32 一般用 DBGMCU_IDCODE 的 DEV_ID（掩码 0xFFF）：F0 / G0 / L0 在 0x40015800，F1 / F2 / F3 / F4 / F7 / L1 / L4 等在 0xE0042000，H7 在 0x5C001000。</div>
-    </details>
-    <div class="hint">一个算法可以有多条规则，芯片命中任意一条就用它；多颗芯片共用一个算法时，连上每颗芯片后在列表里点「绑定当前芯片」。同一颗芯片只会绑定在一个算法上，绑定到新算法时自动从旧的移除。</div>
-    <div class="actions"><button class="primary" id="fsave" disabled>上传</button><button id="fcancel" style="display:none">取消</button><span class="msg" id="fmsg"></span></div>
+    <div class="card-h"><h2>访问控制</h2><span id="acstate"></span><span class="sp"></span><button class="btn sm ghost" id="acrefresh"><svg class="i"><use href="#i-refresh"/></svg>刷新</button></div>
+    <div class="callout" id="achintbox" style="margin-bottom:18px"><svg class="i"><use href="#i-shield"/></svg><span id="achint"></span></div>
+    <div class="grid2">
+      <div>
+        <label class="lbl">开放的服务</label>
+        <div class="toggles" id="acservices"></div>
+        <div class="field" style="margin-top:16px"><label>登录后台后放行（小时）</label><input type="number" id="achours" min="1" max="720" step="1" style="max-width:160px"></div>
+        <div class="field"><label>白名单（每行一个，不用登录就能连接）</label>
+          <textarea id="acwhite" rows="5" placeholder="192.168.1.50&#10;192.168.1.0/24&#10;fe80::1c2b:3cff:fe4d:5e6f&#10;aa:bb:cc:dd:ee:ff"></textarea>
+          <div class="help">可以写 IP 地址、网段（如 192.168.1.0/24）、IPv6 地址或 MAC 地址。MAC 地址同时匹配这台电脑的 IPv4 和 IPv6 地址，但只在同一个局域网内有效（经过路由器的连接看不到 MAC）。</div>
+          <div class="help" id="acyou"></div></div>
+        <div class="actions"><button class="btn primary" id="acsave">保存</button><span class="msg" id="acmsg"></span></div>
+      </div>
+      <div>
+        <div class="sub-t">已放行（登录过后台）</div>
+        <div id="acgrants"></div>
+        <div class="sub-t" style="margin-top:20px">最近被拒绝的连接</div>
+        <div id="acrefused"></div>
+      </div>
+    </div>
   </div>
 </section>
 
 <section id="wifi">
-  <div class="card">
-    <h2>已保存的 Wi-Fi <span class="badge gray" id="wcount"></span><span class="spacer"></span><button id="wrefresh">刷新</button></h2>
-    <div id="wlist"><div class="empty">加载中…</div></div>
-    <div class="hint">设备会自动连接信号最强的已保存 Wi-Fi。修改不影响当前连接，在下次重新扫描连接或重启后生效（短暂断线时会先重试当前网络）。</div>
-  </div>
-  <div class="card">
-    <h2 id="wformtitle">添加 Wi-Fi</h2>
-    <label>Wi-Fi 名称（SSID）</label>
-    <input type="text" id="wssid" maxlength="32" autocomplete="off">
-    <label>密码</label>
-    <input type="password" id="wpass" maxlength="64" autocomplete="new-password">
-    <div class="hint" id="wpasshint">开放网络留空。</div>
-    <label class="check"><input type="checkbox" id="wshow"> 显示密码</label>
-    <div class="actions"><button class="primary" id="wsave">添加</button><button id="wcancel" style="display:none">取消</button><span class="msg" id="wmsg"></span></div>
+  <div class="page-h"><div><h1>Wi-Fi</h1><p>设备会自动连接信号最强的已保存 Wi-Fi</p></div></div>
+  <div class="cols eq">
+    <div class="card">
+      <div class="card-h"><h2>已保存的网络</h2><span class="badge gray" id="wcount"></span><span class="sp"></span>
+        <button class="btn sm ghost" id="wrefresh"><svg class="i"><use href="#i-refresh"/></svg>刷新</button></div>
+      <div id="wlist"><div class="empty">加载中…</div></div>
+      <div class="help card-foot">修改不影响当前连接，在下次重新扫描连接或重启后生效（短暂断线时会先重试当前网络）。</div>
+    </div>
+    <div class="card">
+      <div class="card-h"><h2 id="wformtitle">添加 Wi-Fi</h2></div>
+      <div class="field"><label>Wi-Fi 名称（SSID）</label><input type="text" id="wssid" maxlength="32" autocomplete="off"></div>
+      <div class="field"><label>密码</label><input type="password" id="wpass" maxlength="64" autocomplete="new-password">
+        <div class="help" id="wpasshint">开放网络留空。</div></div>
+      <label class="chk" style="margin-top:12px;align-self:flex-start"><input type="checkbox" class="sw" id="wshow">显示密码</label>
+      <div class="actions"><button class="btn primary" id="wsave">添加</button><button class="btn" id="wcancel" style="display:none">取消</button><span class="msg" id="wmsg"></span></div>
+    </div>
   </div>
 </section>
 
 <section id="ota">
+  <div class="page-h"><div><h1>固件升级</h1><p>升级的是本设备（ESP32）的固件，不是调试目标的</p></div></div>
   <div class="card">
-    <h2>固件升级</h2>
-    <div class="grid" id="otainfo"></div>
-    <label class="file" id="drop" style="margin-top:16px">
-      <input type="file" id="fw" accept=".bin">
-      <span id="fwname">点击选择固件文件（build/gdb-server-esp32.bin）</span>
-    </label>
+    <div class="card-h"><h2>当前固件</h2></div>
+    <div class="stats" id="otainfo" style="margin:0"></div>
+  </div>
+  <div class="card">
+    <div class="card-h"><h2>上传新固件</h2></div>
+    <label class="drop" id="drop"><input type="file" id="fw" accept=".bin">
+      <span class="drop-ic"><svg class="i"><use href="#i-upload"/></svg></span>
+      <span class="drop-t" id="fwname">点击选择或拖入固件文件</span>
+      <span class="drop-s">build/gdb-server-esp32.bin</span></label>
     <div class="progress" id="prog"><div></div></div>
-    <div class="actions"><button class="primary" id="upload" disabled>开始升级</button><span class="msg" id="otamsg"></span></div>
-    <div class="hint">升级的是本设备（ESP32）的固件，不是调试目标的。升级完成后设备自动重启；新固件连上 Wi-Fi 后才会被确认，若新固件启动失败会自动回滚到当前版本。</div>
+    <div class="actions"><button class="btn primary" id="upload" disabled><svg class="i"><use href="#i-upload"/></svg>开始升级</button><span class="msg" id="otamsg"></span></div>
+    <div class="help" style="margin-top:14px">升级完成后设备自动重启；新固件连上 Wi-Fi 后才会被确认，若新固件启动失败会自动回滚到当前版本。</div>
   </div>
 </section>
 
 <section id="system">
-  <div class="card">
-    <h2>运行日志<span class="spacer"></span><button id="lrefresh">刷新</button><button id="ldownload">下载</button></h2>
+  <div class="page-h"><div><h1>系统</h1><p>设备运行日志和系统操作</p></div></div>
+  <div class="term">
+    <div class="term-bar">
+      <span class="term-t"><svg class="i"><use href="#i-activity"/></svg>运行日志</span>
+      <button class="tbtn" id="lrefresh"><svg class="i"><use href="#i-refresh"/></svg>刷新</button>
+      <button class="tbtn" id="ldownload"><svg class="i"><use href="#i-download"/></svg>下载</button>
+    </div>
     <pre class="log" id="logs"></pre>
-    <div class="hint">设备上最近的日志（保存在内存中，重启后清空），排查问题时不用接串口。</div>
   </div>
   <div class="card">
-    <h2>系统操作</h2>
-    <div class="actions">
-      <button id="reboot">重启设备</button>
-      <button class="danger" id="wificfg">重新配网</button>
-      <span class="msg" id="sysmsg"></span>
+    <div class="card-h"><h2>系统操作</h2></div>
+    <div class="btns">
+      <button class="btn" id="reboot"><svg class="i"><use href="#i-power"/></svg>重启设备</button>
+      <button class="btn danger" id="wificfg"><svg class="i"><use href="#i-wifi"/></svg>重新配网</button>
     </div>
-    <div class="hint">重新配网会断开当前 Wi-Fi 并开启配网热点，本页面将无法访问。</div>
+    <div class="help" style="margin-top:12px">日志保存在设备内存中，重启后清空，排查问题时不用接串口。重新配网会断开当前 Wi-Fi 并开启配网热点，本页面将无法访问。</div>
+    <div class="msg block" id="sysmsg"></div>
   </div>
 </section>
 
 </main>
+</div>
 <script>
 const $ = id => document.getElementById(id);
 let status = null, timer = null, currentTab = null;
@@ -345,13 +751,17 @@ function single(fn) {
   load.started = 0;
   return load;
 }
-function show(id, text, ok) { const e = $(id); e.textContent = text; e.className = 'msg ' + (ok ? 'ok' : 'err'); }
+function show(id, text, ok) { const e = $(id); e.textContent = text; e.classList.remove('ok', 'err'); e.classList.add(ok ? 'ok' : 'err'); }
 // Neither success nor failure, e.g. waiting
-function note(id, text) { const e = $(id); e.textContent = text; e.className = 'msg'; }
-function kv(items) {
-  return items.map(([k, v]) => `<div class="kv"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`).join('');
-}
+function note(id, text) { const e = $(id); e.textContent = text; e.classList.remove('ok', 'err'); }
 function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+// Label / value cells; a third item 'mono' shows the value in a fixed-width font
+function kv(items) {
+  return items.map(([k, v, m]) => `<div class="stat"><div class="k">${k}</div><div class="v${m ? ' mono' : ''}">${esc(v)}</div></div>`).join('');
+}
+function dl(items) { return items.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join(''); }
+const ic = (name, cls = '') => `<svg class="i ${cls}"><use href="#i-${name}"/></svg>`;
+function pill(cls, text) { return `<span class="pill ${cls}"><i></i>${esc(text)}</span>`; }
 function kb(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.round(n / 1024) + ' KB'; }
 function bytes(n) { return n >= 1024 ? kb(n) : n + ' B'; }
 function hex(n, digits = 8) { return '0x' + (n >>> 0).toString(16).padStart(digits, '0'); }
@@ -362,6 +772,53 @@ function duration(s) {
 function rssi(v) { return v ? v + ' dBm' + (v > -60 ? '（强）' : v > -75 ? '（中）' : '（弱）') : '-'; }
 function gpio(n) { return n >= 0 ? 'GPIO' + n : '未使用'; }
 function usbSerial(s, u) { return !s.usb.mounted ? '串口：未连接电脑' : u.usb_open ? '串口：已打开' : '串口：未打开'; }
+function ago(s) { return s < 60 ? s + ' 秒前' : s < 3600 ? Math.floor(s / 60) + ' 分钟前' : Math.floor(s / 3600) + ' 小时前'; }
+
+// Copy buttons of the code blocks. Pages on the LAN are plain http, where
+// navigator.clipboard is not available.
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); } finally { ta.remove(); }
+  return Promise.resolve();
+}
+const COPY_LABEL = ic('copy') + '复制';
+document.addEventListener('click', e => {
+  const b = e.target.closest('.copy');
+  if (!b) return;
+  copyText(b.closest('.code').querySelector('pre').textContent).then(() => {
+    b.classList.add('done'); b.innerHTML = ic('check') + '已复制';
+    setTimeout(() => { b.classList.remove('done'); b.innerHTML = COPY_LABEL; }, 1500);
+  });
+});
+function codeBlock(title, code) {
+  return `<div class="code"><div class="code-h"><span>${esc(title)}</span><button class="btn sm ghost copy">${COPY_LABEL}</button></div><pre>${esc(code)}</pre></div>`;
+}
+// File inputs inside a .drop also take a dropped file
+document.querySelectorAll('.drop').forEach(zone => {
+  const input = zone.querySelector('input');
+  zone.ondragover = e => { e.preventDefault(); if (!input.disabled) zone.classList.add('over'); };
+  zone.ondragleave = () => zone.classList.remove('over');
+  zone.ondrop = e => {
+    e.preventDefault(); zone.classList.remove('over');
+    if (input.disabled || !e.dataTransfer.files.length) return;
+    input.files = e.dataTransfer.files;
+    input.dispatchEvent(new Event('change'));
+  };
+});
+
+// Light / dark / following the system
+const THEMES = [['auto', 'auto', '主题：跟随系统'], ['light', 'sun', '主题：浅色'], ['dark', 'moon', '主题：深色']];
+function setTheme(name) {
+  const [key, icon, title] = THEMES.find(t => t[0] === name) || THEMES[0];
+  if (key === 'auto') { delete document.documentElement.dataset.theme; localStorage.removeItem('theme'); }
+  else { document.documentElement.dataset.theme = key; localStorage.setItem('theme', key); }
+  $('theme').innerHTML = ic(icon); $('theme').title = title; $('theme').dataset.theme = key;
+}
+$('theme').onclick = () => setTheme(THEMES[(THEMES.findIndex(t => t[0] === $('theme').dataset.theme) + 1) % THEMES.length][0]);
+setTheme(localStorage.getItem('theme') || 'auto');
 
 // What each tab shows: [load, device signal that it changed, polling interval
 // in ms without the WebSocket]. While the WebSocket is open the signals
@@ -398,13 +855,17 @@ function switchTab(name) {
     }, 1000);
   }
 }
-document.querySelectorAll('nav a').forEach(a => a.onclick = () => switchTab(a.dataset.tab));
+// The tab is in the address (#/rtt), so reloading the page stays on it
+function route() {
+  const name = location.hash.replace(/^#\/?/, '');
+  switchTab(document.querySelector(`nav a[data-tab="${CSS.escape(name)}"]`) ? name : 'overview');
+}
+window.onhashchange = route;
 
 const RDP_LEVEL = { 0:'Level 0（无保护）', 1:'Level 1（Flash 不能读写；「烧录」页勾选「烧录前解除读保护」后烧录）', 2:'Level 2（永久锁死）', [-1]:'读不到' };
-const STATE = { running:['运行中', 'on'], halted:['已暂停', 'warn'], sleeping:['睡眠', 'on'], lockup:['锁死（Lockup）', 'bad'], unknown:['未知', ''] };
+const STATE = { running:['运行中', 'ok'], halted:['已暂停', 'warn'], sleeping:['睡眠', 'ok'], lockup:['锁死（Lockup）', 'bad'], unknown:['未知', 'gray'] };
 const RESET = { power_on:'上电', software:'软件重启', panic:'崩溃', interrupt_watchdog:'中断看门狗', task_watchdog:'任务看门狗',
   watchdog:'看门狗', brownout:'电压过低', deep_sleep:'深度睡眠唤醒', external:'外部复位', other:'其他' };
-function dot(cls, text) { return `<span class="state ${cls}"></span>${esc(text)}`; }
 
 const EXCEPTIONS = { 0:'线程模式', 1:'Reset', 2:'NMI', 3:'HardFault', 4:'MemManage', 5:'BusFault', 6:'UsageFault', 7:'SecureFault',
   11:'SVCall', 12:'DebugMonitor', 14:'PendSV', 15:'SysTick' };
@@ -452,7 +913,6 @@ const FAULT_TEXT = {
   no_fault: () => '内核当前不在故障处理中',
   stale_flags: () => '故障状态寄存器里有之前的故障留下的标志（处理函数已经返回）',
 };
-function ago(s) { return s < 60 ? s + ' 秒前' : s < 3600 ? Math.floor(s / 60) + ' 分钟前' : Math.floor(s / 3600) + ' 小时前'; }
 // Last fault report shown, by FaultAnalyzer's sequence number
 let faultSeq = 0;
 function renderFault(r) {
@@ -461,24 +921,55 @@ function renderFault(r) {
   const title = r.fault ? excName(r.exception) + (r.lockup ? '，内核锁死' : '') : '没有故障';
   const findings = r.findings.filter(f => f.code !== 'no_fault' || !r.fault)
     .map(f => `<li>${esc((FAULT_TEXT[f.code] || (() => f.code))(f))}</li>`).join('');
-  let html = `<h3>${esc(title)}<span class="badge gray">${r.source === 'gdb' ? 'GDB 捕获' : '后台分析'}，${ago(r.age)}</span>` +
-    `<button id="faultclose">关闭</button></h3><ul>${findings}</ul>`;
+  let html = `<div class="fault-h">${ic(r.fault ? 'alert' : 'ok')}<div><div class="fault-t">${esc(title)}</div>` +
+    `<div class="fault-s">${r.source === 'gdb' ? 'GDB 捕获' : '后台分析'} · ${ago(r.age)}</div></div>` +
+    `<button class="btn sm ghost" id="faultclose">${ic('x')}关闭</button></div><ul>${findings}</ul>`;
   const fr = r.frame, items = [];
   if (fr) {
     items.push(['出错位置 PC', hex(fr.pc)], ['LR（调用者）', hex(fr.lr)], [`SP（${fr.psp ? 'PSP' : 'MSP'}）`, hex(fr.sp)],
       ['xPSR', hex(fr.xpsr)], ['出错时在', excName(fr.exception)]);
-    if (r.instruction) items.push(['出错的指令', r.instruction]);
+    if (r.instruction) items.push(['出错的指令', r.instruction, 'wide']);
     items.push(['r0', hex(fr.r0)], ['r1', hex(fr.r1)], ['r2', hex(fr.r2)], ['r3', hex(fr.r3)], ['r12', hex(fr.r12)]);
   }
   if (r.status) items.push(['CFSR', hex(r.status.cfsr)], ['HFSR', hex(r.status.hfsr)], ['MMFAR', hex(r.status.mmfar)], ['BFAR', hex(r.status.bfar)]);
-  html += `<div class="grid">${kv(items)}</div>`;
-  if (fr) html += `<pre class="usage"># 查看出错的源码行（PC 和调用它的位置）\narm-none-eabi-addr2line -f -C -e firmware.elf ${hex(fr.pc)} ${hex(fr.lr)}</pre>`;
+  if (items.length) html += `<div class="regs">${items.map(([k, v, w]) => `<div class="reg${w ? ' ' + w : ''}"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`).join('')}</div>`;
+  if (fr) html += codeBlock('查看出错的源码行（PC 和调用它的位置）', `arm-none-eabi-addr2line -f -C -e firmware.elf ${hex(fr.pc)} ${hex(fr.lr)}`);
   box.innerHTML = html;
+  box.className = 'fault' + (r.fault ? '' : ' none');
   box.style.display = '';
   $('faultclose').onclick = () => { box.style.display = 'none'; };
 }
 async function loadFault() {
   try { renderFault((await api('/api/fault')).report); } catch (e) {}
+}
+
+// A service on the overview: [state class, state, detail]
+function tile(icon, name, port, [cls, state, detail], link) {
+  const tag = link ? `a class="tile" href="#/${link}"` : 'div class="tile"';
+  return `<${tag}><div class="tile-h"><span class="tile-ic ${cls}">${ic(icon)}</span>${esc(name)}` +
+    `${port ? `<span class="port">:${port}</span>` : ''}</div>` +
+    `<div class="tile-s"><span class="dot ${cls}"></span>${esc(state)}</div><div class="tile-d">${esc(detail)}</div></${link ? 'a' : 'div'}>`;
+}
+// The commands on the overview, by tab; rebuilt only when they change
+let usageTab = localStorage.getItem('usageTab') || 'gdb', usageHtml = '';
+function renderUsage(groups, foot) {
+  if (!groups.some(g => g.key === usageTab)) usageTab = groups[0].key;
+  const tabs = groups.map(g => `<button data-k="${g.key}" class="${g.key === usageTab ? 'on' : ''}">${esc(g.name)}</button>`).join('');
+  const group = groups.find(g => g.key === usageTab);
+  const html = group.blocks.map(([t, c]) => codeBlock(t, c)).join('') + (foot ? `<div class="usage-foot">${esc(foot)}</div>` : '');
+  if (tabs + html === usageHtml) return;
+  usageHtml = tabs + html;
+  $('usagetabs').innerHTML = tabs;
+  $('usage').innerHTML = html;
+  $('usagetabs').querySelectorAll('button').forEach(b => b.onclick = () => {
+    usageTab = b.dataset.k; localStorage.setItem('usageTab', usageTab); renderUsage(groups, foot);
+  });
+}
+function meter(label, free, total, min) {
+  const used = total - free, pct = total ? Math.round(used * 100 / total) : 0;
+  return `<div class="meter"><div class="meter-h"><span>${label}</span><span>可用 ${kb(free)} / ${kb(total)}</span></div>` +
+    `<div class="bar"><div class="${pct > 90 ? 'bad' : pct > 75 ? 'warn' : ''}" style="width:${pct}%"></div></div>` +
+    (min !== undefined ? `<div class="help">运行以来最低可用 ${kb(min)}</div>` : '') + '</div>';
 }
 
 const loadStatus = single(async () => {
@@ -487,54 +978,66 @@ const loadStatus = single(async () => {
   $('hdrver').textContent = 'v' + s.version;
   $('devname').textContent = s.device; document.title = s.device + ' 管理后台';
 
+  let text = '未连接', cls = 'gray', name = '未连接目标', sub = t.error || '';
   if (t.attached) {
-    let [text, cls] = STATE[t.state] || STATE.unknown;
+    [text, cls] = STATE[t.state] || STATE.unknown;
     if (t.fault) {
       text = t.state === 'halted' ? `已暂停在 ${excName(t.fault)}` : `卡在 ${excName(t.fault)} 中`;
       cls = 'bad';
     }
-    $('tstate').innerHTML = `<span class="badge${cls === 'bad' ? ' red' : ''}">${dot(cls, text)}</span>`;
+    name = t.core || '未知内核';
+    sub = t.flash ? `烧录驱动：${t.flash}，${kb(t.flash_size)}` : '没有烧录驱动（不能 load），可在「Flash 算法」页上传 FLM';
   } else if (t.external) {
-    $('tstate').innerHTML = `<span class="badge">${esc(t.external_host)} 使用中</span>`;
-  } else {
-    $('tstate').innerHTML = '<span class="badge gray">未连接</span>';
+    text = '使用中'; cls = 'info'; name = t.external_host; sub = '目标正被这台主机通过 CMSIS-DAP 调试';
   }
-  const target = [['IDCODE', t.attached ? hex(t.idcode) : '-'], ['内核', t.core || '-'],
-    ['Flash', t.flash ? `${t.flash}，${kb(t.flash_size)}` : (t.attached ? '无烧录驱动（不能 load，可在「Flash 算法」页上传 FLM）' : '-')],
-    ['SWD', `SWCLK ${gpio(s.swd.swclk)}，SWDIO ${gpio(s.swd.swdio)}，NRST ${gpio(s.swd.nrst)}，${s.swd.clock_khz ? s.swd.clock_khz + ' kHz' : '最快'}`]];
+  $('tname').textContent = name;
+  $('tstate').innerHTML = pill(cls, text);
+  $('tsub').textContent = sub;
+  $('ticon').className = 'hero-ic ' + cls;
+  const target = [['IDCODE', t.attached ? hex(t.idcode) : '-', 'mono'],
+    ['Flash', t.flash ? `${hex(t.flash_start)} 起 ${kb(t.flash_size)}` : '-'],
+    ['SWD 时钟', s.swd.clock_khz ? s.swd.clock_khz + ' kHz' : '最快'],
+    ['SWD 引脚（GPIO）', `CLK ${s.swd.swclk} · DIO ${s.swd.swdio}` + (s.swd.nrst >= 0 ? ` · RST ${s.swd.nrst}` : '')]];
   if (t.attached && t.rdp_level >= 0) target.push(['读保护', RDP_LEVEL[t.rdp_level] || RDP_LEVEL[-1]]);
-  if (!t.attached && t.error) target.push(['状态', t.error]);
   $('target').innerHTML = kv(target);
-  $('tconnect').textContent = t.attached ? '重新连接' : '连接';
+  $('tconnect').innerHTML = ic('link') + (t.attached ? '重新连接' : '连接');
   // A new fault was analyzed (caught by GDB, or from this page)
   if (t.fault_seq !== faultSeq) { faultSeq = t.fault_seq; loadFault(); }
 
   // Services switched off in the access settings
-  const ac = s.access, on = key => ac.services[key] !== false, off = '已关闭（「设置」页访问控制）';
-  $('servers').innerHTML = kv([
-    ['GDB（端口 ' + g.port + '）', !on('gdb') ? off : (g.connected ? `${g.client} 已连接，目标${g.running ? '运行中' : '已暂停'}` : '未连接')
-      + (g.watchers ? `；另有 ${g.watchers} 个只读连接（Live Watch）` : '')],
-    ['RTT（端口 ' + r.port + '）', !on('rtt') ? off : r.connected ? r.client + ' 已连接' : '未连接'],
-    ['RTT 控制块', !r.active ? '有客户端连接或打开「RTT」页时查找' : r.found ? `${hex(r.address)}（上行 ${bytes(r.up_size)}，下行 ${bytes(r.down_size)}）`
-      : `在 ${hex(r.search_start)} 起 ${bytes(r.search_size)} 内查找中…`],
-    ['RTT 收发', r.active ? `收 ${bytes(r.up_bytes)}，发 ${bytes(r.down_bytes)}` : '-'],
-    ...(u.enabled ? [['串口（端口 ' + u.port + '）', !u.running ? '启动失败，见「系统」页日志' :
-      !on('uart') ? '网络端口已关闭' + (u.usb ? '，USB ' + usbSerial(s, u) : '') :
-      `${u.connected ? u.client + ' 已连接' : '未连接'}${u.usb ? '，USB ' + usbSerial(s, u) : ''}；${u.baud} ${u.format}，收 ${bytes(u.rx_bytes)}，发 ${bytes(u.tx_bytes)}`]] : []),
-    ['USB CMSIS-DAP', !s.usb.enabled ? '本芯片不支持' : !s.usb.mounted ? '未连接电脑' :
-      s.usb.connected ? `主机使用中（${s.usb.packets} 个包）` : '已连接电脑，空闲'],
-    ...(s.elaphurelink.enabled ? [['elaphureLink（端口 ' + s.elaphurelink.port + '）', !on('elaphurelink') ? off : !s.elaphurelink.connected ? '未连接' :
-      `${s.elaphurelink.client} 已连接，` + (s.elaphurelink.dap_connected ? `调试中（${s.elaphurelink.packets} 个包）` : '空闲')]] : []),
-    ['访问控制', !ac.password ? '未启用：没有设置管理密码，局域网内都能连接调试端口' :
-      `已启用：白名单 ${ac.whitelist} 条，已放行 ${ac.grants} 台登录过后台的电脑`]]);
-  $('rttstate').innerHTML = t.external ? `<span class="badge gray">${esc(t.external_host)} 使用中</span>` :
-    !t.attached ? '<span class="badge gray">目标未连接</span>' : !r.active ? '<span class="badge gray">未读取</span>' :
-    r.found ? `<span class="badge">控制块 ${hex(r.address)}</span>` : '<span class="badge gray">查找控制块…</span>';
+  const ac = s.access, on = key => ac.services[key] !== false, off = ['gray', '已关闭', '在「设置」页的访问控制中关闭'];
+  const tiles = [
+    tile('bug', 'GDB', g.port, !on('gdb') ? off : g.connected ? ['ok', '已连接', `${g.client} · 目标${g.running ? '运行中' : '已暂停'}`
+      + (g.watchers ? ` · 另有 ${g.watchers} 个只读连接（Live Watch）` : '')]
+      : ['gray', '未连接', g.watchers ? `${g.watchers} 个只读连接（Live Watch）` : '等待 GDB 连接']),
+    tile('term', 'RTT', r.port, [!on('rtt') ? 'gray' : r.connected ? 'ok' : r.active && r.found ? 'info' : 'gray',
+      !on('rtt') ? '已关闭' : r.connected ? r.client + ' 已连接' : r.active ? (r.found ? '读取中' : '查找控制块…') : '未连接',
+      !r.active ? '有客户端连接或打开「RTT」页时查找控制块' : r.found ? `控制块 ${hex(r.address)} · 收 ${bytes(r.up_bytes)} · 发 ${bytes(r.down_bytes)}`
+        : `在 ${hex(r.search_start)} 起 ${bytes(r.search_size)} 内查找`], 'rtt')];
+  if (u.enabled) {
+    tiles.push(tile('serial', '串口', u.port, !u.running ? ['bad', '启动失败', '见「系统」页日志'] :
+      [u.connected ? 'ok' : 'gray', !on('uart') ? '网络端口已关闭' : u.connected ? u.client + ' 已连接' : '未连接',
+       `${u.baud} ${u.format} · 收 ${bytes(u.rx_bytes)} · 发 ${bytes(u.tx_bytes)}` + (u.usb ? ' · USB ' + usbSerial(s, u) : '')], 'uart'));
+  }
+  tiles.push(tile('usb', 'USB CMSIS-DAP', '', !s.usb.enabled ? ['gray', '不支持', '本芯片没有原生 USB'] : !s.usb.mounted ? ['gray', '未连接电脑', '接开发板的原生 USB 口使用'] :
+    s.usb.connected ? ['ok', '主机使用中', `${s.usb.packets} 个包`] : ['info', '空闲', '已连接电脑']));
+  if (s.elaphurelink.enabled) {
+    const el = s.elaphurelink;
+    tiles.push(tile('radio', 'elaphureLink', el.port, !on('elaphurelink') ? off : !el.connected ? ['gray', '未连接', '无线 CMSIS-DAP，和 USB CMSIS-DAP 互斥'] :
+      [el.dap_connected ? 'ok' : 'info', el.client + ' 已连接', el.dap_connected ? `调试中（${el.packets} 个包）` : '空闲']));
+  }
+  tiles.push(tile('shield', '访问控制', '', !ac.password ? ['warn', '未启用', '没有设置管理密码，局域网内都能连接调试端口']
+    : ['ok', '已启用', `白名单 ${ac.whitelist} 条 · 已放行 ${ac.grants} 台登录过后台的电脑`], 'settings'));
+  $('servers').innerHTML = tiles.join('');
+
+  $('rttstate').innerHTML = t.external ? pill('info', t.external_host + ' 使用中') :
+    !t.attached ? pill('gray', '目标未连接') : !r.active ? pill('gray', '未读取') :
+    r.found ? pill('ok', `控制块 ${hex(r.address)}`) + pill('gray', `上行 ${bytes(r.up_size)} · 下行 ${bytes(r.down_size)}`) : pill('warn', '查找控制块…');
   $('uarttab').style.display = u.enabled ? '' : 'none';
   if (u.enabled) {
-    $('uartstate').innerHTML = !u.running ? '<span class="badge red">启动失败</span>' :
-      `<span class="badge">${u.baud} ${u.format}</span> <span class="badge gray">TX ${gpio(u.tx)} → 目标 RX，RX ${gpio(u.rx)} ← 目标 TX</span>` +
-      (u.usb ? ` <span class="badge${u.usb_open ? '' : ' gray'}">USB ${usbSerial(s, u)}</span>` : '');
+    $('uartstate').innerHTML = !u.running ? pill('bad', '启动失败') :
+      pill('accent', `${u.baud} ${u.format}`) + pill('gray', `TX ${gpio(u.tx)} → 目标 RX · RX ${gpio(u.rx)} ← 目标 TX`) +
+      (u.usb ? pill(u.usb_open ? 'ok' : 'gray', 'USB ' + usbSerial(s, u)) : '');
     // Not while the user is changing them
     if (!uartEdited && !UART_CONTROLS.includes(document.activeElement?.id)) {
       $('ubaud').value = u.baud; $('udata').value = u.data_bits; $('uparity').value = u.parity; $('ustop').value = u.stop_bits;
@@ -546,40 +1049,34 @@ const loadStatus = single(async () => {
   }
 
   const host = s.hostname, ip = s.wifi.ip;
-  $('usage').textContent =
-`# GDB（arm-none-eabi-gdb firmware.elf）
-target extended-remote ${host}:${g.port}
-monitor reset halt
-load
-continue
+  const groups = [
+    { key:'gdb', name:'GDB', blocks:[
+      ['调试（arm-none-eabi-gdb firmware.elf）', `target extended-remote ${host}:${g.port}\nmonitor reset halt\nload\ncontinue`],
+      ['只烧录', `arm-none-eabi-gdb -batch -ex "target extended-remote ${host}:${g.port}" \\\n  -ex "monitor reset halt" -ex load -ex "monitor reset" firmware.elf`]] },
+    { key:'rtt', name:'RTT', blocks:[
+      ['RTT 通道 0：输入的内容发到下行缓冲区；也可以在「RTT」页收发', `nc ${host} ${r.port}`]] }];
+  if (u.enabled) {
+    groups.push({ key:'uart', name:'串口', blocks:[
+      [`目标串口：${gpio(u.tx)} 接目标 RX，${gpio(u.rx)} 接目标 TX，${u.baud} ${u.format}`
+        + (u.usb ? '；也可以接原生 USB 口，用电脑上新出现的串口（和 USB CMSIS-DAP 同时可用）' : ''), `nc ${host} ${u.port}`]] });
+  }
+  const dap = [];
+  if (s.usb.enabled) dap.push(['USB CMSIS-DAP：接开发板的原生 USB 口', 'openocd -f interface/cmsis-dap.cfg -f target/stm32f0x.cfg\npyocd commander']);
+  if (s.elaphurelink.enabled) dap.push(['无线 CMSIS-DAP（elaphureLink）：Keil 用 elaphureLink 代理，OpenOCD 用 elaphureLink 版',
+    `openocd -c "adapter driver cmsis-dap" -c "cmsis-dap backend elaphurelink" \\\n  -c "cmsis-dap elaphurelink addr ${ip || host}" -f target/stm32f0x.cfg`]);
+  if (dap.length) groups.push({ key:'dap', name:'CMSIS-DAP', blocks:dap });
+  renderUsage(groups, ip ? `mDNS 不可用时把 ${host} 换成 IP：${ip}` : '');
 
-# 只烧录
-arm-none-eabi-gdb -batch -ex "target extended-remote ${host}:${g.port}" \\
-  -ex "monitor reset halt" -ex load -ex "monitor reset" firmware.elf
-
-# RTT 日志（通道 0，输入的内容发到下行缓冲区；只看输出也可以打开「RTT」页）
-nc ${host} ${r.port}
-` + (u.enabled ? `
-# 目标串口（${gpio(u.tx)} 接目标 RX，${gpio(u.rx)} 接目标 TX，${u.baud} ${u.format}；也可以打开「串口」页）
-nc ${host} ${u.port}
-` + (u.usb ? `# 或者接原生 USB 口，用电脑上新出现的串口（和 USB CMSIS-DAP 同时可用）
-` : '') : '') + (s.usb.enabled ? `
-# USB CMSIS-DAP（接开发板的原生 USB 口）
-openocd -f interface/cmsis-dap.cfg -f target/stm32f0x.cfg
-pyocd commander
-` : '') + (s.elaphurelink.enabled ? `
-# 无线 CMSIS-DAP（elaphureLink）：Keil 用 elaphureLink 代理，OpenOCD 用 elaphureLink 版
-openocd -c "adapter driver cmsis-dap" -c "cmsis-dap backend elaphurelink" \\
-  -c "cmsis-dap elaphurelink addr ${ip || host}" -f target/stm32f0x.cfg
-` : '') + (ip ? `\n# mDNS 不可用时改用 IP：${ip}` : '');
-
-  $('dev').innerHTML = kv([['固件版本', s.version], ['编译时间', s.build_time], ['ESP-IDF', s.idf_version],
+  $('dev').innerHTML = dl([['固件版本', 'v' + s.version], ['编译时间', s.build_time], ['ESP-IDF', s.idf_version],
     ['芯片', s.chip], ['MAC', s.mac], ['运行时间', duration(s.uptime)], ['上次重启原因', RESET[s.reset_reason] || s.reset_reason]]);
-  const net = [['主机名', s.hostname], ['Wi-Fi', s.wifi.ssid || '-'], ['IP 地址', s.wifi.ip || '-'], ['信号', rssi(s.wifi.rssi)],
-    ['内部 RAM 可用', kb(s.heap.internal_free) + ' / ' + kb(s.heap.internal_total)], ['内部 RAM 最低', kb(s.heap.internal_min)]];
-  if (s.heap.psram_total) net.push(['PSRAM 可用', kb(s.heap.psram_free) + ' / ' + kb(s.heap.psram_total)]);
-  $('net').innerHTML = kv(net);
-  $('otainfo').innerHTML = kv([['当前版本', s.version], ['当前分区', s.ota.running], ['写入分区', s.ota.next || '无'],
+  const v = s.wifi.rssi, level = !v ? 0 : v > -55 ? 4 : v > -65 ? 3 : v > -75 ? 2 : 1;
+  $('net').innerHTML = `<div class="netw"><span class="sig b${level}"><i></i><i></i><i></i><i></i></span>` +
+    `<div style="min-width:0"><div class="n">${esc(s.wifi.ssid || '未连接 Wi-Fi')}</div><div class="s">信号 ${esc(rssi(v))}</div></div></div>` +
+    `<dl class="dl">${dl([['IP 地址', ip || '-'], ['主机名', host]])}</dl>` +
+    meter('内部 RAM', s.heap.internal_free, s.heap.internal_total, s.heap.internal_min) +
+    (s.heap.psram_total ? meter('PSRAM', s.heap.psram_free, s.heap.psram_total) : '');
+  $('pins').innerHTML = kv([['SWCLK', gpio(s.swd.swclk)], ['SWDIO', gpio(s.swd.swdio)], ['NRST', gpio(s.swd.nrst)]]);
+  $('otainfo').innerHTML = kv([['当前版本', 'v' + s.version], ['编译时间', s.build_time], ['当前分区', s.ota.running], ['写入分区', s.ota.next || '无'],
     ['最大固件大小', kb(s.ota.max_size)]]);
   renderProgramAlgos();
 });
@@ -612,10 +1109,8 @@ async function loadConfig() {
   $('rttstart').value = hex(c.rtt_search_start);
   $('rttsize').value = '0x' + c.rtt_search_size.toString(16);
   $('pwstate').textContent = c.has_password ? '已设置' : '未设置';
-  $('pwstate').className = 'badge' + (c.has_password ? '' : ' gray');
+  $('pwstate').className = 'badge' + (c.has_password ? ' green' : ' gray');
   showMdns(c);
-  const s = status;
-  if (s) $('pins').innerHTML = kv([['SWCLK', gpio(s.swd.swclk)], ['SWDIO', gpio(s.swd.swdio)], ['NRST', gpio(s.swd.nrst)]]);
 }
 $('clocksave').onclick = async () => {
   const v = Number($('clock').value);
@@ -657,9 +1152,6 @@ $('mdnsname').onkeydown = e => { if (e.key === 'Enter') setMdns($('mdnsname').va
 // has not changed them.
 const AC_SERVICES = { gdb:'GDB', rtt:'RTT', uart:'串口透传', elaphurelink:'elaphureLink' };
 let acEdited = false, acYou = null;
-function ago(seconds) {
-  return seconds < 60 ? seconds + ' 秒前' : seconds < 3600 ? Math.floor(seconds / 60) + ' 分钟前' : Math.floor(seconds / 3600) + ' 小时前';
-}
 function remaining(seconds) {
   if (seconds <= 0) return '已过期（已连接的不断开，新连接不再放行）';
   const h = Math.floor(seconds / 3600), m = Math.floor(seconds % 3600 / 60);
@@ -668,20 +1160,21 @@ function remaining(seconds) {
 const loadAccess = single(async () => {
   let a;
   try { a = await api('/api/access', { cache:'no-store' }); } catch (e) { return; }
-  $('acstate').innerHTML = a.password ? '<span class="badge">已启用</span>' : '<span class="badge gray">未启用</span>';
+  $('acstate').innerHTML = a.password ? pill('ok', '已启用') : pill('warn', '未启用');
+  $('achintbox').className = 'callout ' + (a.password ? 'ok' : 'warn');
   $('achint').textContent = a.password
     ? '调试端口（GDB、RTT、串口透传、elaphureLink）只接受白名单里的电脑，以及最近登录过本页面的电脑。打开本页面并登录即放行当前电脑。'
     : '没有设置管理密码，局域网内所有人都能连接调试端口。设置管理密码后启用：只接受白名单里的电脑和登录过本页面的电脑。下面的白名单和时长现在就可以设置。';
   if (!acEdited) {
     $('acservices').innerHTML = a.services.map(svc =>
-      `<label class="check" style="margin:0 12px 0 0"><input type="checkbox" data-svc="${svc.key}"${svc.enabled ? ' checked' : ''}>${AC_SERVICES[svc.key] || svc.key}（${svc.port}）</label>`).join('');
+      `<label class="chk"><input type="checkbox" class="sw" data-svc="${svc.key}"${svc.enabled ? ' checked' : ''}>${AC_SERVICES[svc.key] || svc.key}<span class="mono" style="color:var(--muted)">:${svc.port}</span></label>`).join('');
     $('acservices').querySelectorAll('input').forEach(i => i.onchange = () => { acEdited = true; });
     $('achours').value = a.hours;
     $('achours').max = a.max_hours;
     $('acwhite').value = a.whitelist.join('\n');
   }
   acYou = a.you;
-  $('acyou').innerHTML = a.you.ip ? ` 本机：${esc(a.you.ip)}${a.you.mac ? '，MAC ' + esc(a.you.mac) : ''} <button id="acaddme" style="padding:2px 10px;font-size:12px">把本机加入白名单</button>` : '';
+  $('acyou').innerHTML = a.you.ip ? `本机：<span class="mono">${esc(a.you.ip)}</span>${a.you.mac ? '，MAC <span class="mono">' + esc(a.you.mac) + '</span>' : ''} <button class="btn sm" id="acaddme" style="margin-left:6px">把本机加入白名单</button>` : '';
   if ($('acaddme')) $('acaddme').onclick = () => {
     const line = acYou.mac || acYou.ip, lines = $('acwhite').value.split('\n').map(l => l.trim()).filter(Boolean);
     if (!lines.includes(line)) $('acwhite').value = [...lines, line].join('\n');
@@ -689,16 +1182,18 @@ const loadAccess = single(async () => {
     note('acmsg', '已加入，点「保存」生效');
   };
   $('acgrants').innerHTML = a.grants.length ? a.grants.map(g =>
-    `<div class="rule"><span>${esc(g.ip)}${g.mac ? '（' + esc(g.mac) + '）' : ''}${acYou && g.ip === acYou.ip ? ' <span class="badge">本机</span>' : ''}，${remaining(g.remaining)}</span>` +
-    `<button data-ip="${esc(g.ip)}">撤销</button></div>`).join('') : '<div class="hint">没有</div>';
+    `<div class="rule"><span><span class="mono">${esc(g.ip)}</span>${g.mac ? ' <span class="mono" style="color:var(--muted)">' + esc(g.mac) + '</span>' : ''}` +
+    `${acYou && g.ip === acYou.ip ? ' <span class="badge">本机</span>' : ''}<br><span style="color:var(--muted);font-size:12px">${remaining(g.remaining)}</span></span>` +
+    `<button class="btn sm" data-ip="${esc(g.ip)}">撤销</button></div>`).join('') : '<div class="none">没有</div>';
   $('acgrants').querySelectorAll('button').forEach(b => b.onclick = async () => {
     try { await postJson('/api/access/revoke', { ip: b.dataset.ip }); show('acmsg', '已撤销 ' + b.dataset.ip + '，它已有的连接也已断开', true); }
     catch (e) { show('acmsg', e.message); }
     loadAccess();
   });
   $('acrefused').innerHTML = a.refused.length ? a.refused.map(r =>
-    `<div class="rule"><span>${esc(r.ip)}${r.mac ? '（' + esc(r.mac) + '）' : ''} → ${AC_SERVICES[r.service] || r.service}，${ago(r.ago)}${r.count > 1 ? `，共 ${r.count} 次` : ''}</span></div>`).join('')
-    : '<div class="hint">没有</div>';
+    `<div class="rule"><span><span class="mono">${esc(r.ip)}</span>${r.mac ? ' <span class="mono" style="color:var(--muted)">' + esc(r.mac) + '</span>' : ''} → ${AC_SERVICES[r.service] || r.service}` +
+    `<br><span style="color:var(--muted);font-size:12px">${ago(r.ago)}${r.count > 1 ? `，共 ${r.count} 次` : ''}</span></span></div>`).join('')
+    : '<div class="none">没有</div>';
 });
 ['achours', 'acwhite'].forEach(id => $(id).oninput = () => { acEdited = true; });
 $('acrefresh').onclick = () => { acEdited = false; loadAccess(); };
@@ -734,7 +1229,7 @@ $('pwsave').onclick = () => {
 };
 $('pwclear').onclick = () => { if (confirm('取消密码后任何人都能访问本页面，确定？')) setPassword(''); };
 
-// Text kept on the device (/api/logs, /api/rtt) shown in a <pre>. Each load
+// The device's own log (/api/logs) shown in a <pre>. Each load
 // only fetches what is new since the last one.
 const LOG_KEEP = 65536;  // Characters kept on the page
 function logView(id, url, file, empty) {
@@ -750,9 +1245,10 @@ function logView(id, url, file, empty) {
   v.render = () => {
     // Same colors as idf.py monitor: by the level letter of "E (1234) tag: ..."
     el.innerHTML = v.text ? v.text.split('\n').map(line => {
+      line = line.replace(/\r$/, '');  // A lone CR inside the <span> would show as another line break
       const m = /^([EWIDV]) \(\d+\)/.exec(line);
       return m ? `<span class="${m[1]}">${esc(line)}</span>` : esc(line);
-    }).join('\n') : empty;
+    }).join('\n') : `<span class="note">${empty}</span>`;
     if (v.follow) el.scrollTop = el.scrollHeight;
     shown = true;
   };
@@ -793,92 +1289,126 @@ function logView(id, url, file, empty) {
 const sysLog = logView('logs', '/api/logs', 'log', '（暂无日志）');
 $('lrefresh').onclick = sysLog.load;
 $('ldownload').onclick = sysLog.download;
-const rttLog = logView('rttlog', '/api/rtt', 'rtt', '（暂无输出）');
-$('rrefresh').onclick = rttLog.load;
-$('rdownload').onclick = rttLog.download;
-$('rclear').onclick = rttLog.clear;
-// The target's serial output: /api/uart returns exactly the bytes, shown as
-// text or as hex (binary data). Where the line coding changed comes
-// separately (X-Uart-Notes) and is marked in both views; so do the pauses on
-// the line (after the bytes, X-Uart-Gaps entries): one of breakMs or more
-// starts a new line.
-function uartView(id, url, file, empty) {
+// Target output (/api/uart, /api/rtt): the device returns exactly the bytes,
+// shown as text or as hex (binary data), a line each with the local time this
+// page received its first byte (what was already on the device when the page
+// opened gets that time). Where the line coding changed comes separately
+// (X-Uart-Notes) and is marked in both views; so do the pauses on the line
+// (after the bytes, X-Uart-Gaps entries): one of breakMs or more starts a new
+// line, as does a line feed in the data. /api/rtt has neither. What this
+// page sends (addSent) is shown between them, where the output was then.
+function streamView({ id, url, file, empty, key }) {
   const el = $(id);
   const KEEP = 65536;  // Bytes kept on the page
   let boot = '', next = 0;
   let data = new Uint8Array(0), base = 0;  // base: device position of data[0]
-  let notes = [];  // { pos, text }, ascending
-  let gaps = [];   // { pos, ms }: the line was idle ms before the byte at pos, ascending
+  let notes = [];   // { pos, text }, ascending
+  let gaps = [];    // { pos, ms }: the line was idle ms before the byte at pos, ascending
+  let stamps = [];  // { pos, at }: the bytes from pos on came in at local time at (ms), ascending
+  let sent = [];    // { pos, bytes, at }: sent from this page at local time at, before the byte at pos, ascending
   let shown = false;
-  const v = { follow:true, mode:localStorage.getItem('uartView') === 'hex' ? 'hex' : 'text', breakMs:100 };
+  const v = { follow:true, mode:localStorage.getItem(key) === 'hex' ? 'hex' : 'text', breakMs:100 };
   el.onscroll = () => { v.follow = el.scrollTop + el.clientHeight >= el.scrollHeight - 8; };
   const html = t => t.replace(/[&<>]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;' })[c]);
   const noteLine = n => `--- ${n.text} ---`;
-  // data split where the line coding changed (note) and after long pauses
-  // (brk): [{ note } | { brk:true } | { bytes, pos }]
+  // data split where the line coding changed (note), where this page sent
+  // something (sent) and after long pauses (brk):
+  // [{ note } | { sent } | { brk:true } | { bytes, pos }]
   const segments = () => {
-    const marks = notes.map(n => ({ pos:n.pos, note:n }));
+    const marks = notes.map(n => ({ pos:n.pos, note:n })).concat(sent.map(x => ({ pos:x.pos, sent:x })));
     if (v.breakMs > 0) {
       for (const g of gaps) {
         // Not at the very start, nor where a note starts a line anyway
         if (g.ms >= v.breakMs && g.pos > base && !notes.some(n => n.pos === g.pos)) marks.push({ pos:g.pos, brk:true });
       }
     }
-    marks.sort((a, b) => a.pos - b.pos);
+    marks.sort((a, b) => a.pos - b.pos || (a.sent ? a.sent.at : 0) - (b.sent ? b.sent.at : 0));
     const out = []; let from = 0;
     for (const m of marks) {
       const at = Math.min(Math.max(m.pos - base, 0), data.length);
       if (at > from) out.push({ bytes:data.subarray(from, at), pos:base + from });
-      out.push(m.note ? { note:m.note } : { brk:true }); from = at;
+      out.push(m.note ? { note:m.note } : m.sent ? { sent:m.sent } : { brk:true }); from = at;
     }
     out.push({ bytes:data.subarray(from), pos:base + from });
-    return out.filter(s => s.note || s.brk || s.bytes.length);
+    return out.filter(s => s.note || s.sent || s.brk || s.bytes.length);
   };
-  // Text: UTF-8, "\033[0;32m" color codes removed, a stray ESC dropped alone
-  const decode = bytes => new TextDecoder().decode(bytes)
-    .replace(/\x1b\[[0-9;]{0,14}m/g, '').replace(/\x1b(\[[0-9;]{0,14})?$/, '').replace(/\x1b/g, '');
-  v.text = () => {
-    let t = '';
+  // [{ note } | { sent } | { pos, bytes }]: every segment starts a line, and
+  // so does the byte after a line feed (0a), which stays at the end of its line
+  const lines = () => {
+    const out = [];
     for (const s of segments()) {
-      if (s.note) t += (t && !t.endsWith('\n') ? '\n' : '') + noteLine(s.note) + '\n';
-      else if (s.brk) t += t && !t.endsWith('\n') ? '\n' : '';
-      else t += decode(s.bytes);
-    }
-    return t;
-  };
-  const renderText = () => v.text().split('\n').map(line => {
-    const m = /^([EWIDV]) \(\d+\)/.exec(line);
-    return m ? `<span class="${m[1]}">${html(line)}</span>` : /^--- .+ ---$/.test(line) ? `<span class="note">${html(line)}</span>` : html(line);
-  }).join('\n');
-  // Hex: 16 bytes a line, position, bytes, printable ASCII
-  const HEX = Array.from({ length:256 }, (_, i) => i.toString(16).padStart(2, '0'));
-  const renderHex = () => {
-    const lines = [];
-    for (const s of segments()) {
-      if (s.note) { lines.push(`<span class="note">${html(noteLine(s.note))}</span>`); continue; }
-      if (s.brk) continue;  // The next bytes start a row anyway
-      for (let i = 0; i < s.bytes.length; i += 16) {
-        const row = s.bytes.subarray(i, i + 16);
-        let hx = '', ascii = '';
-        for (let j = 0; j < 16; j++) {
-          hx += (j < row.length ? HEX[row[j]] : '  ') + (j === 7 ? '  ' : ' ');
-          if (j < row.length) ascii += row[j] >= 0x20 && row[j] < 0x7f ? String.fromCharCode(row[j]) : '.';
-        }
-        lines.push((s.pos + i).toString(16).padStart(8, '0') + '  ' + hx + ' ' + html(ascii));
+      if (s.note || s.sent) { out.push(s); continue; }
+      if (s.brk) continue;
+      let from = 0;
+      for (let i = 0; i < s.bytes.length; i++) {
+        if (s.bytes[i] === 0x0a) { out.push({ pos:s.pos + from, bytes:s.bytes.subarray(from, i + 1) }); from = i + 1; }
       }
+      if (from < s.bytes.length) out.push({ pos:s.pos + from, bytes:s.bytes.subarray(from) });
     }
-    return lines.join('\n');
+    return out;
+  };
+  // Text: UTF-8 without the line end, "\033[0;32m" color codes removed, a
+  // stray ESC dropped alone
+  // (a CR inside the line would show as a line break, dropped too)
+  const decode = bytes => new TextDecoder().decode(bytes).replace(/\r?\n$/, '').replace(/\r/g, '')
+    .replace(/\x1b\[[0-9;]{0,14}m/g, '').replace(/\x1b(\[[0-9;]{0,14})?$/, '').replace(/\x1b/g, '');
+  const timeAt = pos => {
+    let lo = 0, hi = stamps.length - 1, at;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (stamps[mid].pos <= pos) { at = stamps[mid].at; lo = mid + 1; } else hi = mid - 1;
+    }
+    return at;
+  };
+  const clock = t => {
+    if (t === undefined) return '--:--:--.---';
+    const d = new Date(t);
+    return d.toTimeString().slice(0, 8) + '.' + String(d.getMilliseconds()).padStart(3, '0');
+  };
+  const HEX = Array.from({ length:256 }, (_, i) => i.toString(16).padStart(2, '0'));
+  const hexOf = bytes => Array.from(bytes, b => HEX[b]).join(' ');
+  // Same colors as idf.py monitor: by the level letter of "E (1234) tag: ..."
+  const level = t => (/^([EWIDV]) \(\d+\)/.exec(t) || [])[1] || '';
+  // A line: received (收) or sent from this page (发)
+  const row = l => {
+    const bytes = l.sent ? l.sent.bytes : l.bytes, at = l.sent ? l.sent.at : timeAt(l.pos);
+    let t = v.mode === 'hex' ? hexOf(bytes) : decode(bytes);
+    // Sent: only a line end or other control characters would show as nothing
+    if (l.sent && !t.trim()) t = Array.from(bytes, b => ({ 13:'\\r', 10:'\\n', 9:'\\t' })[b] || '\\x' + HEX[b]).join('');
+    const cls = v.mode === 'hex' || l.sent ? '' : level(t);
+    return { at, dir:l.sent ? '发' : '收', t, cls };
   };
   v.render = () => {
-    el.classList.toggle('hex', v.mode === 'hex');
-    el.innerHTML = data.length || notes.length ? (v.mode === 'hex' ? renderHex() : renderText()) : empty;
+    const all = lines();
+    el.innerHTML = all.length ? all.map(l => {
+      if (l.note) return `<div class="note">${html(noteLine(l.note))}</div>`;
+      const r = row(l);
+      return `<div class="hl${l.sent ? ' tx' : ''}"><span class="ts">${clock(r.at)}</span><span class="dir">${r.dir}</span>` +
+        `<span${r.cls ? ` class="${r.cls}"` : ''}>${html(r.t)}</span></div>`;
+    }).join('') : `<span class="note">${empty}</span>`;
     if (v.follow) el.scrollTop = el.scrollHeight;
     shown = true;
   };
-  v.setMode = mode => { v.mode = mode; localStorage.setItem('uartView', mode); v.follow = true; v.render(); };
+  // As shown, with the times
+  v.text = () => lines().map(l => {
+    if (l.note) return noteLine(l.note);
+    const r = row(l);
+    return `${clock(r.at)}  ${r.dir}  ${r.t}`;
+  }).join('\n') + '\n';
+  v.setMode = mode => { v.mode = mode; localStorage.setItem(key, mode); v.follow = true; v.render(); };
   v.setBreak = ms => { if (ms !== v.breakMs) { v.breakMs = ms; if (shown) v.render(); } };
+  // Times from before base: only the last one still counts, for data[0]
+  const trim = () => {
+    let keep = 0;
+    while (keep + 1 < stamps.length && stamps[keep + 1].pos <= base) keep++;
+    stamps = stamps.slice(keep);
+    notes = notes.filter(n => n.pos >= base);
+    gaps = gaps.filter(g => g.pos >= base);
+    sent = sent.filter(x => x.pos >= base);
+  };
   v.load = single(async () => {
     let bytes, reset, start, got, pauses;
+    const received = Date.now();
     try {
       const r = await fetch(`${url}?boot=${boot}&since=${next}`, { cache:'no-store' });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -902,18 +1432,22 @@ function uartView(id, url, file, empty) {
     const fresh = got.filter(n => !notes.some(o => o.pos === n.pos && o.text === n.text));
     if (!reset && !bytes.length && !fresh.length && shown) return;  // Nothing new: keep the page (and any selection)
     if (reset) {
-      data = bytes.slice(); base = start; notes = got; gaps = pauses;
+      data = bytes.slice(); base = start; notes = got; gaps = pauses; stamps = [{ pos:start, at:received }];
     } else {
       const joined = new Uint8Array(data.length + bytes.length);
       joined.set(data); joined.set(bytes, data.length);
       data = joined; notes = notes.concat(fresh).sort((a, b) => a.pos - b.pos); gaps = gaps.concat(pauses);
+      if (bytes.length) stamps.push({ pos:start, at:received });
     }
     if (data.length > KEEP) { base += data.length - KEEP; data = data.slice(data.length - KEEP); }
-    notes = notes.filter(n => n.pos >= base);
-    gaps = gaps.filter(g => g.pos >= base);
+    trim();
     v.render();
   });
-  // Text view: the text as shown; hex view: the bytes themselves (.bin)
+  // Where the output is now, for addSent: taken before sending, so that what
+  // comes back (an echo, a reply) shows after it
+  v.sendPos = () => base + data.length;
+  v.addSent = (pos, bytes, at) => { sent.push({ pos, bytes, at }); v.follow = true; v.render(); };
+  // Text view: the text as shown; hex view: the bytes received themselves (.bin)
   v.download = () => {
     const a = document.createElement('a');
     const binary = v.mode === 'hex';
@@ -922,12 +1456,49 @@ function uartView(id, url, file, empty) {
     a.click(); URL.revokeObjectURL(a.href);
   };
   // Only on the page: the next load continues after what was there
-  v.clear = () => { base += data.length; data = new Uint8Array(0); notes = []; gaps = []; v.follow = true; v.render(); };
+  v.clear = () => { base += data.length; data = new Uint8Array(0); trim(); v.follow = true; v.render(); };
   return v;
 }
-const uartLog = uartView('uartlog', '/api/uart', 'uart', '（暂无输出）');
-$('uview').value = uartLog.mode;
-$('uview').onchange = () => uartLog.setMode($('uview').value);
+// The controls of a stream page, by id prefix: <p>view (text / hex),
+// <p>clear, <p>refresh, <p>download, and the send bar <p>send, <p>eol,
+// <p>hex, <p>sendbtn, <p>msg
+function streamControls(p, view, sendUrl, placeholder) {
+  const seg = $(p + 'view');
+  const showMode = () => seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === view.mode));
+  seg.querySelectorAll('button').forEach(b => b.onclick = () => { view.setMode(b.dataset.v); showMode(); });
+  showMode();
+  $(p + 'refresh').onclick = view.load;
+  $(p + 'download').onclick = view.download;
+  $(p + 'clear').onclick = view.clear;
+  const input = $(p + 'send'), eol = $(p + 'eol'), hexBox = $(p + 'hex'), eolKey = p + 'Eol';
+  input.placeholder = placeholder;
+  // No line end unless chosen, kept for next time
+  eol.value = localStorage.getItem(eolKey) || 'none';
+  eol.onchange = () => localStorage.setItem(eolKey, eol.value);
+  hexBox.onchange = () => {
+    eol.disabled = hexBox.checked;
+    input.placeholder = hexBox.checked ? '十六进制，例如 05 10' : placeholder;
+  };
+  // Only with the button; the input stays, to send the same again
+  $(p + 'sendbtn').onclick = async () => {
+    const v = input.value;
+    if (!v) return;
+    const body = hexBox.checked ? { hex: v } : { text: v + { crlf:'\r\n', lf:'\n', cr:'\r', none:'' }[eol.value] };
+    // The bytes as the device decodes them (an invalid hex text is refused there)
+    const bytes = body.hex !== undefined ? new Uint8Array((v.replace(/[\s,:-]/g, '').match(/../g) || []).map(h => parseInt(h, 16)))
+      : new TextEncoder().encode(body.text);
+    const pos = view.sendPos(), at = Date.now();
+    try {
+      await postJson(sendUrl, body);
+      view.addSent(pos, bytes, at);
+      note(p + 'msg', '');  // Shown in the output; only an error is said below it
+    } catch (e) { show(p + 'msg', e.message); }
+  };
+}
+const rttLog = streamView({ id:'rttlog', url:'/api/rtt', file:'rtt', empty:'（暂无输出）', key:'rttView' });
+streamControls('r', rttLog, '/api/rtt/send', '发送到目标 RTT 下行通道 0');
+const uartLog = streamView({ id:'uartlog', url:'/api/uart', file:'uart', empty:'（暂无输出）', key:'uartView' });
+streamControls('u', uartLog, '/api/uart/send', '发送到目标串口');
 $('ubreak').onchange = async () => {
   const ms = Number($('ubreak').value);
   if (!Number.isInteger(ms) || ms < 0 || (ms > 0 && ms < 10) || ms > 60000) return show('umsg', '超时换行请输入 0（不换行）或 10 到 60000 之间的毫秒数');
@@ -938,35 +1509,18 @@ $('ubreak').onchange = async () => {
 // Serial settings changed on the page and not applied yet: status updates leave them alone
 const UART_CONTROLS = ['ubaud', 'udata', 'uparity', 'ustop'];
 let uartEdited = false;
-$('urefresh').onclick = uartLog.load;
-$('udownload').onclick = uartLog.download;
-$('uclear').onclick = uartLog.clear;
-$('uhex').onchange = () => {
-  $('ueol').disabled = $('uhex').checked;
-  $('usend').placeholder = $('uhex').checked ? '十六进制，例如 05 10，回车发送' : '发送到目标串口，回车发送';
-};
-async function uartSend() {
-  const v = $('usend').value;
-  if (!v) return;
-  const eol = { crlf:'\r\n', lf:'\n', cr:'\r', none:'' }[$('ueol').value];
-  const body = $('uhex').checked ? { hex: v } : { text: v + eol };
-  try { await postJson('/api/uart/send', body); $('usend').value = ''; note('umsg', ''); }
-  catch (e) { show('umsg', e.message); }
-}
-$('usendbtn').onclick = uartSend;
-$('usend').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); uartSend(); } };
 UART_CONTROLS.forEach(id => { $(id).oninput = () => { uartEdited = true; }; });
 $('ubaudsave').onclick = async () => {
   const v = Number($('ubaud').value);
-  if (!Number.isInteger(v) || v < 300 || v > 5000000) return show('umsg', '波特率请输入 300 到 5000000 之间的整数');
+  if (!Number.isInteger(v) || v < 300 || v > 5000000) return show('ubaudmsg', '波特率请输入 300 到 5000000 之间的整数');
   const body = { uart_baud: v, uart_data_bits: Number($('udata').value), uart_parity: $('uparity').value,
                  uart_stop_bits: Number($('ustop').value) };
   try {
     await postJson('/api/config', body);
     uartEdited = false;
-    show('umsg', `已设置为 ${v} ${body.uart_data_bits}${body.uart_parity}${body.uart_stop_bits} 并保存`, true);
+    show('ubaudmsg', `已设置为 ${v} ${body.uart_data_bits}${body.uart_parity}${body.uart_stop_bits} 并保存`, true);
     loadStatus();
-  } catch (e) { show('umsg', e.message); }
+  } catch (e) { show('ubaudmsg', e.message); }
 };
 
 let wifiList = [], wifiConnected = '', wifiEditing = null;
@@ -978,11 +1532,13 @@ async function loadWifi() {
   if (!data.items.length) { $('wlist').innerHTML = '<div class="empty">没有已保存的 Wi-Fi</div>'; return; }
   $('wlist').innerHTML = data.items.map((w, i) => {
     const badges = [];
-    if (w.ssid === data.connected) badges.push('<span class="badge">当前连接</span>');
+    const current = w.ssid === data.connected;
+    if (current) badges.push('<span class="badge green">当前连接</span>');
     if (!w.has_password) badges.push('<span class="badge gray">开放网络</span>');
     if (w.channel) badges.push(`<span class="badge gray">信道 ${w.channel}</span>`);
-    return `<div class="wifi"><span class="name">${esc(w.ssid)}</span>${badges.join('')}
-      <span class="ops"><button data-edit="${i}">编辑</button><button class="danger" data-del="${i}">删除</button></span></div>`;
+    return `<div class="item" style="align-items:center"><span class="item-ic${current ? ' on' : ''}">${ic('wifi')}</span>
+      <div class="item-b"><div class="item-t"><span class="name">${esc(w.ssid)}</span>${badges.join('')}</div></div>
+      <div class="item-r"><button class="btn sm" data-edit="${i}">编辑</button><button class="btn sm danger" data-del="${i}">删除</button></div></div>`;
   }).join('');
   $('wlist').querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editWifi(wifiList[b.dataset.edit]));
   $('wlist').querySelectorAll('[data-del]').forEach(b => b.onclick = () => removeWifi(wifiList[b.dataset.del]));
@@ -1191,20 +1747,21 @@ const loadFlm = single(async () => {
   const def = flmDefaultId(data);
   $('flist').innerHTML = data.items.map(f => {
     const badges = [];
-    if (f.id === data.active) badges.push('<span class="badge">当前目标在用</span>');
+    if (f.id === data.active) badges.push('<span class="badge green">当前目标在用</span>');
     if (f.id === data.forced) badges.push('<span class="badge red">强制使用</span>');
     if (f.id === def) badges.push(`<span class="badge" title="${f.id === data.default ? '' : '没有指定默认算法，取第一个没有规则的'}">默认</span>`);
-    const rules = f.rules.length ? f.rules.map(r => `<span class="badge gray">${sameRule(r, data.chip) ? '★ ' : ''}${esc(ruleText(r))}</span>`).join(' ')
+    const rules = f.rules.length ? f.rules.map(r => `<span class="badge gray">${sameRule(r, data.chip) ? '★ ' : ''}${esc(ruleText(r))}</span>`).join('')
                                  : '<span class="badge gray">无规则</span>';
-    return `<div class="flm"><div class="head"><span class="name">${esc(f.name)}</span>${badges.join('')}
-      <span class="ops"><button data-bind="${f.id}" ${data.chip ? '' : 'disabled title="目标未连接"'}>绑定当前芯片</button>
-      <button data-edit="${f.id}">编辑</button>
-      <button data-default="${f.id}">${f.id === data.default ? '取消默认' : '设为默认'}</button>
-      <button data-force="${f.id}">${f.id === data.forced ? '取消强制' : '强制使用'}</button>
-      <button class="danger" data-del="${f.id}">删除</button></span></div>
-      <div style="margin-top:4px">${rules}</div>
-      <div class="hint">${esc(f.device)}；Flash ${hex(f.flash_start)} 起 ${esc(kb(f.flash_size))}，扇区 ${esc(f.sectors)}，页 ${esc(bytes(f.page_size))}；
-      RAM ${hex(f.ram_start)} 起 ${esc(exactBytes(f.ram_size))}（至少 ${esc(exactBytes(f.required_ram))}）</div></div>`;
+    return `<div class="item"><span class="item-ic${f.id === data.active ? ' on' : ''}">${ic('layers')}</span><div class="item-b">
+      <div class="item-t"><span class="name">${esc(f.name)}</span>${badges.join('')}</div>
+      <div class="item-m">${esc(f.device)} · Flash <span class="mono">${hex(f.flash_start)}</span> 起 ${esc(kb(f.flash_size))} · 扇区 ${esc(f.sectors)} · 页 ${esc(bytes(f.page_size))}<br>
+      RAM <span class="mono">${hex(f.ram_start)}</span> 起 ${esc(exactBytes(f.ram_size))}（至少 ${esc(exactBytes(f.required_ram))}）</div>
+      <div class="chips">${rules}</div>
+      <div class="item-ops"><button class="btn sm" data-bind="${f.id}" ${data.chip ? '' : 'disabled title="目标未连接"'}>${ic('link')}绑定当前芯片</button>
+      <button class="btn sm" data-edit="${f.id}">编辑</button>
+      <button class="btn sm" data-default="${f.id}">${f.id === data.default ? '取消默认' : '设为默认'}</button>
+      <button class="btn sm" data-force="${f.id}">${f.id === data.forced ? '取消强制' : '强制使用'}</button>
+      <button class="btn sm danger" data-del="${f.id}">删除</button></div></div></div>`;
   }).join('');
   const find = id => data.items.find(f => f.id === Number(id));
   $('flist').querySelectorAll('[data-bind]').forEach(b => b.onclick = () => bindFlm(find(b.dataset.bind)));
@@ -1213,7 +1770,7 @@ const loadFlm = single(async () => {
   $('flist').querySelectorAll('[data-force]').forEach(b => b.onclick = () => forceFlm(find(b.dataset.force)));
   $('flist').querySelectorAll('[data-del]').forEach(b => b.onclick = () => removeFlm(find(b.dataset.del)));
 });
-function flmInfo(items) { $('flminfo').innerHTML = items ? kv(items) : ''; }
+function flmInfo(items) { $('flminfo').innerHTML = items ? kv(items) : ''; $('flminfo').style.marginTop = items ? '14px' : ''; }
 function flmRamHint() {
   const need = flmEditing ? flmEditing.required_ram : flmFile ? flmFile.required : 0;
   $('framhint').textContent = '算法代码、一页数据缓冲和栈都放在这段 RAM 里，烧录时其中的内容会被覆盖。' + (need ? `至少需要 ${need} 字节（${hex(need, 1)}），多出的部分用作栈。` : '');
@@ -1227,8 +1784,8 @@ function updateBindRow() {
 }
 function renderRules() {
   $('frules').innerHTML = flmRules.length ? flmRules.map((r, i) =>
-    `<div class="rule">${sameRule(r, flmData && flmData.chip) ? '<span class="badge">当前芯片</span>' : ''}${esc(ruleText(r))}<button data-rule="${i}">删除</button></div>`).join('')
-    : `<div class="hint">${flmEditing ? '没有规则：只作为默认算法候选，或者强制使用。' : '除了上面的绑定，没有其他规则。'}</div>`;
+    `<div class="rule"><span class="mono">${sameRule(r, flmData && flmData.chip) ? '<span class="badge">当前芯片</span> ' : ''}${esc(ruleText(r))}</span><button class="btn sm" data-rule="${i}">删除</button></div>`).join('')
+    : `<div class="none">${flmEditing ? '没有规则：只作为默认算法候选，或者强制使用。' : '除了上面的绑定，没有其他规则。'}</div>`;
   $('frules').querySelectorAll('[data-rule]').forEach(b => b.onclick = () => { flmRules.splice(Number(b.dataset.rule), 1); renderRules(); });
 }
 function resetFlmForm() {
@@ -1236,7 +1793,7 @@ function resetFlmForm() {
   $('fformtitle').textContent = '上传 FLM';
   $('fdrop').style.display = '';
   $('flmfile').value = '';
-  $('flmname').textContent = '点击选择 Flash 算法文件（.FLM，在芯片 CMSIS-Pack 的 Flash 目录下）';
+  $('flmname').textContent = '点击选择或拖入 .FLM 文件';
   ['fname', 'framstart', 'framsize', 'fmaddr', 'fmmask', 'fmvalue'].forEach(id => $(id).value = '');
   $('fbind').checked = true; $('fmanual').open = false;
   flmInfo(null); flmRamHint(); renderRules(); updateBindRow();
@@ -1257,6 +1814,7 @@ function editFlm(f) {
   $('fformtitle').textContent = '编辑 ' + f.name;
   $('fdrop').style.display = 'none';
   flmInfo([['设备', f.device], ['Flash', `${hex(f.flash_start)} 起 ${kb(f.flash_size)}`], ['扇区', f.sectors], ['页大小', bytes(f.page_size)], ['算法大小', bytes(f.image_size)]]);
+  $('flminfo').style.marginTop = '0';
   fillFlmSettings(f); flmRamHint(); updateBindRow();
   $('fsave').textContent = '保存'; $('fsave').disabled = false;
   $('fcancel').style.display = '';
@@ -1450,9 +2008,9 @@ function updateProgramForm() {
   $('pstart').disabled = !progFile || progBusy;
   // A protected chip does not run while the debugger is connected
   $('preset').disabled = $('pprotect').checked;
-  $('pstate').innerHTML = !t ? '' : status.gdb.connected ? '<span class="badge red">GDB 已连接</span>'
-    : t.attached ? `<span class="badge">${esc(t.core)}</span>` : t.external ? `<span class="badge gray">${esc(t.external_host)} 使用中</span>`
-    : '<span class="badge gray">目标未连接</span>';
+  $('pstate').innerHTML = !t ? '' : status.gdb.connected ? pill('bad', 'GDB 已连接，不能在这里烧录')
+    : t.attached ? pill('ok', '目标已连接 · ' + t.core) : t.external ? pill('info', t.external_host + ' 使用中')
+    : pill('gray', '目标未连接');
 }
 $('palgo').onchange = updateProgramForm;
 $('pprotect').onchange = updateProgramForm;
@@ -1460,7 +2018,7 @@ $('paddr').oninput = () => { progAddrAuto = !$('paddr').value.trim(); };
 $('pfile').onchange = async () => {
   const file = $('pfile').files[0];
   progFile = null; $('pinfo').innerHTML = ''; $('pmsg').textContent = ''; $('pprog').style.display = 'none';
-  $('pfilename').textContent = file ? `${file.name}（${bytes(file.size)}）` : '点击选择待烧录文件（.hex / .bin）';
+  $('pfilename').textContent = file ? `${file.name}（${bytes(file.size)}）` : '点击选择或拖入待烧录文件';
   if (file) {
     const size = n => n >= 1024 ? `${bytes(n)}（${n} 字节）` : n + ' 字节';
     try {
@@ -1472,7 +2030,7 @@ $('pfile').onchange = async () => {
         const segments = parseHex(await file.text());
         const total = segments.reduce((n, s) => n + s.data.length, 0), last = segments[segments.length - 1];
         progFile = { name:file.name, segments };
-        const info = [['格式', 'Intel HEX'], ['数据大小', size(total)], ['地址范围', `${hex(segments[0].addr)} - ${hex(last.addr + last.data.length - 1)}`],
+        const info = [['格式', 'Intel HEX'], ['数据大小', size(total)], ['地址范围', `${hex(segments[0].addr)} - ${hex(last.addr + last.data.length - 1)}`, 'mono'],
           ['数据段', segments.length <= 4 ? segments.map(s => `${hex(s.addr)}（${bytes(s.data.length)}）`).join('，') : segments.length + ' 段']];
         $('pinfo').innerHTML = kv(info);
       }
@@ -1706,7 +2264,7 @@ renderProgramAlgos();
 let fwFile = null;
 $('fw').onchange = () => {
   fwFile = $('fw').files[0] || null;
-  $('fwname').textContent = fwFile ? `${fwFile.name}（${kb(fwFile.size)}）` : '点击选择固件文件';
+  $('fwname').textContent = fwFile ? `${fwFile.name}（${kb(fwFile.size)}）` : '点击选择或拖入固件文件';
   $('upload').disabled = !fwFile;
   $('otamsg').textContent = '';
   if (fwFile && status && fwFile.size > status.ota.max_size) show('otamsg', '文件超过 OTA 分区大小');
@@ -1779,7 +2337,7 @@ let events = null, eventsRetry = 1000;
 function eventsOpen() { return events !== null && events.readyState === WebSocket.OPEN; }
 function setLive(on) {
   $('live').className = 'live' + (on ? ' on' : '');
-  $('live').textContent = on ? '实时' : '定时刷新';
+  $('live').textContent = on ? '实时连接' : '定时刷新';
   $('live').title = on ? '状态、日志、RTT 和串口输出会立即显示' : '实时连接已断开，正在重连；当前页面每隔几秒刷新';
 }
 // After the signal of that type, or everything when type is null
@@ -1823,7 +2381,8 @@ async function connectEvents() {
 
 setLive(false);
 connectEvents();
-switchTab('overview');
+route();
+if (!tabLoads(currentTab).some(([load]) => load === loadStatus)) loadStatus();
 </script>
 </body>
 </html>

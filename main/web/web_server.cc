@@ -148,6 +148,7 @@ void WebServer::Start() {
         {"/api/status", HTTP_GET, HandleStatus, this},
         {"/api/logs", HTTP_GET, HandleLogs, this},
         {"/api/rtt", HTTP_GET, HandleRtt, this},
+        {"/api/rtt/send", HTTP_POST, HandleRttSend, this},
         {"/api/uart", HTTP_GET, HandleUart, this},
         {"/api/uart/send", HTTP_POST, HandleUartSend, this},
         {"/api/access", HTTP_GET, HandleGetAccess, this},
@@ -598,18 +599,14 @@ esp_err_t WebServer::HandleUart(httpd_req_t* req) {
 #endif
 }
 
-// {"text": "..."} or {"hex": "0510"}: sent to the target on the bridged UART
-esp_err_t WebServer::HandleUartSend(httpd_req_t* req) {
-    if (!Self(req)->CheckAuth(req)) {
-        return ESP_OK;
-    }
-#if CONFIG_UART_BRIDGE_ENABLE
+// {"text": "..."} or {"hex": "0510"}: what the page sends to the target (UART,
+// RTT). False with the reason, for a 400 response.
+static bool ReadSendBody(httpd_req_t* req, std::string& data, std::string& error) {
     cJSON* json = ReadJsonBody(req);
     if (json == nullptr) {
-        return SendError(req, "400 Bad Request", "请求格式错误");
+        error = "请求格式错误";
+        return false;
     }
-    std::string data;
-    std::string error;
     if (const char* text = GetJsonString(json, "text")) {
         data = text;
     } else if (const char* hex = GetJsonString(json, "hex")) {
@@ -634,7 +631,18 @@ esp_err_t WebServer::HandleUartSend(httpd_req_t* req) {
     if (error.empty() && data.empty()) {
         error = "缺少要发送的内容";
     }
-    if (!error.empty()) {
+    return error.empty();
+}
+
+// See ReadSendBody: sent to the target on the bridged UART
+esp_err_t WebServer::HandleUartSend(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+#if CONFIG_UART_BRIDGE_ENABLE
+    std::string data;
+    std::string error;
+    if (!ReadSendBody(req, data, error)) {
         return SendError(req, "400 Bad Request", error);
     }
     size_t sent = UartBridge::GetInstance().Send(reinterpret_cast<const uint8_t*>(data.data()), data.size());
@@ -645,6 +653,22 @@ esp_err_t WebServer::HandleUartSend(httpd_req_t* req) {
 #else
     return SendError(req, "404 Not Found", "固件没有启用串口透传");
 #endif
+}
+
+// See ReadSendBody: written to the target's RTT down buffer 0
+esp_err_t WebServer::HandleRttSend(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    std::string data;
+    std::string error;
+    if (!ReadSendBody(req, data, error)) {
+        return SendError(req, "400 Bad Request", error);
+    }
+    if (!RttServer::GetInstance().Send(reinterpret_cast<const uint8_t*>(data.data()), data.size(), error)) {
+        return SendError(req, "503 Service Unavailable", error);
+    }
+    return SendOk(req);
 }
 
 // Debug services on the network that AccessControl guards, with their ports
