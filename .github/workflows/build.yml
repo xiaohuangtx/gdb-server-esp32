@@ -128,7 +128,7 @@ jobs:
           touch CHANGELOG_TEMP.md
           npx conventional-changelog -p conventionalcommits -i CHANGELOG_TEMP.md -s -r 2
           {
-            python3 tools/ci/release_notes.py dist
+            python3 tools/ci/release_notes.py dist --download-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
             tail -n +2 CHANGELOG_TEMP.md
           } > CHANGELOG.md
           cat CHANGELOG.md

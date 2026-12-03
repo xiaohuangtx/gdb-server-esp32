@@ -4,11 +4,12 @@
 File names come from tools/ci/package.sh:
   gdb-server-esp32-<version>-<target>-<full|ota>-<size>[-quad|-octal].bin
 Whether a firmware has the flm partition and OTA partitions is read from
-partitions/<size>.csv.
-
-usage: release_notes.py <dist> [partitions-dir]
+partitions/<size>.csv. With --download-url the file names link to
+<url>/<file name>, e.g. the release assets
+https://github.com/<owner>/<repo>/releases/download/<tag>.
 """
 
+import argparse
 import re
 import sys
 from pathlib import Path
@@ -85,11 +86,17 @@ def has_ota(partitions: Path, size: str) -> bool:
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
-        print(__doc__)
-        return 2
-    dist = Path(sys.argv[1])
-    partitions = Path(sys.argv[2] if len(sys.argv) > 2 else "partitions")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("dist", type=Path, help="directory with the packaged .bin files")
+    parser.add_argument("partitions", type=Path, nargs="?", default=Path("partitions"),
+                        help="directory with the partition tables (default: partitions)")
+    parser.add_argument("--download-url", default="", help="base URL the file names link to")
+    args = parser.parse_args()
+    dist, partitions = args.dist, args.partitions
+    base_url = args.download_url.rstrip("/")
+
+    def file_cell(name: str) -> str:
+        return f"[`{name}`]({base_url}/{name})" if base_url else f"`{name}`"
 
     firmware = {}  # (target, size, psram) -> {kind: file name}
     for f in sorted(dist.glob("*.bin")):
@@ -124,9 +131,9 @@ def main() -> int:
             files = firmware[key]
             variant = size + (f"-{psram}" if psram else "")
             flm = "" if all_flm else (" ✅ 有 |" if has_flm(partitions, size) else " ❌ 没有 |")
-            full = f"`{files['full']}`" if "full" in files else "-"
+            full = file_cell(files["full"]) if "full" in files else "-"
             if "ota" in files:
-                ota = f"`{files['ota']}`"
+                ota = file_cell(files["ota"])
             elif not has_ota(partitions, size):
                 ota = "不支持（没有 OTA 分区）"
             else:
