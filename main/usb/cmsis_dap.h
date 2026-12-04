@@ -29,9 +29,14 @@ class CmsisDap {
 public:
     // USB: the bulk endpoint size, one packet per USB transfer
     static constexpr size_t kUsbPacketSize = 64;
-    // Network: larger, every round trip over Wi-Fi takes milliseconds
-    static constexpr size_t kNetworkPacketSize = 512;
-    static constexpr size_t kMaxPacketSize = 512;
+    // Network: larger, every round trip over Wi-Fi takes milliseconds. The
+    // elaphureLink Keil driver ignores DAP_Info and assumes 1400 bytes: with
+    // "Cache Code" (on by default) it reads code in 1 KB blocks, a 1028-byte
+    // DAP_TransferBlock response, e.g. for the instruction at PC on every
+    // step. Its proxy takes each response from a single TCP read, so it must
+    // also fit in one segment (CONFIG_LWIP_TCP_MSS, 1440).
+    static constexpr size_t kNetworkPacketSize = 1400;
+    static constexpr size_t kMaxPacketSize = 1400;
 
     static CmsisDap& Usb();
     static CmsisDap& Network();

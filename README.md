@@ -14,7 +14,7 @@
 - RTT：TCP 端口 19021（和 J-Link 的 RTT telnet 端口相同）转发通道 0，双向收发。目标运行中也能用，可以和 GDB 同时使用；目标复位或换固件后自动重新查找控制块。管理后台「RTT」页也能直接查看输出和发送，并像 RTT Viewer 一样按虚拟终端分开显示
 - 串口透传：目标的串口通过 TCP 端口 19022 双向收发（相当于一个 Wi-Fi 串口线），波特率、数据位、校验、停止位可在管理后台设置；收到的内容一直缓存，管理后台「串口」页可以按文本或十六进制查看（每行带浏览器收到的时间）、发送文本或十六进制。有原生 USB 的芯片上，同一个串口也出现在 USB 上（USB 虚拟串口），可以和 USB CMSIS-DAP 同时使用
 - USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标（USB 虚拟串口不受影响）
-- 无线 CMSIS-DAP（elaphureLink 协议，TCP 3240）：Keil MDK 通过 elaphureLink 代理无线调试，OpenOCD（elaphureLink 版）、pyOCD（elaphureLink 插件）也能用；网络上用 512 字节的包。和 USB CMSIS-DAP 同一时刻只能有一个在用
+- 无线 CMSIS-DAP（elaphureLink 协议，TCP 3240）：Keil MDK 通过 elaphureLink 代理无线调试，OpenOCD（elaphureLink 版）、pyOCD（elaphureLink 插件）也能用；网络上用 1400 字节的包。和 USB CMSIS-DAP 同一时刻只能有一个在用
 - 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP；名称可以在管理后台改
 - Wi-Fi：保存多个 SSID，没有配置或连接超时就自动开启配网热点
 - 多个 GDB 连接：第一个连接控制目标；之后的连接是只读监视连接，不暂停目标，目标运行中也能读写内存，可用于 Cortex-Debug 的 Live Watch。监视连接一旦发出运行控制、断点、写寄存器、烧录或 `monitor` 命令，就接管为控制连接，替换掉旧的（例如 Wi-Fi 断线后残留的旧连接）
@@ -245,7 +245,7 @@ openocd -c "adapter driver cmsis-dap" -c "cmsis-dap backend elaphurelink" \
 说明：
 
 - 连接后先交换 12 字节的握手，之后传的都是标准 CMSIS-DAP 命令。设备从收到的字节流里按命令格式拆出完整的命令依次处理，一个 TCP 包里有多条命令、或者一条命令分在两个包里都可以；同一批到达的命令，回应一起发回
-- 包大小报 512 字节（USB 是 64 字节）：Wi-Fi 上每次往返要几毫秒，包越大往返越少。即便如此，下载和单步仍比 USB 慢
+- 包大小报 1400 字节（USB 是 64 字节）：Wi-Fi 上每次往返要几毫秒，包越大往返越少。即便如此，下载和单步仍比 USB 慢。elaphureLink 的 Keil 驱动不看设备报的包大小，固定按 1400 字节组包（读代码一次读 1 KB），回应也必须装进一个 TCP 包，所以不能比这个小，也不能超过 TCP MSS（1440）
 - 主机发出第一条访问目标的命令后，GDB 和 RTT 暂停访问目标，直到主机执行 `DAP_Disconnect` 或者断开连接（不像 USB 那样 3 秒没命令就恢复，因为 Keil 停在断点时可能很久不发命令）。Wi-Fi 断线没有正常断开时，约 25 秒后（TCP keepalive）才释放
 - 和 USB CMSIS-DAP 同一时刻只能有一个在用，后来的那个的命令会被拒绝
 - 只接受一个客户端，新连接会替换旧连接。协议本身没有密码，谁能连接由[访问控制](#访问控制)决定
