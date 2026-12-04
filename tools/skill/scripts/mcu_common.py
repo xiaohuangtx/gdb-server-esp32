@@ -35,7 +35,8 @@ def ctl_request(path, req, timeout=5):
     """向 rtt_tool.py 的控制端口(本机 TCP，端口记在控制文件里)发一个请求 -> 应答 dict。
     控制文件不存在抛 FileNotFoundError，进程不在了(连接被拒)抛 ConnectionRefusedError"""
     import json
-    info = json.load(open(path, encoding="utf-8"))
+    with open(path, encoding="utf-8") as f:
+        info = json.load(f)
     with socket.create_connection(("127.0.0.1", info["port"]), timeout=timeout) as s:
         s.sendall(json.dumps(req).encode() + b"\n")
         buf = b""
@@ -267,7 +268,9 @@ class Elf:
     def __init__(self, path):
         self.path = path
         try:
-            self._parse(open(path, "rb").read())
+            with open(path, "rb") as f:
+                data = f.read()
+            self._parse(data)
         except (struct.error, IndexError, ValueError) as e:
             raise ElfError("%s 损坏或不完整(%s)" % (path, e))
 
@@ -661,8 +664,10 @@ def list_serial_ports():
         vid = pid = None
         base = "/sys/class/tty/%s/device/.." % os.path.basename(p)
         try:
-            vid = int(open(base + "/idVendor").read(), 16)
-            pid = int(open(base + "/idProduct").read(), 16)
+            with open(base + "/idVendor") as f:
+                vid = int(f.read(), 16)
+            with open(base + "/idProduct") as f:
+                pid = int(f.read(), 16)
         except (OSError, ValueError):
             pass
         out.append((p, vid, pid))

@@ -37,7 +37,9 @@ lost = re.compile(a.lost_regex)
 ts = re.compile(a.ts_regex) if a.ts_regex else None
 gap_line = re.compile(a.gap_line)
 problems, n, last, last_host, line = [], 0, None, None, ""
-for raw in open(a.log, encoding="utf-8", errors="replace"):
+with open(a.log, encoding="utf-8", errors="replace") as f:
+    log_lines = f.read().splitlines()
+for raw in log_lines:
     line = raw.rstrip("\n")
     n += 1
     m = re.match(r"(\d\d):(\d\d):(\d\d)(?:\.\d+)? ", line)

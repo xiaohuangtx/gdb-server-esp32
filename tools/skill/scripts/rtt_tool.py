@@ -332,7 +332,9 @@ def shutdown(why, exit_main=True):
         mark("stopped (%s)" % why)
         log.flush()
     try:
-        if json.load(open(ctl_path, encoding="utf-8")).get("pid") == os.getpid():
+        with open(ctl_path, encoding="utf-8") as f:
+            mine = json.load(f).get("pid") == os.getpid()
+        if mine:
             os.remove(ctl_path)
     except (OSError, ValueError):
         pass

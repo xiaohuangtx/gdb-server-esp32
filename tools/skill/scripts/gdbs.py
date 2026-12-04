@@ -95,7 +95,9 @@ def env_port(name, default):
 def load_ihex(path):
     """Intel HEX -> {addr: byte}；和管理后台一样，重叠时文件里靠后的记录优先"""
     mem, base = {}, 0
-    for n, line in enumerate(open(path, encoding="ascii", errors="replace"), 1):
+    with open(path, encoding="ascii", errors="replace") as f:
+        text = f.read()
+    for n, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if not line:
             continue
@@ -130,7 +132,8 @@ def load_image(path, bin_addr=None):
     if path.lower().endswith(".bin"):
         if bin_addr is None:
             die(".bin 不含地址，要给 --addr")
-        return [(bin_addr, open(path, "rb").read())]
+        with open(path, "rb") as f:
+            return [(bin_addr, f.read())]
     if path.lower().endswith((".elf", ".axf", ".out")) and not is_elf(path):
         die("%s 不是 ELF 文件(TI 老版本的 .out 是 COFF 格式)：请让 IDE 另外输出 .hex" % path)
     if is_elf(path):  # 按文件头认(不看扩展名)：GCC .elf、Keil .axf、IAR/TI .out 都是 ELF
@@ -500,6 +503,9 @@ class NetProbe:
                 Http(self.host).call("GET", "/api/status")
                 print("### 已经 HTTP 登录，放行本机", file=sys.stderr)
 
+    def is_open(self):
+        return self.rsp is not None
+
     def control(self, what):
         """要控制连接才能做的事：IDE 持有控制连接时拒绝，除非 --takeover"""
         if self.rsp.watcher and not self.takeover:
@@ -706,9 +712,12 @@ class UsbProbe:
         self.port = env_port("GDBS_OCD_TCL_PORT", "6666")
         self.ocd = None
 
-    def open(self):
+    def open(self, watch=False):
         self.ocd = Ocd(self.port)
         return self.ocd
+
+    def is_open(self):
+        return self.ocd is not None
 
     def close(self):
         if self.ocd:
@@ -1020,6 +1029,8 @@ def cmd_flash(p, a):
     segs = load_image(a.file, a.addr)
     if describe_image(a.file, segs, keep, stamp):
         raise Fail("镜像会写到保护范围，拒绝烧录(确认要烧整片再去掉 --keep / GDBS_KEEP)", 3)
+    if not p.is_open():  # 镜像检查不需要目标：检查过了才连(连上就会停核)；batch 里已经连着
+        p.open()
     p.check_flash_access()
     # 读保护：Flash 读不出来、CPUID 能读，就当作开了读保护
     try:
@@ -1250,7 +1261,8 @@ def cmd_dump(p, a):
     if notes:
         print("### notes: " + notes, file=sys.stderr)
     if a.output:
-        open(a.output, "wb").write(data)
+        with open(a.output, "wb") as f:
+            f.write(data)
         print("%d B -> %s" % (len(data), a.output))
     elif a.hex:
         for o in range(0, len(data), 16):
@@ -1280,7 +1292,7 @@ def cmd_config(p, a):
 
 
 NO_PROBE = {"ping", "image", "usb_server", "logs", "dump", "config"}  # 不连调试端口
-SELF_OPEN = {"gdb", "send"}                                        # 自己管理连接
+SELF_OPEN = {"gdb", "send", "flash"}                               # 自己管理连接
 
 
 def build_parser():
@@ -1368,7 +1380,7 @@ def build_parser():
     return ap
 
 
-BATCH_DENY = NO_PROBE | SELF_OPEN | {"batch"}
+BATCH_DENY = NO_PROBE | {"gdb", "send", "batch"}
 WATCH_OK = {"read", "write", "verify", "status"}  # 网络方式用监视连接：目标不停
 # 只查看的 monitor 命令：调试器固件允许监视连接发，不接管控制权
 READONLY_MONITOR = {"help", "info", "rtt", "speed", "incremental", "faultcatch"}
@@ -1425,7 +1437,7 @@ def main():
             globals()["cmd_" + name](probe, a)
             return
         # 只读写内存(不需要停核、不需要控制权)：网络方式请求监视连接，目标不停
-        probe.open(watch=all(watch_step(step, sa) for step, sa, _ in steps)) if probe.kind == "net" else probe.open()
+        probe.open(watch=all(watch_step(step, sa) for step, sa, _ in steps))  # USB 方式忽略 watch
         for step, sa, argv in steps:
             if argv:
                 print("### " + " ".join(argv), flush=True)
