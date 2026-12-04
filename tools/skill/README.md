@@ -30,3 +30,18 @@ python3 tools/skill/scripts/gdbs.py -h
 ```
 
 只有回溯调用栈、按类型打印变量时才要 `arm-none-eabi-gdb`（`gdbs.py gdb` 子命令）。
+
+## 测试
+
+改了 `scripts/` 下的脚本之后跑一遍离线测试（不需要调试器、目标板和 arm-none-eabi 工具链，约 20 秒）：
+
+```sh
+python3 tools/skill/tests/run_all.py            # 全部
+python3 tools/skill/tests/run_all.py -k elf     # 只跑名字里带 elf 的
+```
+
+测试用假的调试器、OpenOCD、RTT 端口和伪终端检查：ELF 解析（和工具链的结果逐字节对比）、哪些命令会停核、IDE 占着时的拦截、烧录检查、RTT/串口采集、串口（Windows 分支用模拟的系统接口）、mDNS。每个测试文件开头写着它测什么。
+
+用自己工程的真实固件验证 ELF 解析：`MCU_DEBUG_SAMPLES=<工程目录> python3 tools/skill/tests/run_all.py -k Samples`，会把目录里的 .elf/.axf/.out 和同一次编译生成的 .hex 逐字节对比（多个目录用 `:` 分隔，Windows 用 `;`）。
+
+测试替代不了上板验证：它们只能证明脚本对调试器协议的理解和对文件的处理是对的。
