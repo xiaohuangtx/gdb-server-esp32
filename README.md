@@ -17,7 +17,7 @@
 - 无线 CMSIS-DAP（elaphureLink 协议，TCP 3240）：Keil MDK 通过 elaphureLink 代理无线调试，OpenOCD（elaphureLink 版）、pyOCD（elaphureLink 插件）也能用；网络上用 1400 字节的包。和 USB CMSIS-DAP 同一时刻只能有一个在用
 - 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP；名称可以在管理后台改
 - Wi-Fi：保存多个 SSID，没有配置或连接超时就自动开启配网热点
-- 多个 GDB 连接：第一个连接控制目标；之后的连接是只读监视连接，不暂停目标，目标运行中也能读写内存，可用于 Cortex-Debug 的 Live Watch。监视连接一旦发出运行控制、断点、写寄存器、烧录或 `monitor` 命令，就接管为控制连接，替换掉旧的（例如 Wi-Fi 断线后残留的旧连接）
+- 多个 GDB 连接：第一个连接控制目标；之后的连接是只读监视连接，不暂停目标，目标运行中也能读写内存，可用于 Cortex-Debug 的 Live Watch。客户端也可以在第一个包 `qSupported` 里带上 `gdbs-watch+`，即使没有控制连接也作为监视连接、不暂停目标（`tools/skill` 的脚本读写内存时就这样用）。监视连接一旦发出运行控制、断点、写寄存器、烧录或 `monitor` 命令（只查看的 `help`、`info`、不带参数的 `rtt` / `speed` / `incremental` / `faultcatch` 除外），就接管为控制连接，替换掉旧的（例如 Wi-Fi 断线后残留的旧连接）
 - 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟、RTT 搜索范围和 mDNS 名称，烧录 hex / bin 文件，上传 FLM 烧录算法，管理 Wi-Fi，升级本设备固件（OTA，4MB 版本没有），查看运行日志和 RTT 输出，设置谁能连接调试端口
 - 访问控制：设置管理密码后，调试端口（GDB、RTT、串口透传、elaphureLink）只接受白名单里的电脑和最近登录过管理后台的电脑（默认放行 8 小时）；不用的服务可以在后台关闭。没设密码时不拦截，见[访问控制](#访问控制)
 - BOOT 按键：长按进入 Wi-Fi 配网

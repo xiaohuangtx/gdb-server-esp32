@@ -18,15 +18,24 @@
  * "target extended-remote <device>:3333".
  *
  * The first client is the primary session: it controls the target, which is
- * halted when it connects. When it disconnects breakpoints and watchpoints
- * are removed and the target resumes.
+ * halted when its first packet arrives. When it disconnects breakpoints and
+ * watchpoints are removed and the target resumes.
+ *
+ * A client may ask to watch instead, by "gdbs-watch+" among the features of
+ * its qSupported (its first packet): it is then a watch session even when no
+ * primary session is open, and the target keeps running. The qSupported
+ * reply then has "gdbs-watch+" and "gdbs-control=1" if a primary session is
+ * open, else "gdbs-control=0". Tools that only read or write memory use it
+ * (tools/skill/scripts/gdbs.py).
  *
  * Clients connecting while a primary session is open are read-only watch
  * sessions (cortex-debug "liveWatch" opens a second GDB this way): the target
  * is not halted, memory can be read and written while it runs, and they are
  * told the target is stopped, with the last registers read. A watch session
  * that sends run control, breakpoints, register writes, flash programming or
- * a monitor command takes over as the primary session, replacing the old one
+ * a monitor command (but the ones that only show something: help, info, rtt,
+ * speed, incremental, faultcatch without an argument) takes over as the
+ * primary session, replacing the old one
  * (e.g. GDB reconnecting after Wi-Fi dropped the old connection without
  * closing it).
  *
@@ -68,6 +77,10 @@ private:
         Session(int fd, std::string client) : client(std::move(client)), connection(fd) {}
         std::string client;  // IP address
         bool primary = false;
+        // Connected while no primary session was open: its first packet
+        // decides between primary and watch session
+        bool pending = false;
+        bool watch = false;  // Asked to watch ("gdbs-watch+")
         GdbConnection connection;
     };
 
@@ -133,6 +146,7 @@ private:
 
     // Of the session whose packet is being handled
     GdbConnection* connection_ = nullptr;
+    Session* current_ = nullptr;
     int listen_fd_ = -1;
     std::vector<std::unique_ptr<Session>> sessions_;
     Session* primary_ = nullptr;

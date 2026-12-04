@@ -179,13 +179,15 @@ void GdbServer::AcceptClients() {
         sessions_.push_back(std::make_unique<Session>(fd, client));
         Session& session = *sessions_.back();
         if (primary_ == nullptr) {
+            // Its first packet decides (ServeSession): a watch request leaves
+            // the target running, anything else halts it
+            session.pending = true;
             ESP_LOGI(TAG, "GDB connected from %s", client.c_str());
-            StartPrimary(session);
-            continue;
+        } else {
+            ESP_LOGI(TAG, "GDB connected from %s, read-only while %s has control", client.c_str(),
+                     primary_->client.c_str());
         }
-        ESP_LOGI(TAG, "GDB connected from %s, read-only while %s has control", client.c_str(),
-                 primary_->client.c_str());
-        size_t watchers = sessions_.size() - 1;
+        size_t watchers = sessions_.size() - (primary_ != nullptr ? 1 : 0);
         if (watchers > kMaxWatchSessions) {
             for (auto& other : sessions_) {
                 if (!other->primary) {
@@ -246,6 +248,9 @@ void GdbServer::CloseSession(Session* session) {
     if (session == primary_) {
         EndPrimary();
     }
+    if (current_ == session) {
+        current_ = nullptr;
+    }
     ESP_LOGI(TAG, "GDB from %s disconnected", session->client.c_str());
     if (connection_ == &session->connection) {
         connection_ = nullptr;
@@ -297,6 +302,29 @@ void GdbServer::UpdateStatus() {
     status_ = status;
 }
 
+// Monitor commands that only show something: a watch session may send them
+static bool IsReadOnlyMonitor(const std::string& packet) {
+    std::string hex = packet.substr(strlen("qRcmd,"));
+    std::string command(hex.size() / 2, '\0');
+    command.resize(HexDecode(hex.data(), hex.size(), reinterpret_cast<uint8_t*>(command.data()), command.size()));
+    return command == "help" || command == "info" || command == "rtt" || command == "speed" ||
+           command == "incremental" || command == "faultcatch";
+}
+
+// First packet of a client asking to watch: qSupported with "gdbs-watch+"
+static bool IsWatchRequest(const std::string& packet) {
+    if (packet.rfind("qSupported", 0) != 0) {
+        return false;
+    }
+    size_t pos = packet.find("gdbs-watch+");
+    if (pos == std::string::npos) {
+        return false;
+    }
+    char before = packet[pos - 1];
+    size_t end = pos + strlen("gdbs-watch+");
+    return (before == ':' || before == ';') && (end == packet.size() || packet[end] == ';');
+}
+
 // What only the primary session may do: a watch session sending it takes over
 static bool IsControlPacket(const std::string& packet) {
     switch (packet.empty() ? '\0' : packet[0]) {
@@ -313,7 +341,7 @@ static bool IsControlPacket(const std::string& packet) {
         case 'v':
             return packet.rfind("vCont;", 0) == 0 || packet.rfind("vFlash", 0) == 0;
         case 'q':
-            return packet.rfind("qRcmd,", 0) == 0;
+            return packet.rfind("qRcmd,", 0) == 0 && !IsReadOnlyMonitor(packet);
         default:
             return false;
     }
@@ -321,9 +349,29 @@ static bool IsControlPacket(const std::string& packet) {
 
 bool GdbServer::ServeSession(Session& session, std::string& packet) {
     connection_ = &session.connection;
-    switch (session.connection.Read(packet, 0)) {
+    current_ = &session;
+    GdbConnection::Event event = session.connection.Read(packet, 0);
+    if (event == GdbConnection::Event::kClosed) {
+        return false;
+    }
+    if (event == GdbConnection::Event::kTimeout) {
+        return true;
+    }
+    if (session.pending) {
+        session.pending = false;
+        session.watch = event == GdbConnection::Event::kPacket && IsWatchRequest(packet);
+        if (session.watch) {
+            ESP_LOGI(TAG, "GDB from %s watches, the target keeps running", session.client.c_str());
+        } else if (primary_ == nullptr) {
+            StartPrimary(session);
+            connection_ = &session.connection;
+        } else {
+            ESP_LOGI(TAG, "GDB from %s is read-only while %s has control", session.client.c_str(),
+                     primary_->client.c_str());
+        }
+    }
+    switch (event) {
         case GdbConnection::Event::kClosed:
-            return false;
         case GdbConnection::Event::kTimeout:
             return true;
         case GdbConnection::Event::kInterrupt:
@@ -550,6 +598,9 @@ bool GdbServer::HandleQuery(const std::string& packet) {
         std::lock_guard<std::recursive_mutex> lock(Probe::GetInstance().GetMutex());
         if (Probe::GetInstance().GetFlash() != nullptr) {
             features += ";qXfer:memory-map:read+";
+        }
+        if (current_ != nullptr && current_->watch) {
+            features += primary_ != nullptr ? ";gdbs-watch+;gdbs-control=1" : ";gdbs-watch+;gdbs-control=0";
         }
         connection_->Send(features);
     } else if (packet == "QStartNoAckMode") {
