@@ -129,3 +129,58 @@ jobs:
           retention-days: 7
           path: dist/
           if-no-files-found: error
+
+  # Every push to main (including a merged PR) replaces the "dev" pre-release
+  # with the firmware of this build, so that only the latest build is kept.
+  # It is a separate job after all builds instead of a step in the matrix, so
+  # that it publishes once, and only when every build passed.
+  prerelease:
+    name: Publish dev pre-release
+    needs: [lint, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: dev
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download firmware of all chips
+        uses: actions/download-artifact@v8
+        with:
+          pattern: firmware-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate release notes
+        run: |
+          version=$(sed -nE 's/^set\(PROJECT_VER[[:space:]]+"([^"]+)"\)$/\1/p' CMakeLists.txt | head -n1)
+          echo "TITLE=开发版 v$version-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          last=$(git describe --tags --abbrev=0 --match 'v*.*.*' 2>/dev/null || true)
+          {
+            echo "main 分支最新提交 $GITHUB_SHA 的自动构建，未经测试，每次提交都会被覆盖；正式版本请看 [Releases]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest)。"
+            echo
+            python3 tools/ci/release_notes.py dist --download-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
+            echo "## ${last:+自 $last 以来的}提交"
+            echo
+            git log --no-merges --format='- %s (%h)' ${last:+$last..}HEAD | head -n 50
+          } > NOTES.md
+          cat NOTES.md
+
+      - name: Replace the dev pre-release
+        run: |
+          # Delete the previous dev release and its tag, then recreate both at
+          # this commit (the file names contain the commit, so the old assets
+          # could not just be overwritten)
+          gh release delete "$TAG" --cleanup-tag --yes || true
+          gh release create "$TAG" dist/*.bin \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --notes-file NOTES.md \
+            --prerelease \
+            --latest=false
