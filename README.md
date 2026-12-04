@@ -415,30 +415,30 @@ GDB 认得异常栈帧，`bt` 会经过 `<signal handler called>` 回溯到出�
 `tools/skill/` 是一个 MCU 调试 skill（[SKILL.md](tools/skill/SKILL.md) 加几个 Python 脚本），让 AI Agent 通过本设备调试目标板：
 
 - 查看目标状态，烧录 hex / bin / elf。烧录前先检查：镜像会不会写到 bootloader / 参数区、目标有没有读保护、板上的产品标识和镜像是否一致，不对就不烧
-- 读写内存和变量（可按 elf 里的符号名）、GDB 批处理、故障分析、确认板上跑的是不是某个固件
+- 读写内存、变量（可按 elf 里的符号名）和寄存器，发 monitor 命令、在一个连接里连续做几件事，故障分析（定位到函数和源码行），确认板上跑的是不是某个固件
 - 在后台把 RTT 和目标串口记录到同一个带时间的日志里，按行发命令并等待结果，检查日志有没有断线、丢行
 
-调试走网络时，脚本直接用 GDB 远程协议连 3333 端口，RTT、串口也走 TCP 端口，不需要登录管理后台。只有设备日志、串口缓存和设置这几项用 HTTP。走 USB 时用 OpenOCD 驱动本设备的 CMSIS-DAP，目标串口用 USB 虚拟串口。
+调试走网络时，脚本直接用 GDB 远程协议连 3333 端口，RTT、串口也走 TCP 端口，不需要登录管理后台。只有设备日志、串口缓存和设置这几项用 HTTP。走 USB 时用 OpenOCD 驱动本设备的 CMSIS-DAP，目标串口用 USB 虚拟串口。Windows、Linux、macOS 都能用。
 
 **安装**：把 `tools/skill` 复制或链接到所用 Agent 读取 skill 的目录下，目录名用 `mcu-debug`：
 
 ```bash
-ln -s "$(pwd)/tools/skill" <Agent 的 skill 目录>/mcu-debug
+ln -s "$(pwd)/tools/skill" <Agent 的 skill 目录>/mcu-debug                 # macOS / Linux
+mklink /J "<Agent 的 skill 目录>\mcu-debug" "%CD%\tools\skill"             # Windows(cmd)
 ```
 
 **使用**：告诉 Agent 设备地址（如 `gdb-a1b2c3.local` 或 IP），或者说明设备是用 USB 接的、目标芯片是什么型号，然后直接说要做的事，例如「把 build/app.hex 烧进去，看 RTT 日志里启动是否正常」。设了管理密码时，在管理后台「设置 → 访问控制」把电脑加入白名单，就不用把密码告诉 Agent。
 
-需要 Python 3；烧 elf、按符号读写、GDB 批处理还需要 `arm-none-eabi-*` 工具链；走 USB 时需要 OpenOCD。脚本也可以自己在命令行里用：
+走网络时只需要 Python 3：elf 的烧录数据、符号和源码行由脚本自己解析，不需要 `arm-none-eabi-*` 工具链（只有回溯调用栈、按类型打印变量时才要 `arm-none-eabi-gdb`）；走 USB 时需要 OpenOCD。脚本也可以自己在命令行里用（Windows 上把 `python3` 换成 `py -3`）：
 
 ```bash
-export GDBS_HOST=gdb-a1b2c3.local
-python3 tools/skill/scripts/gdbs.py status
-python3 tools/skill/scripts/gdbs.py flash build/app.hex
-python3 tools/skill/scripts/gdbs.py read g_counter --elf build/app.elf
+python3 tools/skill/scripts/gdbs.py --host gdb-a1b2c3.local status
+python3 tools/skill/scripts/gdbs.py --host gdb-a1b2c3.local flash build/app.hex
+python3 tools/skill/scripts/gdbs.py --host gdb-a1b2c3.local read g_counter --elf build/app.elf
 python3 tools/skill/scripts/gdbs.py -h
 ```
 
-> 网络方式下，没有别的 GDB 连着时，脚本连上 3333 就会让目标暂停，命令结束后继续运行（和 GDB 连接一样）。不能停的目标（例如正在驱动电机）在 IDE 已连着时操作（此时脚本是只读监视连接，不暂停目标），或者改用 USB。
+> 网络方式下，脚本读写内存、`verify`、`status` 用监视连接，不暂停目标；读寄存器、复位、烧录、故障分析要控制连接，没有别的 GDB 连着时会让目标暂停，命令结束后继续运行。本设备固件太旧（不支持 `gdbs-watch+`）时读内存也会暂停，脚本会提示升级。
 
 ## 常见问题
 
