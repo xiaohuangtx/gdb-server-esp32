@@ -130,7 +130,7 @@ void WebServer::Start() {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     // Programming the target runs the flash drivers here, as the GDB server task does
     config.stack_size = 8192;
-    config.max_uri_handlers = 40;
+    config.max_uri_handlers = 48;
     config.max_open_sockets = kMaxOpenSockets;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 10;
@@ -186,6 +186,15 @@ void WebServer::Start() {
     for (auto& uri : uris) {
         httpd_register_uri_handler(server_, &uri);
     }
+    // The tabs of admin.html (nav a[data-tab]), opened by path; overview is "/"
+    static const char* const kTabs[] = {
+        "/rtt", "/uart", "/program", "/flm", "/settings", "/wifi", "/ota", "/system",
+    };
+    for (auto tab : kTabs) {
+        httpd_uri_t uri = {tab, HTTP_GET, HandleIndex, this};
+        httpd_register_uri_handler(server_, &uri);
+    }
+    httpd_register_err_handler(server_, HTTPD_404_NOT_FOUND, HandleNotFound);
     // Before events_server_: CheckSoon uses it once that is set
     if (soon_timer_ == nullptr) {
         esp_timer_create_args_t args = {};
@@ -321,6 +330,20 @@ esp_err_t WebServer::HandleIndex(httpd_req_t* req) {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     // EMBED_TXTFILES appends a NUL terminator
     return httpd_resp_send(req, admin_html_start, admin_html_end - admin_html_start - 1);
+}
+
+// Any other page the browser opens gets the index too: an old link with the tab
+// encoded into the path (/%23/rtt), which the page still finds, or a mistyped one
+esp_err_t WebServer::HandleNotFound(httpd_req_t* req, httpd_err_code_t error) {
+    char accept[128] = {};
+    httpd_req_get_hdr_value_str(req, "Accept", accept, sizeof(accept));
+    if (req->method != HTTP_GET || strncmp(req->uri, "/api/", 5) == 0 || strstr(accept, "text/html") == nullptr) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Nothing matches the given URI");
+        return ESP_FAIL;
+    }
+    // No handler matched, so user_ctx is not ours
+    req->user_ctx = &GetInstance();
+    return HandleIndex(req);
 }
 
 static const char* CoreStateName(Probe::CoreState state) {

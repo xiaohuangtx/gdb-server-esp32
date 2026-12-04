@@ -370,18 +370,18 @@ a.tile:hover { border-color:var(--accent); }
     <div class="logo"><svg class="i"><use href="#i-chip"/></svg></div>
     <div class="brand-t"><div id="devname">gdb-server-esp32</div><div class="ver" id="hdrver"></div></div>
   </div>
-  <nav>
+  <nav><!-- Each tab is opened by its path, which web_server.cc (kTabs) serves -->
     <div class="nav-g">调试</div>
-    <a data-tab="overview" href="#/overview"><svg class="i"><use href="#i-dash"/></svg>概览</a>
-    <a data-tab="rtt" href="#/rtt"><svg class="i"><use href="#i-term"/></svg>RTT</a>
-    <a data-tab="uart" href="#/uart" id="uarttab"><svg class="i"><use href="#i-serial"/></svg>串口</a>
-    <a data-tab="program" href="#/program"><svg class="i"><use href="#i-zap"/></svg>烧录</a>
-    <a data-tab="flm" href="#/flm"><svg class="i"><use href="#i-layers"/></svg>Flash 算法</a>
+    <a data-tab="overview" href="/"><svg class="i"><use href="#i-dash"/></svg>概览</a>
+    <a data-tab="rtt" href="/rtt"><svg class="i"><use href="#i-term"/></svg>RTT</a>
+    <a data-tab="uart" href="/uart" id="uarttab"><svg class="i"><use href="#i-serial"/></svg>串口</a>
+    <a data-tab="program" href="/program"><svg class="i"><use href="#i-zap"/></svg>烧录</a>
+    <a data-tab="flm" href="/flm"><svg class="i"><use href="#i-layers"/></svg>Flash 算法</a>
     <div class="nav-g">设备</div>
-    <a data-tab="settings" href="#/settings"><svg class="i"><use href="#i-sliders"/></svg>设置</a>
-    <a data-tab="wifi" href="#/wifi"><svg class="i"><use href="#i-wifi"/></svg>Wi-Fi</a>
-    <a data-tab="ota" href="#/ota"><svg class="i"><use href="#i-upload"/></svg>固件升级</a>
-    <a data-tab="system" href="#/system"><svg class="i"><use href="#i-activity"/></svg>系统</a>
+    <a data-tab="settings" href="/settings"><svg class="i"><use href="#i-sliders"/></svg>设置</a>
+    <a data-tab="wifi" href="/wifi"><svg class="i"><use href="#i-wifi"/></svg>Wi-Fi</a>
+    <a data-tab="ota" href="/ota"><svg class="i"><use href="#i-upload"/></svg>固件升级</a>
+    <a data-tab="system" href="/system"><svg class="i"><use href="#i-activity"/></svg>系统</a>
   </nav>
   <div class="side-foot">
     <span class="live" id="live"></span>
@@ -870,12 +870,28 @@ function switchTab(name) {
     }, 1000);
   }
 }
-// The tab is in the address (#/rtt), so reloading the page stays on it
+// The tab is in the path (/rtt), so reloading the page stays on it. Old links
+// put it in the fragment (#/rtt), which some apps encode into the path (/%23/rtt)
 function route() {
-  const name = location.hash.replace(/^#\/?/, '');
-  switchTab(document.querySelector(`nav a[data-tab="${CSS.escape(name)}"]`) ? name : 'overview');
+  let path = location.hash.startsWith('#/') ? location.hash.slice(1) : location.pathname;
+  try { path = decodeURIComponent(path); } catch (e) {}
+  let name = path.replace(/^[\/#]+|\/+$/g, '');
+  if (!document.querySelector(`nav a[data-tab="${CSS.escape(name)}"]`)) name = 'overview';
+  const want = name === 'overview' ? '/' : '/' + name;
+  if (location.pathname + location.search + location.hash !== want) history.replaceState(null, '', want);
+  switchTab(name);
 }
-window.onhashchange = route;
+window.onpopstate = route;
+// Switch tabs in place rather than loading the page again
+document.addEventListener('click', e => {
+  const a = e.target.closest('nav a[data-tab], a.tile');
+  if (!a || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  const href = a.getAttribute('href');
+  if (href === location.pathname) return;
+  history.pushState(null, '', href);
+  route();
+});
 
 const RDP_LEVEL = { 0:'Level 0（无保护）', 1:'Level 1（Flash 不能读写；「烧录」页勾选「烧录前解除读保护」后烧录）', 2:'Level 2（永久锁死）', [-1]:'读不到' };
 const STATE = { running:['运行中', 'ok'], halted:['已暂停', 'warn'], sleeping:['睡眠', 'ok'], lockup:['锁死（Lockup）', 'bad'], unknown:['未知', 'gray'] };
@@ -960,7 +976,7 @@ async function loadFault() {
 
 // A service on the overview: [state class, state, detail]
 function tile(icon, name, port, [cls, state, detail], link) {
-  const tag = link ? `a class="tile" href="#/${link}"` : 'div class="tile"';
+  const tag = link ? `a class="tile" href="/${link}"` : 'div class="tile"';
   return `<${tag}><div class="tile-h"><span class="tile-ic ${cls}">${ic(icon)}</span>${esc(name)}` +
     `${port ? `<span class="port">:${port}</span>` : ''}</div>` +
     `<div class="tile-s"><span class="dot ${cls}"></span>${esc(state)}</div><div class="tile-d">${esc(detail)}</div></${link ? 'a' : 'div'}>`;

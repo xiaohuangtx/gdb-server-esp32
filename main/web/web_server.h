@@ -78,6 +78,7 @@ private:
     bool ReceiveFirmware(httpd_req_t* req, std::string& error);
 
     static esp_err_t HandleIndex(httpd_req_t* req);
+    static esp_err_t HandleNotFound(httpd_req_t* req, httpd_err_code_t error);
     static esp_err_t HandleStatus(httpd_req_t* req);
     static esp_err_t HandleLogs(httpd_req_t* req);
     static esp_err_t HandleRtt(httpd_req_t* req);
