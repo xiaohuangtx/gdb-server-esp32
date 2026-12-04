@@ -1246,6 +1246,14 @@ void GdbServer::HandleMonitor(const std::string& command) {
                 snprintf(text, sizeof(text), "Flash:       %s, %lu KB at 0x%08lx, sectors ", flash->GetName().c_str(),
                          (unsigned long)(flash->GetSize() / 1024), (unsigned long)flash->GetStart());
                 Output(text + DescribeSectors(flash->GetRegions()) + "\n");
+                if (flash->GetReadableSize() < flash->GetSize()) {
+                    snprintf(text, sizeof(text),
+                             "             readable up to 0x%08lx (%lu KB): the algorithm also covers bigger "
+                             "chips\n",
+                             (unsigned long)(flash->GetStart() + flash->GetReadableSize()),
+                             (unsigned long)(flash->GetReadableSize() / 1024));
+                    Output(text);
+                }
             } else {
                 Output("Flash:       no driver for this chip, \"load\" will not work.\n"
                        "             Upload its .FLM on the admin page (Flash algorithms).\n");

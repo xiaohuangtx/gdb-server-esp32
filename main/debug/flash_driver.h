@@ -33,6 +33,10 @@ public:
     virtual uint32_t GetWriteSize() const = 0;
     // Value of erased bytes, also used to fill up partial write units
     virtual uint8_t GetErasedValue() const { return 0xFF; }
+    // How much of it, from GetStart(), the debug port can read: less when one
+    // algorithm covers several sizes and this chip is a smaller one. Only for
+    // showing and for erasing everything; GDB and programming use GetSize().
+    virtual uint32_t GetReadableSize() const { return GetSize(); }
 
     virtual bool Erase(uint32_t addr, uint32_t length) = 0;
     virtual bool Program(uint32_t addr, const uint8_t* data, size_t length) = 0;

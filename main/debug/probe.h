@@ -105,6 +105,7 @@ public:
         std::string flash;
         uint32_t flash_start = 0;
         uint32_t flash_size = 0;
+        uint32_t flash_readable = 0;  // FlashDriver::GetReadableSize()
         int flm_id = -1;  // GetFlmId()
         FlmRule chip = {};  // GetChip(), valid while attached
         int rdp_level = -1;  // Read protection of an STM32F0 / F1 / F3 (or compatible), -1 if not one

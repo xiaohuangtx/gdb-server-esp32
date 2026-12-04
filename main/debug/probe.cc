@@ -155,6 +155,7 @@ bool Probe::Attach() {
         status_.flash = flash_->GetName();
         status_.flash_start = flash_->GetStart();
         status_.flash_size = flash_->GetSize();
+        status_.flash_readable = flash_->GetReadableSize();
     }
     status_.flm_id = flm_id_;
     status_.chip = chip_;
@@ -182,7 +183,9 @@ void Probe::DetectFlash() {
     }
     std::vector<uint8_t> record;
     if (id >= 0 && store.Read(id, &record)) {
-        flash_.reset(new FlmFlash(dap_, core_, std::move(record)));
+        auto flm = std::make_unique<FlmFlash>(dap_, core_, std::move(record));
+        flm->ProbeReadableSize();
+        flash_ = std::move(flm);
         flm_id_ = id;
     }
 }
@@ -197,6 +200,7 @@ void Probe::RedetectFlash() {
     status_.flash = flash_ ? flash_->GetName() : "";
     status_.flash_start = flash_ ? flash_->GetStart() : 0;
     status_.flash_size = flash_ ? flash_->GetSize() : 0;
+    status_.flash_readable = flash_ ? flash_->GetReadableSize() : 0;
     status_.flm_id = flm_id_;
     status_.chip = chip_;
 }

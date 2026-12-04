@@ -372,6 +372,7 @@ static void AddTargetStatus(cJSON* json) {
     cJSON_AddStringToObject(target_json, "flash", target.flash.c_str());
     cJSON_AddNumberToObject(target_json, "flash_start", target.flash_start);
     cJSON_AddNumberToObject(target_json, "flash_size", target.flash_size);
+    cJSON_AddNumberToObject(target_json, "flash_readable", target.flash_readable);
     cJSON_AddNumberToObject(target_json, "flm_id", target.flm_id);
     cJSON_AddStringToObject(target_json, "state", CoreStateName(target.state));
     cJSON_AddNumberToObject(target_json, "fault", target.attached ? target.fault : 0);

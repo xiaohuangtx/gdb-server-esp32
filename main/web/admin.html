@@ -1026,7 +1026,8 @@ const loadStatus = single(async () => {
   $('tsub').textContent = sub;
   $('ticon').className = 'hero-ic ' + cls;
   const target = [['IDCODE', t.attached ? hex(t.idcode) : '-', 'mono'],
-    ['Flash', t.flash ? `${hex(t.flash_start)} 起 ${kb(t.flash_size)}` : '-'],
+    ['Flash', t.flash ? `${hex(t.flash_start)} 起 ${kb(t.flash_size)}` + (t.flash_readable && t.flash_readable < t.flash_size ?
+      `（调试口能读到 ${kb(t.flash_readable)}，算法也用于容量更大的芯片）` : '') : '-'],
     ['SWD 时钟', s.swd.clock_khz ? s.swd.clock_khz + ' kHz' : '最快'],
     ['SWD 引脚（GPIO）', `CLK ${s.swd.swclk} · DIO ${s.swd.swdio}` + (s.swd.nrst >= 0 ? ` · RST ${s.swd.nrst}` : '')]];
   if (t.attached && t.rdp_level >= 0) target.push(['读保护', RDP_LEVEL[t.rdp_level] || RDP_LEVEL[-1]]);
@@ -1890,7 +1891,10 @@ function parsePdsc(text) {
       // RAM: "IRAMx" in old packs, otherwise writable and not peripheral
       const rams = [...memories.values()].filter(m => m.start !== undefined && m.size &&
         (/^IRAM/i.test(m.id) || (!m.id && /w/.test(m.access) && !/p/.test(m.access))));
-      devices.push({ name, algorithms:[...algorithms.values()], ram:rams.find(m => m.default) || rams[0] });
+      // Flash: "IROMx" in old packs, otherwise executable and not writable
+      const roms = [...memories.values()].filter(m => m.start !== undefined && m.size &&
+        (/^IROM/i.test(m.id) || (!m.id && /x/.test(m.access) && !/w/.test(m.access))));
+      devices.push({ name, algorithms:[...algorithms.values()], ram:rams.find(m => m.default) || rams[0], roms });
     }
     for (const c of node.children)
       if (['family', 'subFamily', 'device', 'variant'].includes(c.localName)) walk(c, memories, algorithms);
@@ -2048,13 +2052,24 @@ $('flmfile').onchange = async () => {
   try { f = parseFlm(await file.arrayBuffer()); } catch (e) { if (seq === flmSeq) { flmRamHint(); show('fmsg', '无法解析：' + e.message); } return; }
   if (seq === flmSeq) useFlm(f, { name:file.name.replace(/\.\w+$/, '') });
 };
+// Flash of the chip from the start of the algorithm: its ROM region in the
+// .pdsc, else the algorithm's range on it; undefined if not known
+function chipFlashSize(f, dev, alg) {
+  let sizes = dev ? (dev.roms || []).filter(m => m.start === f.start).map(m => m.size) : [];
+  if (!sizes.length && alg && alg.start === f.start && alg.size) sizes = [alg.size];
+  return sizes.length ? Math.min(...sizes, f.size) : undefined;
+}
 // What a .FLM puts in the form. From a pack: dev and alg are the chip and its
-// <algorithm> in the .pdsc, which tell where its RAM is.
+// <algorithm> in the .pdsc, which tell where its RAM is. The whole range of
+// the algorithm is kept, also for a chip with less flash: the chip is bound by
+// its ID, which chips of other sizes often share (the debugger finds how much
+// it can read when connecting).
 function useFlm(f, { name, file, dev, alg }) {
-  // A generic algorithm on a chip with less Flash: only the chip's part
-  if (alg && alg.start === f.start && alg.size && alg.size < f.size) { f.size = alg.size; f.sectors = f.sectors.filter(s => s.addr < f.size); }
   flmFile = f;
-  flmInfo([...(file ? [['文件', file]] : []), ['设备', f.device], ['Flash', `${hex(f.start)} 起 ${bytes(f.size)}`], ['扇区', flmSectors(f)], ['页大小', bytes(f.page)],
+  const chipSize = chipFlashSize(f, dev, alg);
+  flmInfo([...(file ? [['文件', file]] : []), ['设备', f.device], ['Flash', `${hex(f.start)} 起 ${bytes(f.size)}`],
+    ...(chipSize !== undefined && chipSize < f.size ? [['这个型号', `${bytes(chipSize)}（比算法小：不截短，同一种芯片容量更大的型号也能用）`]] : []),
+    ['扇区', flmSectors(f)], ['页大小', bytes(f.page)],
     ['擦除值', hex(f.empty, 2)], ['算法大小', bytes(f.image.length)], ['整片擦除', f.eraseChip === FLM_NO_ENTRY ? '不支持' : '支持']]);
   const fit = align(f.required + 1024, 1024), ram = dev && dev.ram;
   const own = alg && alg.ramStart !== undefined && alg.ramSize;

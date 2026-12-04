@@ -30,6 +30,8 @@ static constexpr int kEraseChipTimeoutMs = 120000;
 // Waiting for a call: busy polling first (a page is programmed in a few ms),
 // then yielding to the idle task (watchdog)
 static constexpr int64_t kBusyWaitUs = 2000;
+// Sectors checked on each side of the end found by ProbeReadableSize
+static constexpr uint32_t kProbeSamples = 4;
 
 static int Timeout(uint32_t from_device, int minimum) {
     uint64_t ms = (uint64_t)from_device * 2;
@@ -43,6 +45,76 @@ FlmFlash::FlmFlash(Dap& dap, CortexM& core, std::vector<uint8_t> record)
     image_ = view.image;
     regions_ = FlmStore::GetRegions(header_, view.sectors);
     FlmStore::GetLayout(header_, &layout_);
+    readable_size_ = header_.flash_size;
+}
+
+uint32_t FlmFlash::GetSectorCount() const {
+    uint32_t count = 0;
+    for (const auto& region : regions_) {
+        count += region.size / region.sector_size;
+    }
+    return count;
+}
+
+uint32_t FlmFlash::GetSectorAddress(uint32_t index) const {
+    for (const auto& region : regions_) {
+        uint32_t count = region.size / region.sector_size;
+        if (index < count) {
+            return region.start + index * region.sector_size;
+        }
+        index -= count;
+    }
+    return header_.flash_start + header_.flash_size;
+}
+
+int FlmFlash::ProbeSector(uint32_t index) {
+    uint32_t value = 0;
+    if (dap_.Read32(GetSectorAddress(index), &value)) {
+        return 1;
+    }
+    return dap_.LastFailedWithFault() ? 0 : -1;
+}
+
+void FlmFlash::ProbeReadableSize() {
+    readable_size_ = header_.flash_size;
+    uint32_t count = GetSectorCount();
+    int64_t start_us = esp_timer_get_time();
+    // The usual case: the chip has all of it (or the end cannot be found)
+    if (count < 2 || ProbeSector(count - 1) != 0) {
+        return;
+    }
+    int first = ProbeSector(0);
+    if (first != 1) {
+        if (first == 0) {
+            ESP_LOGI(TAG, "The flash cannot be read at 0x%08lx (read protection?)",
+                     (unsigned long)header_.flash_start);
+        }
+        return;
+    }
+    // Sector lo reads, hi does not
+    uint32_t lo = 0;
+    uint32_t hi = count - 1;
+    while (hi - lo > 1) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        int state = ProbeSector(mid);
+        if (state < 0) {
+            return;
+        }
+        (state ? lo : hi) = mid;
+    }
+    for (uint32_t i = 1; i <= kProbeSamples; i++) {
+        uint32_t below = (uint32_t)((uint64_t)lo * i / (kProbeSamples + 1));
+        uint32_t above = hi + (uint32_t)((uint64_t)(count - 1 - hi) * i / (kProbeSamples + 1));
+        if (ProbeSector(below) != 1 || ProbeSector(above) != 0) {
+            ESP_LOGI(TAG, "Flash readable in parts only (protected or erased ECC pages?), taking all %lu KB",
+                     (unsigned long)(header_.flash_size / 1024));
+            return;
+        }
+    }
+    readable_size_ = GetSectorAddress(hi) - header_.flash_start;
+    ESP_LOGI(TAG, "Flash readable up to 0x%08lx: %lu of %lu KB of the algorithm (probed in %lld us)",
+             (unsigned long)(header_.flash_start + readable_size_), (unsigned long)(readable_size_ / 1024),
+             (unsigned long)(header_.flash_size / 1024), (long long)(esp_timer_get_time() - start_us));
 }
 
 std::string FlmFlash::GetName() const {
@@ -174,8 +246,8 @@ bool FlmFlash::Erase(uint32_t addr, uint32_t length) {
     }
     uint64_t end = (uint64_t)addr + length;
     uint32_t result = 0;
-    if (header_.entry_erase_chip != kFlmNoEntry && addr <= header_.flash_start &&
-        end >= (uint64_t)header_.flash_start + header_.flash_size) {
+    bool whole = addr <= header_.flash_start && end >= (uint64_t)header_.flash_start + header_.flash_size;
+    if (header_.entry_erase_chip != kFlmNoEntry && whole) {
         ESP_LOGI(TAG, "Erasing the whole chip");
         if (!Call("EraseChip", header_.entry_erase_chip, 0, 0, 0, kEraseChipTimeoutMs, &result)) {
             return false;
@@ -187,10 +259,17 @@ bool FlmFlash::Erase(uint32_t addr, uint32_t length) {
         return true;
     }
     int timeout = Timeout(header_.erase_timeout_ms, kMinEraseTimeoutMs);
+    // Everything, sector by sector: not past what this chip has (see
+    // ProbeReadableSize), the algorithm would fail or time out there
+    uint64_t limit = whole ? (uint64_t)header_.flash_start + readable_size_ : end;
+    if (limit < end) {
+        ESP_LOGI(TAG, "Erasing up to 0x%08lx: the debug port cannot read the flash after it",
+                 (unsigned long)limit);
+    }
     for (const auto& region : regions_) {
         uint64_t region_end = (uint64_t)region.start + region.size;
         for (uint64_t sector = region.start; sector < region_end; sector += region.sector_size) {
-            if (sector + region.sector_size <= addr || sector >= end) {
+            if (sector + region.sector_size <= addr || sector >= end || sector >= limit) {
                 continue;
             }
             if (!Call("EraseSector", header_.entry_erase_sector, sector, 0, 0, timeout, &result)) {

@@ -1312,8 +1312,11 @@ def flm_driver_text(target):
         return "目标未连接" + ("(%s)" % target["error"] if target.get("error") else "")
     if not target.get("flash"):
         return "没有(no driver)：这颗芯片要上传 FLM 算法"
-    return "%s%s，0x%08X 起 %s" % (target["flash"], "" if target.get("flm_id", -1) >= 0 else "(内置驱动)",
-                                   target.get("flash_start", 0), flm.size_text(target.get("flash_size", 0)))
+    size, readable = target.get("flash_size", 0), target.get("flash_readable", 0)
+    return "%s%s，0x%08X 起 %s%s" % (
+        target["flash"], "" if target.get("flm_id", -1) >= 0 else "(内置驱动)", target.get("flash_start", 0),
+        flm.size_text(size), "(调试口能读到 %s，算法也用于容量更大的芯片)" % flm.size_text(readable)
+        if 0 < readable < size else "")
 
 
 def flm_rule_tuple(r):

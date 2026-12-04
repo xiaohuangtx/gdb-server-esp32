@@ -30,6 +30,19 @@ public:
     // Whole pages, as Keil does: some algorithms only program whole pages
     uint32_t GetWriteSize() const override { return header_.page_size; }
     uint8_t GetErasedValue() const override { return header_.erased_value; }
+    uint32_t GetReadableSize() const override { return readable_size_; }
+
+    /**
+     * Finds where the debug port stops reading the flash, by sector (a binary
+     * search, reads only: the core keeps running). The record keeps the whole
+     * range of the algorithm, which may be for a bigger chip of the same kind.
+     *
+     * Not every unreadable sector is past the end: some chips fault on erased
+     * pages (ECC) or protected areas. So the result is only used where a
+     * smaller value does no harm, and is kept only if a few sectors below the
+     * end read and a few above do not.
+     */
+    void ProbeReadableSize();
 
     bool Erase(uint32_t addr, uint32_t length) override;
     bool Program(uint32_t addr, const uint8_t* data, size_t length) override;
@@ -48,6 +61,11 @@ private:
     bool Call(const char* name, uint32_t entry, uint32_t r0, uint32_t r1, uint32_t r2, int timeout_ms,
               uint32_t* result);
     bool Restore();
+    uint32_t GetSectorCount() const;
+    // Start of sector index, counting through all regions
+    uint32_t GetSectorAddress(uint32_t index) const;
+    // 1 readable, 0 not (FAULT), -1 the target did not answer
+    int ProbeSector(uint32_t index);
 
     Dap& dap_;
     CortexM& core_;
@@ -56,6 +74,7 @@ private:
     const uint8_t* image_ = nullptr;  // In record_
     FlmLayout layout_;
     std::vector<FlashRegion> regions_;
+    uint32_t readable_size_;
     bool loaded_ = false;
     Function function_ = kNone;
 
