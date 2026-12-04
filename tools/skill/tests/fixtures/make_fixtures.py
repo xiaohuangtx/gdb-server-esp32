@@ -6,6 +6,7 @@
 对 src/ 下的源码按 DWARF 2/4/5、-O0/-O2 编译出 d<版本>_<优化>.elf，再用工具链生成标准答案放进 expected/：
   <名字>.hex    arm-none-eabi-objcopy -O ihex 的输出(按节取的烧录数据，GCC 工程自己的 hex 也是这样来的)
   <名字>.json   全局符号(nm -S)和代码区每个偶数地址的源码行(addr2line)
+另外把 flm/algo.c 编成 flm/test.FLM(自己写的测试算法，不真的烧录)，给 test_flm.py 用。
 test_elf.py 拿 mcu_common.Elf 的结果和这些答案逐项对比。
 """
 import json
@@ -49,6 +50,10 @@ def main():
         with open(os.path.join(HERE, "expected", name + ".json"), "w") as f:
             json.dump({"symbols": symbols, "lines": lines}, f, indent=0, sort_keys=True)
         print("%s: %d 符号, %d 个地址" % (elf, len(symbols), len(lines)))
+    # 测试用的 FLM 烧录算法(test_flm.py)：和 Keil 的 FLM 一样，PrgCode/PrgData 从 0 链接，设备描述在 DevDscr
+    run(CC, "-Os", "-mcpu=cortex-m0", "-mthumb", "-nostdlib", "-Wl,--no-warn-rwx-segments",
+        "-T", "flm/flm.ld", "flm/algo.c", "-o", "flm/test.FLM")
+    print("flm/test.FLM")
 
 
 if __name__ == "__main__":

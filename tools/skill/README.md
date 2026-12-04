@@ -19,6 +19,7 @@ mklink /J "<Agent 的 skill 目录>\mcu-debug" "%CD%\tools\skill"             # 
 ```sh
 python3 tools/skill/scripts/gdbs.py --host gdb-a1b2c3.local status
 python3 tools/skill/scripts/gdbs.py --host gdb-a1b2c3.local flash build/app.hex
+python3 tools/skill/scripts/gdbs.py --host gdb-a1b2c3.local flm find STM32F407VG    # 没有 Flash 驱动时找 FLM 算法
 python3 tools/skill/scripts/rtt_tool.py --host gdb-a1b2c3.local          # RTT 日志，另开一个终端：
 python3 tools/skill/scripts/rtt_cmd.py "status" -w "status" -t 5
 
@@ -40,7 +41,7 @@ python3 tools/skill/tests/run_all.py            # 全部
 python3 tools/skill/tests/run_all.py -k elf     # 只跑名字里带 elf 的
 ```
 
-测试用假的调试器、OpenOCD、RTT 端口和伪终端检查：ELF 解析（和工具链的结果逐字节对比）、哪些命令会停核、IDE 占着时的拦截、烧录检查、RTT/串口采集、串口（Windows 分支用模拟的系统接口）、mDNS。每个测试文件开头写着它测什么。
+测试用假的调试器、OpenOCD、RTT 端口和伪终端检查：ELF 解析（和工具链的结果逐字节对比）、哪些命令会停核、IDE 占着时的拦截、烧录检查、RTT/串口采集、串口（Windows 分支用模拟的系统接口）、mDNS、FLM 算法（解析和组装的记录和管理后台的 JS 逐字节对比，装了 node 时直接跑它）。每个测试文件开头写着它测什么。
 
 用自己工程的真实固件验证 ELF 解析：`MCU_DEBUG_SAMPLES=<工程目录> python3 tools/skill/tests/run_all.py -k Samples`，会把目录里的 .elf/.axf/.out 和同一次编译生成的 .hex 逐字节对比（多个目录用 `:` 分隔，Windows 用 `;`）。
 

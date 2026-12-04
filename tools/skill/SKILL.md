@@ -51,6 +51,9 @@ $G reset
 $G fault --elf build/app.elf                 # HardFault 分析，见 fault.md
 $G monitor info                              # 调试器的 monitor 命令(USB 方式是 OpenOCD 命令)
 $G batch reset --halt + regs + read 0x20000000 -n 16   # 一个连接里依次做几件事，停核保持到 batch 结束
+$G flm                                       # Flash: no driver 时：芯片特征、已上传的 FLM 算法，见 flm.md
+$G flm find STM32F407VG                      # 找算法(本地 pack 目录 + Keil 在线索引)
+$G flm add <pack路径或URL> --device STM32F407VG --dry-run   # 先看，去掉 --dry-run 上传并绑定当前芯片
 $G send rtt "status" -t 1                    # 一次性收发，不起后台进程；串口：send uart "AT" --eol crlf
 ```
 
@@ -82,7 +85,8 @@ PY $S/rtt_cmd.py --stop --all                            # 用完停掉
 
 | 什么时候 | 文件 |
 |---|---|
-| 烧录：检查项细节、Flash 布局、`no driver`、合并固件、读保护、调试版和发布版 | [flash.md](references/flash.md) |
+| 烧录：检查项细节、Flash 布局、合并固件、读保护、调试版和发布版 | [flash.md](references/flash.md) |
+| `Flash: no driver`：认出芯片型号、找 FLM 算法、上传并绑定 | [flm.md](references/flm.md) |
 | 读写内存、寄存器、会不会停核、IDE 连着时、monitor/batch/gdb、看门狗、断点残留 | [memory.md](references/memory.md) |
 | RTT 和串口的细节、找不到控制块、丢行、命令没反应、二进制协议 | [rtt-uart.md](references/rtt-uart.md) |
 | HardFault 等故障分析 | [fault.md](references/fault.md) |

@@ -46,6 +46,6 @@ bootloader + 应用的合并 hex 常用 0xFF 填满中间的参数区，烧它�
 
 ## `status` 显示 `Flash: no driver`（网络方式）
 
-调试器只内置 STM32F0/F1/F3（及兼容芯片）的 Flash 驱动。其他芯片要用户在管理后台「Flash 算法」页上传芯片 Pack 里的 FLM，或者改用 USB 方式（用 OpenOCD 自带的 Flash 驱动）。
+调试器只内置 STM32F0/F1/F3（及兼容芯片）的 Flash 驱动。其他芯片按 [flm.md](flm.md) 认出型号、找到芯片 Pack 里的 FLM 算法，用 `flm add` 子命令上传并绑定；也可以让用户在管理后台「Flash 算法」页上传，或者改用 USB 方式（用 OpenOCD 自带的 Flash 驱动）。
 
 烧录失败的细节在调试器日志里：`$G logs`（HTTP）。

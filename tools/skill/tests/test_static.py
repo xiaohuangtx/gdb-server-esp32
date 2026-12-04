@@ -10,7 +10,7 @@ import unittest
 
 from support import SCRIPTS
 
-LOCAL = {"mcu_common"}  # skill 自己的模块
+LOCAL = {"mcu_common", "flm"}  # skill 自己的模块
 
 
 def source(path):

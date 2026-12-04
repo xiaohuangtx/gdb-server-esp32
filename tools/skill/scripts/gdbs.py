@@ -40,6 +40,12 @@
   logs [-f]           调试器自己的运行日志(烧录失败细节、被拒绝的连接)
   dump uart|rtt       调试器缓存的串口 / RTT 输出(最多 32 KB，没人连着时也在缓存串口)
   config [k=v ...]    查看 / 修改调试器设置(串口波特率等)
+  flm [list]          芯片特征(内核、ROM 表厂商、DEV_ID)、Flash 驱动、已上传的 FLM 算法
+  flm find 型号       在本地 pack 目录(Keil、CMSIS-Toolbox、下载目录)和 Keil 在线 pack 索引里找算法
+  flm add 来源 --device 型号 [--dry-run]
+                      从 .FLM / .pack / pack 目录 / .pdsc / URL 选算法(按 .pdsc 定 Flash 和 RAM)，
+                      只读检查 Flash 和 RAM 能读后上传，并绑定当前芯片(以后自动用它)
+  flm bind ID / flm remove ID
 
 退出码：0 成功；1 错误；2 目标未连接 / 连不上调试器；3 写到保护范围；4 目标有读保护；
 5 产品标识不同；6 调试器被占用(IDE 持有 GDB 控制连接、访问控制拒绝、要密码)
@@ -62,6 +68,7 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I 不会自动加脚本目录
+import flm  # noqa: E402
 from mcu_common import (Elf, ElfError, Serial, connect_tcp, find_serial, hex_bytes, is_elf,  # noqa: E402
                         list_serial_ports, resolve, resolve_ip, setup_console)
 
@@ -1291,7 +1298,250 @@ def cmd_config(p, a):
     print("OK", json.dumps(body))
 
 
-NO_PROBE = {"ping", "image", "usb_server", "logs", "dump", "config"}  # 不连调试端口
+# ------------------------------------------------- FLM 烧录算法(HTTP；add 的只读检查走 3333 的监视连接)
+
+
+def flm_api(a):
+    if a.usb or os.environ.get("GDBS_USB") == "1":
+        raise Fail("flm 只用于网络方式：USB 方式由 OpenOCD 自带的 Flash 驱动烧录")
+    return http_of(a)
+
+
+def flm_driver_text(target):
+    if not target.get("attached"):
+        return "目标未连接" + ("(%s)" % target["error"] if target.get("error") else "")
+    if not target.get("flash"):
+        return "没有(no driver)：这颗芯片要上传 FLM 算法"
+    return "%s%s，0x%08X 起 %s" % (target["flash"], "" if target.get("flm_id", -1) >= 0 else "(内置驱动)",
+                                   target.get("flash_start", 0), flm.size_text(target.get("flash_size", 0)))
+
+
+def flm_rule_tuple(r):
+    return tuple(r.get(k, 0) for k in ("cpuid", "rom_id", "addr", "mask", "value"))
+
+
+def cmd_flm(p, a):
+    {"list": flm_list, "find": flm_find, "add": flm_add, "bind": flm_bind,
+     "remove": flm_remove}[a.flm_cmd or "list"](a)
+
+
+def flm_list(a):
+    api = flm_api(a)
+    data = api.call("GET", "/api/flm")
+    target = api.call("GET", "/api/status").get("target", {})
+    chip = data.get("chip")
+    if chip:
+        print("芯片：" + flm.chip_text(chip))
+        hint = flm.chip_hint(chip)
+        if hint:
+            print("      DEV_ID 对应 " + hint)
+    print("Flash 驱动：" + flm_driver_text(target))
+    if not data.get("available"):
+        print("调试器没有 flm 分区：要用串口烧一次完整固件(带新分区表)才能上传算法")
+        return
+    items = data.get("items", [])
+    print("已上传的算法 %d / %d：" % (len(items), data.get("capacity", 0)))
+    for f in items:
+        marks = [m for m, on in (("当前使用", f["id"] == data.get("active")), ("强制使用", f["id"] == data.get("forced")),
+                                 ("默认", f["id"] == data.get("default"))) if on]
+        print("  #%d %s%s" % (f["id"], f["name"], "  [%s]" % "，".join(marks) if marks else ""))
+        rules = ["%s%s" % ("[当前芯片] " if chip and flm_rule_tuple(r) == flm_rule_tuple(chip) else "", flm.chip_text(r))
+                 for r in f.get("rules", [])]
+        print("     %s · Flash 0x%08X 起 %s · 扇区 %s · RAM 0x%08X+0x%X · 规则：%s" % (
+            f.get("device", ""), f["flash_start"], flm.size_text(f["flash_size"]), f.get("sectors", ""),
+            f["ram_start"], f["ram_size"], "；".join(rules) or "没有"))
+
+
+def flm_find(a):
+    kw = a.keyword.strip()
+    if len(kw) < 3:
+        die("型号至少写 3 个字符，例如 STM32F407VG、GD32F303、nRF52840")
+    found = flm.find_local(kw, a.dir or [], 6)
+    found += flm.find_local(kw, flm.pack_roots(), 5)
+    downloads = os.path.join(os.path.expanduser("~"), "Downloads")
+    if os.path.isdir(downloads):
+        found += flm.find_local(kw, [downloads], 1)
+    if found:
+        print("本地：")
+        for r in found:
+            devs = r["devices"]
+            print("  [%s] %s%s" % (r["kind"], r["path"], "  (%s)" % r["pack"] if r["pack"] else ""))
+            if devs:
+                print("      型号：%s%s" % (", ".join(devs[:12]), " ...(共 %d 个)" % len(devs) if len(devs) > 12 else ""))
+    else:
+        print("本地：没找到(查过 %s)" % ", ".join(flm.pack_roots() + (a.dir or []) + [downloads]) or "本地：没找到")
+    online = []
+    if not a.offline:
+        try:
+            online = flm.find_online(kw, flm.load_index())[:10]
+        except flm.FlmError as e:
+            print("在线：读不了 Keil 的 pack 索引(%s)" % e)
+        else:
+            print("在线(Keil pack 索引)：" if online else "在线(Keil pack 索引)：没有名字相近的 pack")
+            for r in online:
+                print("  %s  (%s.%s %s)" % (r["url"], r["vendor"], r["name"], r["version"]))
+    if found or online:
+        print("下一步：gdbs.py flm add <上面的路径或 URL> --device <型号> --dry-run(在线的 pack 只下载用到的部分)")
+    else:
+        raise Fail("没找到 %s 的算法：问用户芯片厂商的 CMSIS-Pack 在哪，或换个写法(系列名，例如 STM32F4、GD32F30)" % kw)
+
+
+def flm_pick(a):
+    """-> (FLM 解析结果, 名称, ram_start, ram_size, 这个型号的 Flash 大小或 None)；打印选择过程"""
+    try:
+        pack = flm.Pack(a.src)
+    except flm.FlmError as e:
+        raise Fail(str(e))
+    try:
+        if pack.http:
+            print("### 在线 pack %s(%s)，只下载用到的部分" % (pack.http.url, flm.size_text(pack.http.size)))
+        devs, note = pack.devices()
+        dev = alg = None
+        if pack.flm_data is not None:
+            path = next(iter(pack.files.values()))
+        elif devs:
+            dev, why = flm.select_device(devs, a.device)
+            print("芯片：%s%s" % (dev["name"], "(%s)" % why if why else ""))
+            alg = flm.select_algorithm(dev["algorithms"], a.algo)
+            for x in dev["algorithms"]:
+                print("  %s %s" % ("->" if x is alg else "  ", flm.algorithm_text(x)))
+            path = alg["path"]
+        else:
+            if note:
+                print("### " + note)
+            flms = pack.flms()
+            cands = [x for x in flms if a.algo and a.algo.lower() in x.rsplit("/", 1)[-1]] if a.algo else flms
+            if len(cands) != 1:
+                raise Fail("要用 --algo 从这些算法里选一个：%s" % ", ".join(pack.files[x] for x in flms))
+            path = pack.files[cands[0]]
+        f = flm.parse_flm(pack.read(path))
+        if pack.http:
+            print("### 下载了 %s" % flm.size_text(pack.http.downloaded))
+    except flm.FlmError as e:
+        raise Fail(str(e))
+    finally:
+        pack.close()
+    chip_size = flm.chip_flash_size(f, alg, dev)
+    ram_start, ram_size = flm.default_ram(f, dev, alg)
+    if a.ram:
+        ram_start, ram_size = a.ram
+        ram_from = "--ram"
+    elif alg and alg.get("ram_start") is not None and alg.get("ram_size"):
+        ram_from = ".pdsc 里这个算法的 RAMstart/RAMsize"
+    elif dev and dev.get("ram"):
+        ram_from = ".pdsc 里芯片的 RAM(只取够用的大小)"
+    else:
+        ram_from = "默认值，没有芯片信息：要确认芯片的 RAM 在这里，否则用 --ram 给"
+    stem = os.path.splitext(path.replace("\\", "/").rsplit("/", 1)[-1])[0]
+    # 默认用 FLM 自己的设备描述(和管理后台一样)：算法不专属于某个型号，同一个算法再上传时能认出来
+    name = a.name or f["device"].strip() or stem
+    name = flm.utf8(name, 63).decode("utf-8")
+    print("文件：%s" % path)
+    print("名称：%s" % name)
+    print("设备描述：%s" % f["device"])
+    print("Flash：0x%08X 起 %s(算法的完整范围)，扇区 %s，页 %d B，擦除值 0x%02X，整片擦除%s" % (
+        f["start"], flm.size_text(f["size"]), flm.describe_sectors(f), f["page"], f["empty"],
+        "支持" if f["erase_chip"] != flm.NO_ENTRY else "不支持"))
+    if chip_size is None:
+        print("这个型号的 Flash：不知道(没有 .pdsc 的芯片信息)，只读检查只查起始地址")
+    else:
+        print("这个型号的 Flash：%s%s" % (flm.size_text(chip_size), "" if chip_size == f["size"] else
+                                          "(比算法小：记录里不截短，同一种芯片容量更大的型号也能用)"))
+    print("RAM：0x%08X+0x%X(%s；算法至少要 %d B)" % (ram_start, ram_size, ram_from, f["required"]))
+    if ram_start % 4:
+        raise Fail("RAM 起始地址要 4 字节对齐")
+    if ram_size < f["required"]:
+        raise Fail("RAM 不够：算法至少要 %d B(代码 %d B + 一页 %d B + 栈)" % (f["required"], len(f["image"]), f["page"]))
+    return f, name, ram_start, ram_size, chip_size
+
+
+def flm_check(a, f, ram_start, ram_size, chip_size):
+    """只读检查：这个型号的 Flash 两端(不知道大小就只查起始)和 RAM 两端在芯片上都能读(监视连接，不停核)"""
+    probe = NetProbe(a)
+    probe.open(watch=True)
+    bad = []
+    checks = [("Flash 起始", f["start"])]
+    if chip_size:
+        checks.append(("Flash 末尾", f["start"] + chip_size - 4))
+    checks += [("RAM 起始", ram_start), ("RAM 末尾", ram_start + ram_size - 4)]
+    try:
+        for what, addr in checks:
+            try:
+                probe.read(addr, 4)
+            except Fail:
+                bad.append("%s 0x%08X" % (what, addr))
+    finally:
+        probe.close()
+    if bad:
+        raise Fail("只读检查不过：%s 读不了。多半是型号选错了(Flash 容量或 RAM 不对)，也可能芯片开了读保护。"
+                   "确认没选错时才加 --no-check" % "、".join(bad))
+    print("只读检查：Flash 0x%08X%s、RAM 0x%08X-0x%08X 两端都能读" % (
+        f["start"], "-0x%08X" % (f["start"] + chip_size - 1) if chip_size else "", ram_start, ram_start + ram_size - 1))
+
+
+def flm_add(a):
+    f, name, ram_start, ram_size, chip_size = flm_pick(a)
+    record = flm.build_record(f, name, ram_start, ram_size)
+    if a.dry_run:
+        print("DRY RUN：记录 %d B，没有上传" % len(record))
+        return
+    api = flm_api(a)
+    data = api.call("GET", "/api/flm")
+    if not data.get("available"):
+        raise Fail("调试器没有 flm 分区：要用串口烧一次完整固件(带新分区表)才能上传算法")
+    if len(record) > data.get("max_size", 0):
+        raise Fail("算法太大(%d B，调试器最多 %d B)" % (len(record), data.get("max_size", 0)))
+    bind = not a.no_bind
+    if bind and not data.get("chip"):
+        raise Fail("目标未连接，绑定不了：接好芯片再上传(或加 --no-bind 只上传)", 2)
+    target = api.call("GET", "/api/status").get("target", {})
+    if bind and target.get("flash") and target.get("flm_id", -1) < 0 and not a.force:
+        raise Fail("这颗芯片已经在用内置驱动 %s，绑定 FLM 会代替它。用户要求改用 FLM 时才加 --force" % target["flash"])
+    if not a.no_check:
+        flm_check(a, f, ram_start, ram_size, chip_size)
+    same = [x for x in data.get("items", []) if (x["name"], x.get("device"), x["flash_start"], x["flash_size"],
+            x["page_size"], x["image_size"], x["ram_start"], x["ram_size"]) == (
+            name, f["device"], f["start"], f["size"], f["page"], len(f["image"]), ram_start, ram_size)]
+    moved = []
+    if same:
+        fid = same[0]["id"]
+        print("调试器里已有相同的算法 #%d %s，不重复上传" % (fid, name))
+        if bind:
+            moved = api.call("POST", "/api/flm/bind", {"id": fid}).get("moved_from", [])
+    else:
+        if len(data.get("items", [])) >= data.get("capacity", 0):
+            raise Fail("算法槽位已满(%d 个)：先删掉不用的(gdbs.py flm 看列表，flm remove ID，要用户同意)" % data.get("capacity", 0))
+        r = api.call("POST", "/api/flm" + ("?bind=1" if bind else ""), record, ctype="application/octet-stream")
+        fid, moved = r["id"], r.get("moved_from", [])
+        if bind and not r.get("bound"):
+            raise Fail("已上传 #%d %s，但没有绑定芯片：%s" % (fid, name, r.get("bind_error", "")))
+    if moved:
+        print("这颗芯片原来绑定在 %s，已移到 #%d" % ("、".join(moved), fid))
+    after = api.call("GET", "/api/flm")
+    target = api.call("GET", "/api/status").get("target", {})
+    print("Flash 驱动：" + flm_driver_text(target))
+    if bind and after.get("active") != fid:
+        raise Fail("已绑定 #%d，但目标现在用的是 #%s(可能强制使用了别的算法，看 gdbs.py flm)" % (fid, after.get("active")))
+    print("FLM OK #%d %s%s；已经连着的 GDB/IDE 要重新连接才拿到新的 Flash 布局" % (
+        fid, name, "，已绑定当前芯片" if bind else "(没有绑定)"))
+
+
+def flm_bind(a):
+    api = flm_api(a)
+    moved = api.call("POST", "/api/flm/bind", {"id": a.id}).get("moved_from", [])
+    if moved:
+        print("这颗芯片原来绑定在 %s，已移过来" % "、".join(moved))
+    print("Flash 驱动：" + flm_driver_text(api.call("GET", "/api/status").get("target", {})))
+    print("OK")
+
+
+def flm_remove(a):
+    api = flm_api(a)
+    api.call("DELETE", "/api/flm", {"id": a.id})
+    print("已删除 #%d；Flash 驱动：%s" % (a.id, flm_driver_text(api.call("GET", "/api/status").get("target", {}))))
+
+
+NO_PROBE = {"ping", "image", "usb_server", "logs", "dump", "config", "flm"}  # 不连调试端口(flm add 自己连)
 SELF_OPEN = {"gdb", "send", "flash"}                               # 自己管理连接
 
 
@@ -1376,6 +1626,26 @@ def build_parser():
     p.add_argument("-o", "--output")
     p = sub("config")
     p.add_argument("set", nargs="*", metavar="key=value")
+    p = sub("flm")
+    fs = p.add_subparsers(dest="flm_cmd")
+    fs.add_parser("list", parents=[common], help="芯片特征、Flash 驱动、已上传的算法")
+    q = fs.add_parser("find", parents=[common], help="在本地 pack 目录和 Keil 在线索引里找算法")
+    q.add_argument("keyword", help="型号或系列，例如 STM32F407VG、GD32F303")
+    q.add_argument("--dir", action="append", help="再找这个目录(可多次)，例如工程目录")
+    q.add_argument("--offline", action="store_true", help="不查在线索引")
+    q = fs.add_parser("add", parents=[common], help="从 .FLM / .pack / pack 目录 / .pdsc / URL 选算法，上传并绑定当前芯片")
+    q.add_argument("src", help=".FLM、.pack、已安装的 pack 目录、.pdsc，或 .pack/.FLM 的 URL")
+    q.add_argument("--device", help="芯片型号(pack 里的 Dname，前缀即可，例如 STM32F407VG)")
+    q.add_argument("--algo", help="算法文件名的一部分(不用 pack 的默认算法时)")
+    q.add_argument("--name", help="在调试器里显示的名字，默认是 FLM 的设备描述")
+    q.add_argument("--ram", nargs=2, type=num, metavar=("START", "SIZE"), help="算法用的 RAM，默认取 .pdsc 的")
+    q.add_argument("--dry-run", action="store_true", help="只解析和显示，不连调试器")
+    q.add_argument("--no-bind", action="store_true", help="只上传，不绑定当前芯片")
+    q.add_argument("--no-check", action="store_true", help="不做 Flash/RAM 只读检查(确认没选错时)")
+    q.add_argument("--force", action="store_true", help="芯片已有内置驱动时也绑定 FLM(用户要求时)")
+    for name in ("bind", "remove"):
+        q = fs.add_parser(name, parents=[common], help="把当前芯片绑定到这个算法" if name == "bind" else "删除这个算法")
+        q.add_argument("id", type=int)
 
     return ap
 

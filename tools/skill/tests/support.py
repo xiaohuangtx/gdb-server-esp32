@@ -88,7 +88,8 @@ class FakeGdb(TcpServer):
       new  新固件、没人控制：第一个包决定，qSupported 带 gdbs-watch+ 就是监视连接(不停核)，否则停核成为控制连接
       ide  新固件、IDE 持有控制：都是监视连接，控制类包算接管
       old  旧固件、没人控制：连上就停核(不认 gdbs-watch+)
-    self.log 按连接记 HALT / WATCH / TAKEOVER；内存是个 dict，Flash 0x08000000+64K 初始 0xFF，支持 vFlash 烧录和 qCRC"""
+    self.log 按连接记 HALT / WATCH / TAKEOVER；内存是个 dict，Flash 0x08000000+64K 初始 0xFF，支持 vFlash 烧录和 qCRC；
+    self.unmapped 里的 [lo, hi) 读了回 E01(不存在的地址)"""
 
     REGS = [0x10 + i for i in range(13)] + [0x20001F00, 0xFFFFFFF9, 0x08001234, 0x01000003, 0x20001F00, 0, 0, 0, 0, 0]
     FLASH = (0x08000000, 0x10000, 0x400)
@@ -97,6 +98,7 @@ class FakeGdb(TcpServer):
         self.mode = mode
         self.mem = {}
         self.flashing = []
+        self.unmapped = []
         super().__init__()
 
     def read(self, addr, n):
@@ -157,7 +159,10 @@ class FakeGdb(TcpServer):
                          '<property name="blocksize">0x%x</property></memory></memory-map>' % (lo, size, bs))
                 elif text.startswith("m"):
                     a, n = (int(x, 16) for x in text[1:].split(","))
-                    send(self.read(a, n).hex())
+                    if any(a < hi and a + n > lo for lo, hi in self.unmapped):
+                        send("E01")
+                    else:
+                        send(self.read(a, n).hex())
                 elif text.startswith("M"):
                     a, rest = text[1:].split(",", 1)
                     for k, v in enumerate(bytes.fromhex(rest.split(":")[1])):

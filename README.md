@@ -417,8 +417,9 @@ GDB 认得异常栈帧，`bt` 会经过 `<signal handler called>` 回溯到出�
 - 查看目标状态，烧录 hex / bin / elf。烧录前先检查：镜像会不会写到 bootloader / 参数区、目标有没有读保护、板上的产品标识和镜像是否一致，不对就不烧
 - 读写内存、变量（可按 elf 里的符号名）和寄存器，发 monitor 命令、在一个连接里连续做几件事，故障分析（定位到函数和源码行），确认板上跑的是不是某个固件
 - 在后台把 RTT 和目标串口记录到同一个带时间的日志里，按行发命令并等待结果，检查日志有没有断线、丢行
+- 芯片没有 Flash 驱动时自己找 FLM 算法：按工程文件和芯片特征认出型号，在本地 pack 目录和 Keil 在线 pack 索引里找到芯片的 CMSIS-Pack（在线的只按范围下载用到的几百 KB），按 .pdsc 选出算法、Flash 大小和 RAM，先只读检查 Flash 和 RAM 在芯片上能读，再上传并绑定当前芯片（`gdbs.py flm`）。芯片已经在用内置驱动时不会替换
 
-调试走网络时，脚本直接用 GDB 远程协议连 3333 端口，RTT、串口也走 TCP 端口，不需要登录管理后台。只有设备日志、串口缓存和设置这几项用 HTTP。走 USB 时用 OpenOCD 驱动本设备的 CMSIS-DAP，目标串口用 USB 虚拟串口。Windows、Linux、macOS 都能用。
+调试走网络时，脚本直接用 GDB 远程协议连 3333 端口，RTT、串口也走 TCP 端口，不需要登录管理后台。只有设备日志、串口缓存、设置和 FLM 算法这几项用 HTTP。走 USB 时用 OpenOCD 驱动本设备的 CMSIS-DAP，目标串口用 USB 虚拟串口。Windows、Linux、macOS 都能用。
 
 **安装**：把 `tools/skill` 复制或链接到所用 Agent 读取 skill 的目录下，目录名用 `mcu-debug`：
 
@@ -435,6 +436,7 @@ mklink /J "<Agent 的 skill 目录>\mcu-debug" "%CD%\tools\skill"             # 
 python3 tools/skill/scripts/gdbs.py --host gdb-a1b2c3.local status
 python3 tools/skill/scripts/gdbs.py --host gdb-a1b2c3.local flash build/app.hex
 python3 tools/skill/scripts/gdbs.py --host gdb-a1b2c3.local read g_counter --elf build/app.elf
+python3 tools/skill/scripts/gdbs.py --host gdb-a1b2c3.local flm add https://www.keil.com/pack/Keil.STM32F4xx_DFP.3.1.1.pack --device STM32F407VG
 python3 tools/skill/scripts/gdbs.py -h
 ```
 
@@ -444,7 +446,7 @@ python3 tools/skill/scripts/gdbs.py -h
 
 - **`目标无响应`**：检查 GND 是否共地、SWDIO / SWCLK 是否接反、目标是否上电。导线较长或用杜邦线时，把 SWD 时钟调到 500 kHz 试试。
 - **偶发校验错 / 无应答，目标暂停时就好了**：多半是 SWCLK 振铃，把 `SWD_DRIVE_STRENGTH` 调到 0（见[接线](#接线)）。
-- **能连上但 `load` 报错**：先用 `monitor info` 看 Flash 一行，显示「no driver」表示这个芯片还没有 Flash 驱动，在管理后台上传它的 FLM。用 FLM 时日志里出现「stopped at … instead of returning」或「did not return」，多半是 RAM 起始地址 / 大小填错，或者选错了算法（容量、型号不对）。管理后台「系统」页的日志里出现「Write protected」，表示选项字节开了写保护。目标开了读保护（RDP）时，内存读写都会失败。
+- **能连上但 `load` 报错**：先用 `monitor info` 看 Flash 一行，显示「no driver」表示这个芯片还没有 Flash 驱动，在管理后台上传它的 FLM（或用 skill 的 `gdbs.py flm add`）。用 FLM 时日志里出现「stopped at … instead of returning」或「did not return」，多半是 RAM 起始地址 / 大小填错，或者选错了算法（容量、型号不对）。管理后台「系统」页的日志里出现「Write protected」，表示选项字节开了写保护。目标开了读保护（RDP）时，内存读写都会失败。
 - **RTT 一直找不到控制块**：确认固件已经调用过 `SEGGER_RTT_Init()` 或打印过日志，并用 `monitor rtt` 把搜索范围设到目标 RAM 上。
 - **目标进入低功耗后连接断开**：STOP / STANDBY 模式会关闭调试端口。调试期间可以在固件里打开 `DBGMCU_CR` 的 DBG_STOP / DBG_STANDBY 位。
 - **用 USB 线给 ESP32 供电，又用 USB 线给目标供电**：两边的地会通过电脑连通，一般没问题；目标是电机驱动等噪声大的板子时，建议 ESP32 单独用电池或充电宝供电，靠 Wi-Fi 实现隔离。

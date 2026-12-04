@@ -16,6 +16,8 @@
   test_rtt      RTT/串口采集：收发、十六进制、断线重连、停止、拒绝重复启动、残留控制文件
   test_serial   串口：POSIX 用伪终端实测；Windows 的代码用模拟的 kernel32 和注册表跑一遍
   test_mdns     mDNS 查询包的构造和应答解析
+  test_flm      FLM 算法：解析和组装(和管理后台的 JS 逐字节对比，要 node)、.pdsc 选型号、pack 来源(含按范围下载)、
+                查找、flm add 上传绑定(假调试器)
 
 另外：设环境变量 MCU_DEBUG_SAMPLES=<目录>[<路径分隔符><目录>...] 时，test_elf 会把这些目录里的
 .elf/.axf/.out 和同名、同一次编译生成的 .hex 逐字节对比(用你自己工程的真实固件验证 ELF 解析)。
