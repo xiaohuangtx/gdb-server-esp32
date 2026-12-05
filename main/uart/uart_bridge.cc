@@ -140,6 +140,10 @@ void UartBridge::Start() {
     if (err == ESP_OK) {
         err = uart_set_rx_full_threshold(kPort, kRxFullThreshold);
     }
+    // Idle (high) while nothing is connected, instead of picking up noise.
+    // Before the pin goes to the UART: a floating RX pin that reads low until
+    // the pull-up is on comes in as a byte (0xF0 at 115200 baud).
+    gpio_pullup_en(static_cast<gpio_num_t>(CONFIG_UART_BRIDGE_RX_GPIO));
     if (err == ESP_OK) {
         err = uart_set_pin(kPort, CONFIG_UART_BRIDGE_TX_GPIO, CONFIG_UART_BRIDGE_RX_GPIO, UART_PIN_NO_CHANGE,
                            UART_PIN_NO_CHANGE);
@@ -148,8 +152,8 @@ void UartBridge::Start() {
         ESP_LOGE(TAG, "UART setup failed: %s", esp_err_to_name(err));
         return;
     }
-    // Idle (high) while nothing is connected, instead of picking up noise
-    gpio_pullup_en(static_cast<gpio_num_t>(CONFIG_UART_BRIDGE_RX_GPIO));
+    // Nothing from before the pins were set up
+    uart_flush_input(kPort);
     std::string format = FormatText(coding.data_bits, coding.parity, coding.stop_bits);
     char_ns_ = CharNs(coding.baud, coding.data_bits, coding.parity, coding.stop_bits);
     {
