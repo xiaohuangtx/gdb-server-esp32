@@ -12,7 +12,8 @@
 #include <atomic>
 
 /**
- * Admin web page on port 80, served while the station is connected:
+ * Admin web page on port 80, served while the station is connected or
+ * either hotspot is up (see WifiService):
  * device and target status, GDB / RTT connections, SWD clock, saved Wi-Fi
  * networks, flash algorithms (.FLM) for the target, programming .hex / .bin
  * files into the target, firmware upload (OTA),
@@ -37,8 +38,8 @@
  * The handshake is authorized by a token from /api/events/token instead of
  * Basic auth, which browsers do not reliably send on WebSockets.
  *
- * The provisioning hotspot runs its own server (ConfigPortal) on the same
- * port, so this one must be stopped before entering Wi-Fi config mode.
+ * It also serves the setup page of the provisioning hotspot (ConfigPortal),
+ * and while that is open sends requests for other hosts to it.
  */
 class WebServer {
 public:
@@ -109,6 +110,8 @@ private:
     static esp_err_t HandleAddWifi(httpd_req_t* req);
     static esp_err_t HandleUpdateWifi(httpd_req_t* req);
     static esp_err_t HandleRemoveWifi(httpd_req_t* req);
+    static esp_err_t HandleSetHotspot(httpd_req_t* req);
+    static esp_err_t HandleExitHotspot(httpd_req_t* req);
     static esp_err_t HandleTargetRead(httpd_req_t* req);
     static esp_err_t HandleTargetProgram(httpd_req_t* req);
     static esp_err_t HandleTargetPresent(httpd_req_t* req);

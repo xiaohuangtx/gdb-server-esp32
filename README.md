@@ -16,7 +16,7 @@
 - USB CMSIS-DAP v2（ESP32-S2 / S3 / P4）：bulk 端点、64 字节包、可连发 4 个包；带 MS OS 2.0 描述符，Windows 免驱。USB 主机使用期间，GDB 和 RTT 暂停访问目标（USB 虚拟串口不受影响）
 - 无线 CMSIS-DAP（elaphureLink 协议，TCP 3240）：Keil MDK 通过 elaphureLink 代理无线调试，OpenOCD（elaphureLink 版）、pyOCD（elaphureLink 插件）也能用；网络上用 1400 字节的包。和 USB CMSIS-DAP 同一时刻只能有一个在用
 - 网络：GDB 交互是一问一答，所以关闭了 Wi-Fi 省电；用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP；名称可以在管理后台改
-- Wi-Fi：保存多个 SSID，没有配置或连接超时就自动开启配网热点
+- Wi-Fi：保存多个 SSID，没有配置时开启配网热点；已保存的 Wi-Fi 都连不上时开启设备热点，电脑直接连设备调试，见[没有 Wi-Fi 时](#没有-wi-fi-时)
 - 多个 GDB 连接：第一个连接控制目标；之后的连接是只读监视连接，不暂停目标，目标运行中也能读写内存，可用于 Cortex-Debug 的 Live Watch。客户端也可以在第一个包 `qSupported` 里带上 `gdbs-watch+`，即使没有控制连接也作为监视连接、不暂停目标（`tools/skill` 的脚本读写内存时就这样用）。监视连接一旦发出运行控制、断点、写寄存器、烧录或 `monitor` 命令（只查看的 `help`、`info`、不带参数的 `rtt` / `speed` / `incremental` / `faultcatch` 除外），就接管为控制连接，替换掉旧的（例如 Wi-Fi 断线后残留的旧连接）
 - 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟、RTT 搜索范围和 mDNS 名称，烧录 hex / bin 文件，上传 FLM 烧录算法，管理 Wi-Fi，升级本设备固件（OTA，4MB 版本没有），查看运行日志和 RTT 输出，设置谁能连接调试端口
 - 访问控制：设置管理密码后，调试端口（GDB、RTT、串口透传、elaphureLink）只接受白名单里的电脑和最近登录过管理后台的电脑（默认放行 8 小时）；不用的服务可以在后台关闭。没设密码时不拦截，见[访问控制](#访问控制)
@@ -64,10 +64,10 @@ gdb-server-esp32/
     │   ├── cmsis_dap.*    # CMSIS-DAP 命令处理（与传输方式无关）
     │   └── usb_dap.*      # TinyUSB：USB 描述符（CMSIS-DAP + CDC 虚拟串口复合设备）、MS OS 2.0、收发包任务
     ├── network/
-    │   ├── wifi_service.* # Wi-Fi 连接（扫描 → 连接最强的已保存 Wi-Fi → 重试）+ 配网模式切换
+    │   ├── wifi_service.* # Wi-Fi 连接（扫描 → 连接最强的已保存 Wi-Fi → 重试）+ 配网热点 / 设备热点切换
     │   ├── wifi_store.*   # 已保存的 Wi-Fi（NVS namespace `wifi`）
-    │   ├── config_portal.* # 配网热点的网页（config_portal.html）+ 强制门户跳转
-    │   ├── dns_server.*   # 配网热点的 DNS，所有域名都解析到 192.168.4.1
+    │   ├── config_portal.* # 配网页面（/setup，config_portal.html，挂在管理后台的服务器上）+ 强制门户跳转
+    │   ├── dns_server.*   # 热点的 DNS：配网热点把所有域名解析到 192.168.4.1，设备热点只解析本机名称
     │   └── elaphure_link.* # 无线 CMSIS-DAP：elaphureLink 握手，从 TCP 字节流里拆出完整的 DAP 命令处理
     ├── web/
     │   ├── web_server.*   # 管理后台 HTTP 服务 + OTA + FLM 算法管理 + 烧录 hex / bin
@@ -134,7 +134,7 @@ idf.py -p /dev/cu.usbmodemXXXX flash monitor
 
 ## 使用
 
-1. **配网**：首次启动设备会开启热点 `GDB-XXXXXX`（XXXXXX 为 MAC 地址后 3 字节）。手机连上后打开 `http://192.168.4.1` 配置 Wi-Fi。之后长按 BOOT 键可以重新配网。
+1. **配网**：首次启动设备会开启热点 `GDB-XXXXXX`（XXXXXX 为 MAC 地址后 3 字节）。手机连上后一般会自动弹出配网页面，没弹出就打开 `http://192.168.4.1/setup`。之后长按 BOOT 键可以重新配网。配网热点上管理后台（`http://192.168.4.1/` 或 `gdb-xxxxxx.local`）和调试端口也能用，不配网也可以先连热点调试。已保存的 Wi-Fi 都连不上时设备会自己开热点，见[没有 Wi-Fi 时](#没有-wi-fi-时)。
 2. **找到设备**：串口日志或管理后台会显示主机名，默认由 MAC 地址生成，例如 `gdb-a1b2c3.local`，可以在管理后台「设置」页改成自定义名称（如 `stm32-lab.local`）。下文都用这个名字，mDNS 不可用时换成 IP 地址。
 3. **GDB 调试**：
 
@@ -279,6 +279,18 @@ openocd -c "adapter driver cmsis-dap" -c "cmsis-dap backend elaphurelink" \
 | 80 | 管理后台 |
 
 端口可在 menuconfig 中修改。RTT、串口透传和 elaphureLink 各只接受一个客户端，新连接会替换旧连接（例如 Wi-Fi 断线后残留的旧连接）。GDB 除了控制连接，最多再接受 2 个只读监视连接，再多时关闭最早的监视连接。
+
+### 没有 Wi-Fi 时
+
+在没有路由器的地方（客户现场、产线、户外），设备会自己开热点，电脑直接连设备调试：
+
+- **什么时候开**：已保存的 Wi-Fi 一个都扫不到时，开机约 15 秒（连续两次扫描都没找到）开启热点；扫得到但连不上（比如密码改了）时，等 60 秒；用着用着断线、60 秒内没连回来，也会开启。热点名称和配网热点一样，是 `GDB-XXXXXX`
+- **怎么用**：电脑连上热点后，GDB、RTT、串口透传、elaphureLink、管理后台都和连路由器时一样用，地址还是 `gdb-xxxxxx.local`（mDNS 在热点上也能用），也可以用 `192.168.4.1`。skill 不用改
+- **不影响电脑上网**：热点不提供上网，也不把自己设成网关，DNS 只解析设备自己的名称。电脑同时插着网线或连着手机 USB 共享时，照常通过它们上网；不会弹出"登录网络"窗口。手机连上会提示"此网络无法访问互联网"，选保持连接即可
+- **热点密码**：在管理后台「Wi-Fi」页设置（8~63 个英文字母、数字或英文符号），下次开启热点时生效；默认值可以在 menuconfig 的 `Default hotspot password` 里设置。**没设密码时热点是开放的**，附近的人都能连上并读写目标芯片，建议设置热点密码，或者设置管理密码配合[访问控制](#访问控制)（在热点上登录管理后台的电脑才能连调试端口）。首次配网和长按 BOOT 键打开的配网热点始终没有密码，忘记热点密码时可以用它重新配网
+- **什么时候关**：有设备连着热点时不会关，调试不会被打断；没人连时每 10 秒扫描一次，发现已保存的 Wi-Fi 就关掉热点，回去连它。也可以在管理后台「Wi-Fi」页点「关闭热点，连接已保存的 Wi-Fi」。热点关掉后如果还是连不上，热点会再次开启，并且至少保持 1 分钟才会再次自动关闭（之后依次 2、4……最长 10 分钟），避免反复切换
+- **信道**：从 1 / 6 / 11 里选最近一次扫描看到最空闲的那个。有设备连着热点时不做后台扫描（扫描会让无线电暂时离开热点的信道，GDB 和 RTT 会卡一下）
+- 不想等热点、或者经常在固定的地方用：把手机热点也存成一个 Wi-Fi，电脑也连手机热点，效果一样，电脑还能上网
 
 ### 访问控制
 

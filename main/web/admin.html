@@ -393,6 +393,8 @@ a.tile:hover { border-color:var(--accent); }
 
 <section id="overview">
   <div class="page-h"><div><h1>概览</h1><p>调试目标和各项服务的实时状态</p></div></div>
+  <div class="callout warn" id="setupbox" style="display:none;margin-bottom:14px"><svg class="i"><use href="#i-wifi"/></svg>
+    <span>设备还没有连接 Wi-Fi，正开着配网热点。在这里可以照常调试和烧录；要连接 Wi-Fi，请打开<a href="/setup">配网页面</a>。</span></div>
   <div class="card">
     <div class="hero-top">
       <div class="hero-ic" id="ticon"><svg class="i"><use href="#i-chip"/></svg></div>
@@ -687,6 +689,15 @@ a.tile:hover { border-color:var(--accent); }
       <div class="actions"><button class="btn primary" id="wsave">添加</button><button class="btn" id="wcancel" style="display:none">取消</button><span class="msg" id="wmsg"></span></div>
     </div>
   </div>
+  <div class="card">
+    <div class="card-h"><h2>设备热点</h2><span class="badge gray" id="hstate"></span></div>
+    <div class="callout" id="hbox"><svg class="i"><use href="#i-radio"/></svg><span id="hinfo" style="white-space:pre-line"></span></div>
+    <div class="field"><label>热点密码</label><input type="password" id="hpass" maxlength="63" autocomplete="new-password">
+      <div class="help" id="hpasshint"></div></div>
+    <label class="chk" style="margin-top:12px;align-self:flex-start"><input type="checkbox" class="sw" id="hshow">显示密码</label>
+    <div class="actions"><button class="btn primary" id="hsave">保存密码</button><button class="btn" id="hclear" style="display:none">取消密码</button>
+      <button class="btn" id="hexit" style="display:none"><svg class="i"><use href="#i-wifi"/></svg>关闭热点，连接已保存的 Wi-Fi</button><span class="msg" id="hmsg"></span></div>
+  </div>
 </section>
 
 <section id="ota">
@@ -707,7 +718,7 @@ a.tile:hover { border-color:var(--accent); }
       <span class="drop-s">发布页的 -ota- 文件，或 build/gdb-server-esp32.bin</span></label>
     <div class="progress" id="prog"><div></div></div>
     <div class="actions"><button class="btn primary" id="upload" disabled><svg class="i"><use href="#i-upload"/></svg>开始升级</button><span class="msg" id="otamsg"></span></div>
-    <div class="help" style="margin-top:14px">升级完成后设备自动重启；新固件连上 Wi-Fi 后才会被确认，若新固件启动失败会自动回滚到当前版本。</div>
+    <div class="help" style="margin-top:14px">升级完成后设备自动重启；新固件连上 Wi-Fi 或开启热点、能打开本页面后才会被确认，若新固件启动失败会自动回滚到当前版本。</div>
   </div>
 </section>
 
@@ -1101,9 +1112,13 @@ const loadStatus = single(async () => {
 
   $('dev').innerHTML = dl([['固件版本', 'v' + s.version], ['编译时间', s.build_time], ['ESP-IDF', s.idf_version],
     ['芯片', s.chip], ['MAC', s.mac], ['运行时间', duration(s.uptime)], ['上次重启原因', RESET[s.reset_reason] || s.reset_reason]]);
-  const v = s.wifi.rssi, level = !v ? 0 : v > -55 ? 4 : v > -65 ? 3 : v > -75 ? 2 : 1;
+  const v = s.wifi.rssi, hs = s.wifi.hotspot, su = s.wifi.setup;
+  const level = hs || su ? 4 : !v ? 0 : v > -55 ? 4 : v > -65 ? 3 : v > -75 ? 2 : 1;
+  const netName = hs ? '设备热点 ' + s.wifi.hotspot_ssid : su ? '配网热点 ' + s.wifi.hotspot_ssid : s.wifi.ssid || '未连接 Wi-Fi';
+  const netSub = hs ? '已保存的 Wi-Fi 都连不上，电脑连这个热点调试' : su ? '还没有连接 Wi-Fi' : '信号 ' + rssi(v);
+  $('setupbox').style.display = su ? '' : 'none';
   $('net').innerHTML = `<div class="netw"><span class="sig b${level}"><i></i><i></i><i></i><i></i></span>` +
-    `<div style="min-width:0"><div class="n">${esc(s.wifi.ssid || '未连接 Wi-Fi')}</div><div class="s">信号 ${esc(rssi(v))}</div></div></div>` +
+    `<div style="min-width:0"><div class="n">${esc(netName)}</div><div class="s">${esc(netSub)}</div></div></div>` +
     `<dl class="dl">${dl([['IP 地址', ip || '-'], ['主机名', host]])}</dl>` +
     meter('内部 RAM', s.heap.internal_free, s.heap.internal_total, s.heap.internal_min) +
     (s.heap.psram_total ? meter('PSRAM', s.heap.psram_free, s.heap.psram_total) : '');
@@ -1640,6 +1655,7 @@ async function loadWifi() {
   let data;
   try { data = await api('/api/wifi'); } catch (e) { $('wlist').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
   wifiList = data.items; wifiConnected = data.connected;
+  renderHotspot(data.hotspot);
   $('wcount').textContent = data.items.length + ' / ' + data.max;
   if (!data.items.length) { $('wlist').innerHTML = '<div class="empty">没有已保存的 Wi-Fi</div>'; return; }
   $('wlist').innerHTML = data.items.map((w, i) => {
@@ -1708,6 +1724,46 @@ $('wsave').onclick = async () => {
 $('wcancel').onclick = () => { resetWifiForm(); $('wmsg').textContent = ''; };
 $('wshow').onchange = () => { $('wpass').type = $('wshow').checked ? 'text' : 'password'; };
 $('wrefresh').onclick = loadWifi;
+
+// Fallback hotspot: opened when none of the saved networks can be reached
+function renderHotspot(h) {
+  $('hstate').textContent = h.active ? '已开启' : '未开启';
+  $('hstate').className = 'badge ' + (h.active ? 'green' : 'gray');
+  const host = status?.hostname || 'gdb-xxxxxx.local';
+  let info = `已保存的 Wi-Fi 都连不上时（开机或断线后约 15 ~ 60 秒），设备开启热点 ${h.ssid}：电脑连上后照常用 ${host}（或 192.168.4.1）调试、打开本页面。`
+    + '热点不提供上网，电脑的其他网络（有线、手机热点）照常上网。有人连着时热点不会关闭；没人连时发现已保存的 Wi-Fi 就自动关闭，回到原来的网络。';
+  if (!h.has_password) info += '\n热点现在没有密码：附近的人都能连上并读写目标芯片。建议设置热点密码，或设置管理员密码（调试端口只对登录过本页面的电脑开放）。';
+  $('hinfo').textContent = info;
+  $('hbox').className = 'callout' + (h.has_password ? '' : ' warn');
+  $('hpass').placeholder = h.has_password ? '已设置，留空则不修改' : '未设置（开放热点）';
+  $('hpasshint').textContent = '8 ~ 63 个英文字母、数字或英文符号，下次开启热点时生效。'
+    + '首次配网和长按 BOOT 键打开的配网热点始终没有密码，忘记密码时可以用它找回。';
+  $('hclear').style.display = h.has_password ? '' : 'none';
+  $('hexit').style.display = h.active ? '' : 'none';
+}
+async function setHotspotPassword(password) {
+  try {
+    await postJson('/api/wifi/hotspot', { password });
+    $('hpass').value = '';
+    show('hmsg', (password ? '已设置热点密码' : '已取消热点密码') + '，下次开启热点时生效', true);
+  } catch (e) { show('hmsg', e.message); }
+  loadWifi();
+}
+$('hsave').onclick = () => {
+  const pass = $('hpass').value;
+  if (!pass) return show('hmsg', '请输入热点密码');
+  setHotspotPassword(pass);
+};
+$('hclear').onclick = () => {
+  if (!confirm('确定取消热点密码？之后附近的人都能连上热点并读写目标芯片。')) return;
+  setHotspotPassword('');
+};
+$('hshow').onchange = () => { $('hpass').type = $('hshow').checked ? 'text' : 'password'; };
+$('hexit').onclick = async () => {
+  if (!confirm('确定关闭热点？设备会去连接已保存的 Wi-Fi，本页面和热点上的调试连接会断开；连不上时热点会重新打开。')) return;
+  try { await postJson('/api/wifi/hotspot/exit'); show('hmsg', '热点即将关闭，请把电脑切回原来的 Wi-Fi', true); }
+  catch (e) { show('hmsg', e.message); }
+};
 
 // Flash algorithms. The .FLM (an ARM ELF file) is taken apart here and sent as
 // the record FlmStore keeps, see FlmRecordHeader in main/debug/flm_store.h.
@@ -2616,8 +2672,9 @@ $('reboot').onclick = async () => {
   try { await postJson('/api/reboot'); show('sysmsg', '设备正在重启，稍后刷新页面', true); } catch (e) { show('sysmsg', e.message); }
 };
 $('wificfg').onclick = async () => {
+  if (status?.wifi.setup) { location.href = '/setup'; return; }
   if (!confirm('确定重新配网？设备会断开 Wi-Fi 并开启配网热点，本页面将无法访问。')) return;
-  try { await postJson('/api/wifi/config-mode'); show('sysmsg', '已进入配网模式，请连接设备热点并打开 http://192.168.4.1', true); }
+  try { await postJson('/api/wifi/config-mode'); show('sysmsg', '已进入配网模式，请连接设备热点并打开 http://192.168.4.1/setup', true); }
   catch (e) { show('sysmsg', e.message); }
 };
 

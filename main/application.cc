@@ -118,29 +118,36 @@ void Application::Initialize() {
     UsbDap::Start();
 #endif
 
-    // Wi-Fi: connect to a stored network, or open the provisioning hotspot
+    // Wi-Fi: connect to a stored network, or open a hotspot
     auto& wifi = WifiService::GetInstance();
     wifi.SetNetworkEventCallback([this](NetworkEvent event, const std::string& data) {
-        // Handled right here rather than in the main task. Entering config mode
-        // emits Disconnected just before the hotspot starts its own server on
-        // port 80, so ours must be gone by then.
-        if (event == NetworkEvent::Connected) {
+        // Handled right here rather than in the main task, so that the admin
+        // page is gone before the network it was on
+        bool station = event == NetworkEvent::Connected;
+        if (station || event == NetworkEvent::HotspotEnter || event == NetworkEvent::WifiConfigModeEnter) {
 #if CONFIG_LWIP_IPV6
             // Without an IPv6 address mDNS leaves AAAA queries unanswered, and
             // resolvers asking for both (macOS) wait 5 s for it on every lookup
-            esp_netif_create_ip6_linklocal(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"));
+            esp_netif_create_ip6_linklocal(esp_netif_get_handle_from_ifkey(station ? "WIFI_STA_DEF" : "WIFI_AP_DEF"));
 #endif
             WebServer::GetInstance().Start();
             Schedule([this]() {
                 StartMdns();
             });
-        } else if (event == NetworkEvent::Disconnected) {
+        } else if (event == NetworkEvent::Disconnected || event == NetworkEvent::HotspotExit ||
+                   event == NetworkEvent::WifiConfigModeExit) {
             WebServer::GetInstance().Stop();
         }
     });
+    // "<name>.local" (answered by the DNS of the fallback hotspot for
+    // resolvers that do not use mDNS for it) and the plain "<name>"
+    wifi.SetLocalNameMatcher([this](const std::string& name) {
+        std::string host = GetMdnsHostname();
+        return name == host || name == host.substr(0, host.size() - 6);
+    });
     wifi.Start(device_name_);
 
-    // Listen on any interface: also usable from the provisioning hotspot
+    // Listen on any interface: also usable from the hotspots
     GdbServer::GetInstance().Start();
     // The page shows new RTT output without waiting for the periodic check
     RttServer::GetInstance().SetOutputCallback([]() {

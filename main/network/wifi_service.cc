@@ -1,4 +1,5 @@
 #include "wifi_service.h"
+#include "settings.h"
 
 #include <freertos/task.h>
 #include <esp_log.h>
@@ -6,19 +7,26 @@
 #include <esp_wifi.h>
 
 #include <algorithm>
+#include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
 static const char* TAG = "WifiService";
 
-// For the first connection after boot / leaving config mode
+// For the first connection after boot / leaving a hotspot, and for getting
+// a lost connection back, before the fallback hotspot opens
 static constexpr int kConnectTimeoutSec = 60;
+// Scans in a row without any saved network that open the fallback hotspot
+// before kConnectTimeoutSec (the second one comes kMinScanIntervalSec later)
+static constexpr int kEmptyScansBeforeHotspot = 2;
 // The station rescans while no saved network can be reached, doubling the wait
 static constexpr int kMinScanIntervalSec = 10;
 static constexpr int kMaxScanIntervalSec = 300;
 // Reconnects to the same network before trying the next one
 static constexpr int kMaxRetries = 5;
-// Refreshes the network list of the setup page
+// Refreshes the network list of the setup page, and looks for the saved
+// networks from the fallback hotspot
 static constexpr int kConfigScanIntervalSec = 10;
 // Minimum time in an automatically opened config mode before it is left by
 // itself, after an auto exit failed to connect; doubles on each failure
@@ -26,6 +34,10 @@ static constexpr int kMinAutoExitHoldSec = 60;
 static constexpr int kMaxAutoExitHoldSec = 600;
 static constexpr int kQueueSize = 16;
 static constexpr int kTaskStackSize = 4096;
+static constexpr int kMaxHotspotClients = 4;
+// WPA2 passphrase
+static constexpr size_t kMinHotspotPasswordLength = 8;
+static constexpr size_t kMaxHotspotPasswordLength = 63;
 
 // Credential test from the setup page
 static constexpr int kTestAttempts = 2;
@@ -74,6 +86,43 @@ static std::vector<wifi_ap_record_t> FetchScanRecords() {
     return records;
 }
 
+// The 2.4 GHz channel among 1 / 6 / 11 with the least traffic nearby: the
+// networks on it and the overlapping ones, weighted by signal strength
+static uint8_t PickQuietChannel(const std::vector<wifi_ap_record_t>& records) {
+    static constexpr uint8_t kChannels[] = {1, 6, 11};
+    uint8_t best = kChannels[0];
+    int best_load = INT_MAX;
+    for (uint8_t channel : kChannels) {
+        int load = 0;
+        for (auto& record : records) {
+            if (record.primary >= 1 && record.primary <= 14 && std::abs(record.primary - channel) < 5) {
+                load += std::max(record.rssi + 100, 1);
+            }
+        }
+        if (load < best_load) {
+            best = channel;
+            best_load = load;
+        }
+    }
+    return best;
+}
+
+static std::string ValidateHotspotPassword(const std::string& password) {
+    if (password.empty()) {
+        return "";
+    }
+    if (password.size() < kMinHotspotPasswordLength || password.size() > kMaxHotspotPasswordLength) {
+        return "热点密码需要 8 到 63 个字符";
+    }
+    bool printable = std::all_of(password.begin(), password.end(), [](char c) {
+        return c >= 0x20 && c <= 0x7E;
+    });
+    if (!printable) {
+        return "热点密码只能包含英文字母、数字和英文符号";
+    }
+    return "";
+}
+
 static std::string DescribeTestFailure(int reason) {
     switch (reason) {
         case WIFI_REASON_NO_AP_FOUND:
@@ -98,6 +147,17 @@ WifiService::WifiService() {
 void WifiService::Start(const std::string& device_name) {
     device_name_ = device_name;
     queue_ = xQueueCreate(kQueueSize, sizeof(Message));
+
+    std::string password = Settings("hotspot").GetString("password", CONFIG_WIFI_HOTSPOT_PASSWORD);
+    auto error = ValidateHotspotPassword(password);
+    if (!error.empty()) {
+        ESP_LOGW(TAG, "Hotspot password ignored: %s", error.c_str());
+        password.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        hotspot_password_ = password;
+    }
 
     ESP_ERROR_CHECK(esp_netif_init());
     esp_err_t err = esp_event_loop_create_default();
@@ -152,6 +212,14 @@ void WifiService::Start(const std::string& device_name) {
 
 void WifiService::SetNetworkEventCallback(NetworkEventCallback callback) {
     network_event_callback_ = std::move(callback);
+}
+
+void WifiService::SetLocalNameMatcher(DnsServer::NameMatcher matcher) {
+    local_name_matcher_ = std::move(matcher);
+}
+
+bool WifiService::IsLocalName(const std::string& name) const {
+    return local_name_matcher_ && local_name_matcher_(name);
 }
 
 void WifiService::EnterWifiConfigMode() {
@@ -230,15 +298,16 @@ void WifiService::HandleMessage(const Message& message) {
             StartConfigMode();
             break;
         case MessageType::ExitConfig:
-            StopConfigMode();
+            if (mode == Mode::Config) {
+                StopConfigMode();
+            } else if (mode == Mode::Hotspot) {
+                StopHotspot();
+            }
             break;
         case MessageType::ConnectTimeout:
             if (mode == Mode::Station && !IsConnected()) {
-                ESP_LOGW(TAG, "Not connected after %d s, opening the hotspot", kConnectTimeoutSec);
-                if (auto_exited_) {
-                    auto_exit_failures_++;
-                }
-                StartConfigMode(true);
+                ESP_LOGW(TAG, "Not connected after %d s", kConnectTimeoutSec);
+                OpenHotspot();
             }
             break;
         case MessageType::StaStart:
@@ -247,6 +316,8 @@ void WifiService::HandleMessage(const Message& message) {
                 StartStationScan();
             } else if (mode == Mode::Config) {
                 StartConfigScan();
+            } else if (mode == Mode::Hotspot) {
+                StartHotspotScan();
             }
             break;
         case MessageType::ScanDone:
@@ -254,6 +325,8 @@ void WifiService::HandleMessage(const Message& message) {
                 OnStationScanDone();
             } else if (mode == Mode::Config) {
                 OnConfigScanDone(message.value == 0);
+            } else if (mode == Mode::Hotspot) {
+                OnHotspotScanDone(message.value == 0);
             } else {
                 esp_wifi_clear_ap_list();
             }
@@ -309,6 +382,7 @@ void WifiService::StartStation() {
     scanning_ = false;
     connecting_ = false;
     scan_interval_sec_ = kMinScanIntervalSec;
+    empty_scans_ = 0;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     // WIFI_EVENT_STA_START starts the first scan
@@ -364,6 +438,10 @@ void WifiService::OnStationScanDone() {
     }
     scanning_ = false;
 
+    if (!records.empty()) {
+        hotspot_channel_ = PickQuietChannel(records);
+    }
+
     // One candidate per saved network in range, strongest first
     candidates_.clear();
     auto saved = store_.GetAll();
@@ -382,9 +460,16 @@ void WifiService::OnStationScanDone() {
 
     if (candidates_.empty()) {
         ESP_LOGI(TAG, "No saved network in range (%u networks found)", (unsigned)records.size());
+        empty_scans_++;
+        // Still waiting for a connection: no point in waiting for the timeout
+        if (empty_scans_ >= kEmptyScansBeforeHotspot && esp_timer_is_active(connect_timer_)) {
+            OpenHotspot();
+            return;
+        }
         ScheduleStationScan();
         return;
     }
+    empty_scans_ = 0;
     ConnectNext();
 }
 
@@ -421,6 +506,10 @@ void WifiService::OnStationDisconnected(int reason) {
         OnNetworkEvent(NetworkEvent::Disconnected);
         connecting_ = true;
         retries_ = 0;
+        empty_scans_ = 0;
+        // Not back within the timeout: open the fallback hotspot
+        esp_timer_stop(connect_timer_);
+        esp_timer_start_once(connect_timer_, kConnectTimeoutSec * 1000000ULL);
         esp_wifi_connect();
         return;
     }
@@ -470,49 +559,99 @@ void WifiService::OnStationGotIp(uint32_t ip) {
     OnNetworkEvent(NetworkEvent::Connected, current_.ssid);
 }
 
+// ==================== Access point ====================
+
+void WifiService::ConfigureAccessPoint(const std::string& password) {
+    wifi_config_t config = {};
+    size_t length = std::min(device_name_.size(), sizeof(config.ap.ssid));
+    memcpy(config.ap.ssid, device_name_.data(), length);
+    config.ap.ssid_len = length;
+    config.ap.channel = hotspot_channel_;
+    config.ap.max_connection = kMaxHotspotClients;
+    if (password.empty()) {
+        config.ap.authmode = WIFI_AUTH_OPEN;
+    } else {
+        memcpy(config.ap.password, password.data(), std::min(password.size(), sizeof(config.ap.password)));
+        config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    }
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &config));
+}
+
+// The DHCP server only takes options while it is stopped
+void WifiService::SetOfferRouter(bool offer) {
+    esp_netif_dhcp_status_t status = ESP_NETIF_DHCP_INIT;
+    esp_netif_dhcps_get_status(ap_netif_, &status);
+    bool running = status == ESP_NETIF_DHCP_STARTED;
+    if (running) {
+        esp_netif_dhcps_stop(ap_netif_);
+    }
+    uint8_t value = offer ? 1 : 0;
+    esp_err_t err = esp_netif_dhcps_option(ap_netif_, ESP_NETIF_OP_SET, ESP_NETIF_ROUTER_SOLICITATION_ADDRESS,
+                                           &value, sizeof(value));
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to set the DHCP gateway option: %s", esp_err_to_name(err));
+    }
+    if (running) {
+        esp_netif_dhcps_start(ap_netif_);
+    }
+}
+
+void WifiService::ScheduleScan(int seconds) {
+    esp_timer_stop(scan_timer_);
+    esp_timer_start_once(scan_timer_, seconds * 1000000ULL);
+}
+
 // ==================== Config mode ====================
 
-void WifiService::StartConfigMode(bool auto_exit) {
-    // A request while the hotspot is already open keeps it open
-    auto_exit_ = auto_exit;
+void WifiService::StartConfigMode() {
     if (mode_ == Mode::Config) {
         return;
     }
+    // From the fallback hotspot the access point keeps running and its
+    // clients only have to reconnect if it was password protected
+    bool ap_running = mode_ == Mode::Hotspot;
     if (mode_ == Mode::Station) {
         StopStation();
-        // Lets the admin page release port 80 before the portal takes it
+        // Stops the admin page on the station; WifiConfigModeEnter starts it again
         OnNetworkEvent(NetworkEvent::Disconnected);
+    } else if (ap_running) {
+        StopHotspotServices();
     }
 
     mode_ = Mode::Config;
     config_start_us_ = esp_timer_get_time();
     auto_exited_ = false;
+    SetState(false, "", "");
     {
         std::lock_guard<std::mutex> lock(mutex_);
         scan_results_.clear();
     }
 
-    wifi_config_t config = {};
-    size_t length = std::min(device_name_.size(), sizeof(config.ap.ssid));
-    memcpy(config.ap.ssid, device_name_.data(), length);
-    config.ap.ssid_len = length;
-    config.ap.channel = 1;
-    config.ap.max_connection = 4;
-    config.ap.authmode = WIFI_AUTH_OPEN;
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &config));
-    // WIFI_EVENT_STA_START starts the first scan
-    ESP_ERROR_CHECK(esp_wifi_start());
+    // Phones only look for a captive portal on networks with a gateway
+    SetOfferRouter(true);
+    if (!ap_running) {
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+    }
+    ConfigureAccessPoint("");
+    if (ap_running) {
+        StartConfigScan();
+    } else {
+        // WIFI_EVENT_STA_START starts the first scan
+        ESP_ERROR_CHECK(esp_wifi_start());
 #if CONFIG_SOC_WIFI_SUPPORT_5G
-    esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+        esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
 #endif
+    }
 
     esp_netif_ip_info_t ip_info;
     esp_netif_get_ip_info(ap_netif_, &ip_info);
     portal_.Start(ip_info.ip.addr);
 
-    ESP_LOGW(TAG, "Config mode: join hotspot %s and open http://%s/", device_name_.c_str(), ConfigPortal::kAddress);
-    OnNetworkEvent(NetworkEvent::WifiConfigModeEnter, device_name_ + " http://" + ConfigPortal::kAddress);
+    SetState(false, "", IpToString(ip_info.ip.addr));
+    ESP_LOGW(TAG, "Config mode: join hotspot %s and open http://%s%s", device_name_.c_str(), ConfigPortal::kAddress,
+             ConfigPortal::kPath);
+    OnNetworkEvent(NetworkEvent::WifiConfigModeEnter,
+                   device_name_ + " http://" + ConfigPortal::kAddress + ConfigPortal::kPath);
 }
 
 void WifiService::StopConfigMode() {
@@ -521,22 +660,23 @@ void WifiService::StopConfigMode() {
     }
     ESP_LOGI(TAG, "Leaving config mode");
     esp_timer_stop(scan_timer_);
+    // Before the hotspot goes: the admin page closes its connections
+    OnNetworkEvent(NetworkEvent::WifiConfigModeExit);
     portal_.Stop();
     mode_ = Mode::Off;
     esp_wifi_stop();
+    SetState(false, "", "");
     {
         std::lock_guard<std::mutex> lock(mutex_);
         scan_results_.clear();
     }
-    OnNetworkEvent(NetworkEvent::WifiConfigModeExit);
     Connect();
 }
 
 void WifiService::StartConfigScan() {
     // While a credential test runs, try again later
     if (testing_ || esp_wifi_scan_start(nullptr, false) != ESP_OK) {
-        esp_timer_stop(scan_timer_);
-        esp_timer_start_once(scan_timer_, kConfigScanIntervalSec * 1000000ULL);
+        ScheduleScan(kConfigScanIntervalSec);
     }
 }
 
@@ -562,19 +702,101 @@ void WifiService::OnConfigScanDone(bool success) {
         std::lock_guard<std::mutex> lock(mutex_);
         scan_results_ = std::move(networks);
     }
-    if (success && !testing_ && ShouldAutoExit(records)) {
-        auto_exited_ = true;
-        StopConfigMode();
+    ScheduleScan(kConfigScanIntervalSec);
+}
+
+// ==================== Fallback hotspot ====================
+
+void WifiService::OpenHotspot() {
+    if (auto_exited_) {
+        auto_exit_failures_++;
+    }
+    StartHotspot();
+}
+
+void WifiService::StartHotspot() {
+    if (mode_ != Mode::Station) {
         return;
     }
+    StopStation();
+    // Stops the admin page on the station; HotspotEnter starts it again
+    OnNetworkEvent(NetworkEvent::Disconnected);
+
+    mode_ = Mode::Hotspot;
+    config_start_us_ = esp_timer_get_time();
+    auto_exited_ = false;
+    std::string password;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        password = hotspot_password_;
+        scan_results_.clear();
+    }
+
+    // Without a gateway a computer keeps using its other connections for the
+    // internet, and phones do not look for a captive portal
+    SetOfferRouter(false);
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+    ConfigureAccessPoint(password);
+    // WIFI_EVENT_STA_START starts the first scan
+    ESP_ERROR_CHECK(esp_wifi_start());
+#if CONFIG_SOC_WIFI_SUPPORT_5G
+    esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+#endif
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+    esp_netif_ip_info_t ip_info;
+    esp_netif_get_ip_info(ap_netif_, &ip_info);
+    SetState(false, "", IpToString(ip_info.ip.addr));
+    hotspot_dns_.Start(ip_info.ip.addr, local_name_matcher_ ? local_name_matcher_ : [](const std::string&) {
+        return false;
+    });
+
+    ESP_LOGW(TAG, "No saved network can be reached: opened %s hotspot %s on channel %u, device at %s",
+             password.empty() ? "open" : "WPA2", device_name_.c_str(), hotspot_channel_, ConfigPortal::kAddress);
+    OnNetworkEvent(NetworkEvent::HotspotEnter, device_name_);
+}
+
+void WifiService::StopHotspotServices() {
     esp_timer_stop(scan_timer_);
-    esp_timer_start_once(scan_timer_, kConfigScanIntervalSec * 1000000ULL);
+    // Before the hotspot goes: the admin page closes its connections
+    OnNetworkEvent(NetworkEvent::HotspotExit);
+    hotspot_dns_.Stop();
+}
+
+void WifiService::StopHotspot() {
+    if (mode_ != Mode::Hotspot) {
+        return;
+    }
+    ESP_LOGI(TAG, "Closing the hotspot");
+    StopHotspotServices();
+    mode_ = Mode::Off;
+    esp_wifi_stop();
+    SetState(false, "", "");
+    Connect();
+}
+
+void WifiService::StartHotspotScan() {
+    // Scanning takes the radio off the hotspot's channel for a while, which
+    // stalls a debug session on it. Nothing to do on the hotspot then anyway:
+    // it only closes by itself while nobody is on it.
+    wifi_sta_list_t clients;
+    bool idle = esp_wifi_ap_get_sta_list(&clients) == ESP_OK && clients.num == 0;
+    if (!idle || esp_wifi_scan_start(nullptr, false) != ESP_OK) {
+        ScheduleScan(kConfigScanIntervalSec);
+    }
+}
+
+void WifiService::OnHotspotScanDone(bool success) {
+    auto records = FetchScanRecords();
+    if (success && ShouldAutoExit(records)) {
+        auto_exited_ = true;
+        StopHotspot();
+        return;
+    }
+    ScheduleScan(kConfigScanIntervalSec);
 }
 
 bool WifiService::ShouldAutoExit(const std::vector<wifi_ap_record_t>& records) const {
-    if (!auto_exit_) {
-        return false;
-    }
     int hold_sec = 0;
     if (auto_exit_failures_ > 0) {
         hold_sec = std::min(kMinAutoExitHoldSec << std::min(auto_exit_failures_ - 1, 4), kMaxAutoExitHoldSec);
@@ -582,7 +804,7 @@ bool WifiService::ShouldAutoExit(const std::vector<wifi_ap_record_t>& records) c
     if (esp_timer_get_time() - config_start_us_ < hold_sec * 1000000LL) {
         return false;
     }
-    // Someone may be setting the device up
+    // Someone may be debugging over it
     wifi_sta_list_t clients;
     if (esp_wifi_ap_get_sta_list(&clients) != ESP_OK || clients.num > 0) {
         return false;
@@ -594,7 +816,7 @@ bool WifiService::ShouldAutoExit(const std::vector<wifi_ap_record_t>& records) c
             return network.ssid == ssid;
         });
         if (known) {
-            ESP_LOGI(TAG, "Saved network %s is in range, leaving config mode", ssid.c_str());
+            ESP_LOGI(TAG, "Saved network %s is in range, closing the hotspot", ssid.c_str());
             return true;
         }
     }
@@ -662,8 +884,7 @@ std::string WifiService::TestConnect(const std::string& ssid, const std::string&
     }
     testing_ = false;
     // The scan stopped above may not report back; keep the list refreshing
-    esp_timer_stop(scan_timer_);
-    esp_timer_start_once(scan_timer_, kConfigScanIntervalSec * 1000000ULL);
+    ScheduleScan(kConfigScanIntervalSec);
     return error;
 }
 
@@ -704,6 +925,10 @@ bool WifiService::IsInWifiConfigMode() const {
     return mode_ == Mode::Config;
 }
 
+bool WifiService::IsHotspotActive() const {
+    return mode_ == Mode::Hotspot;
+}
+
 std::string WifiService::GetIpAddress() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return ip_;
@@ -741,4 +966,27 @@ std::string WifiService::UpdateNetwork(const std::string& ssid, const std::strin
 
 std::string WifiService::RemoveNetwork(const std::string& ssid) {
     return store_.Remove(ssid);
+}
+
+std::string WifiService::GetHotspotSsid() const {
+    return device_name_.substr(0, sizeof(wifi_ap_config_t::ssid));
+}
+
+bool WifiService::HasHotspotPassword() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !hotspot_password_.empty();
+}
+
+std::string WifiService::SetHotspotPassword(const std::string& password) {
+    auto error = ValidateHotspotPassword(password);
+    if (!error.empty()) {
+        return error;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (password != hotspot_password_) {
+        Settings("hotspot", true).SetString("password", password);
+        hotspot_password_ = password;
+        ESP_LOGI(TAG, "Hotspot password %s", password.empty() ? "removed" : "set");
+    }
+    return "";
 }

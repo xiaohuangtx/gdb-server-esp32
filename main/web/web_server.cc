@@ -21,6 +21,7 @@
 #include "usb_dap.h"
 #endif
 #include "wifi_service.h"
+#include "config_portal.h"
 #include "encoding.h"
 #include "log_buffer.h"
 #include "settings.h"
@@ -130,7 +131,7 @@ void WebServer::Start() {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     // Programming the target runs the flash drivers here, as the GDB server task does
     config.stack_size = 8192;
-    config.max_uri_handlers = 48;
+    config.max_uri_handlers = 52 + ConfigPortal::kHandlerCount;
     config.max_open_sockets = kMaxOpenSockets;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 10;
@@ -170,6 +171,8 @@ void WebServer::Start() {
         {"/api/wifi", HTTP_POST, HandleAddWifi, this},
         {"/api/wifi", HTTP_PUT, HandleUpdateWifi, this},
         {"/api/wifi", HTTP_DELETE, HandleRemoveWifi, this},
+        {"/api/wifi/hotspot", HTTP_POST, HandleSetHotspot, this},
+        {"/api/wifi/hotspot/exit", HTTP_POST, HandleExitHotspot, this},
         {"/api/target/read", HTTP_POST, HandleTargetRead, this},
         {"/api/target/program", HTTP_POST, HandleTargetProgram, this},
         {"/api/target/present", HTTP_POST, HandleTargetPresent, this},
@@ -194,6 +197,8 @@ void WebServer::Start() {
         httpd_uri_t uri = {tab, HTTP_GET, HandleIndex, this};
         httpd_register_uri_handler(server_, &uri);
     }
+    // The setup page of the provisioning hotspot; answers 404 outside of it
+    ConfigPortal::RegisterHandlers(server_);
     httpd_register_err_handler(server_, HTTPD_404_NOT_FOUND, HandleNotFound);
     // Before events_server_: CheckSoon uses it once that is set
     if (soon_timer_ == nullptr) {
@@ -324,6 +329,11 @@ bool WebServer::CheckAuth(httpd_req_t* req) {
 }
 
 esp_err_t WebServer::HandleIndex(httpd_req_t* req) {
+    // Provisioning hotspot: a phone's connectivity check, or a page of
+    // another site, gets the setup page
+    if (ConfigPortal::ShouldRedirect(req)) {
+        return ConfigPortal::Redirect(req);
+    }
     if (!Self(req)->CheckAuth(req)) {
         return ESP_OK;
     }
@@ -335,6 +345,9 @@ esp_err_t WebServer::HandleIndex(httpd_req_t* req) {
 // Any other page the browser opens gets the index too: an old link with the tab
 // encoded into the path (/%23/rtt), which the page still finds, or a mistyped one
 esp_err_t WebServer::HandleNotFound(httpd_req_t* req, httpd_err_code_t error) {
+    if (ConfigPortal::ShouldRedirect(req)) {
+        return ConfigPortal::Redirect(req);
+    }
     char accept[128] = {};
     httpd_req_get_hdr_value_str(req, "Accept", accept, sizeof(accept));
     if (req->method != HTTP_GET || strncmp(req->uri, "/api/", 5) == 0 || strstr(accept, "text/html") == nullptr) {
@@ -501,6 +514,10 @@ esp_err_t WebServer::HandleStatus(httpd_req_t* req) {
     cJSON_AddStringToObject(wifi_json, "ssid", wifi.GetSsid().c_str());
     cJSON_AddStringToObject(wifi_json, "ip", wifi.GetIpAddress().c_str());
     cJSON_AddNumberToObject(wifi_json, "rssi", wifi.GetRssi());
+    // The fallback / provisioning hotspot is up: ssid is empty, ip is the hotspot's
+    cJSON_AddBoolToObject(wifi_json, "hotspot", wifi.IsHotspotActive());
+    cJSON_AddBoolToObject(wifi_json, "setup", wifi.IsInWifiConfigMode());
+    cJSON_AddStringToObject(wifi_json, "hotspot_ssid", wifi.GetHotspotSsid().c_str());
 
     AddTargetStatus(json);
 
@@ -1438,6 +1455,10 @@ esp_err_t WebServer::HandleGetWifi(httpd_req_t* req) {
     cJSON* json = cJSON_CreateObject();
     cJSON_AddStringToObject(json, "connected", wifi.IsConnected() ? wifi.GetSsid().c_str() : "");
     cJSON_AddNumberToObject(json, "max", WifiService::kMaxSavedNetworks);
+    cJSON* hotspot = cJSON_AddObjectToObject(json, "hotspot");
+    cJSON_AddStringToObject(hotspot, "ssid", wifi.GetHotspotSsid().c_str());
+    cJSON_AddBoolToObject(hotspot, "has_password", wifi.HasHotspotPassword());
+    cJSON_AddBoolToObject(hotspot, "active", wifi.IsHotspotActive());
     cJSON* items = cJSON_AddArrayToObject(json, "items");
     for (auto& network : wifi.GetSavedNetworks()) {
         cJSON* item = cJSON_CreateObject();
@@ -1500,6 +1521,41 @@ esp_err_t WebServer::HandleRemoveWifi(httpd_req_t* req) {
     auto error = WifiService::GetInstance().RemoveNetwork(ssid);
     cJSON_Delete(json);
     return SendResult(req, error);
+}
+
+// {"password"}: of the fallback hotspot, "" for an open one. Applies the next
+// time it opens, so that a client on it now is not cut off.
+esp_err_t WebServer::HandleSetHotspot(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    const char* password = json ? GetJsonString(json, "password") : nullptr;
+    if (password == nullptr) {
+        cJSON_Delete(json);
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    auto error = WifiService::GetInstance().SetHotspotPassword(password);
+    cJSON_Delete(json);
+    return SendResult(req, error);
+}
+
+// Close the fallback hotspot and connect to the saved networks. It opens again
+// if none of them can be reached.
+esp_err_t WebServer::HandleExitHotspot(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    auto& wifi = WifiService::GetInstance();
+    if (!wifi.IsHotspotActive()) {
+        return SendError(req, "409 Conflict", "设备没有开着热点");
+    }
+    if (wifi.GetSavedNetworks().empty()) {
+        return SendError(req, "400 Bad Request", "还没有保存任何 Wi-Fi");
+    }
+    // Closing the hotspot stops this server: after the response is out
+    wifi.ExitWifiConfigMode(1000);
+    return SendOk(req);
 }
 
 // {"addr"}: reads a word of the target, e.g. an ID register for the rule of a

@@ -5,6 +5,8 @@
 #include <esp_log.h>
 #include <cJSON.h>
 
+#include <algorithm>
+#include <cctype>
 #include <string>
 
 #define TAG "ConfigPortal"
@@ -20,51 +22,84 @@ ConfigPortal::~ConfigPortal() {
 }
 
 bool ConfigPortal::Start(uint32_t ip) {
-    if (server_ != nullptr) {
-        return true;
-    }
-
-    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 8;
-    // Phones open several connections for their connectivity checks
-    config.max_open_sockets = 5;
-    config.lru_purge_enable = true;
-    esp_err_t err = httpd_start(&server_, &config);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start server: %s", esp_err_to_name(err));
-        server_ = nullptr;
+    if (!dns_server_.Start(ip)) {
         return false;
     }
-
-    const httpd_uri_t uris[] = {
-        {"/", HTTP_GET, HandleIndex, this},
-        {"/api/status", HTTP_GET, HandleStatus, this},
-        {"/api/scan", HTTP_GET, HandleScan, this},
-        {"/api/connect", HTTP_POST, HandleConnect, this},
-        {"/api/saved", HTTP_DELETE, HandleRemove, this},
-        {"/api/exit", HTTP_POST, HandleExit, this},
-    };
-    for (auto& uri : uris) {
-        httpd_register_uri_handler(server_, &uri);
-    }
-    httpd_register_err_handler(server_, HTTPD_404_NOT_FOUND, HandleNotFound);
-
-    dns_server_.Start(ip);
-    ESP_LOGI(TAG, "Setup page: http://%s/", kAddress);
+    ESP_LOGI(TAG, "Setup page: http://%s%s", kAddress, kPath);
     return true;
 }
 
 void ConfigPortal::Stop() {
-    if (server_ == nullptr) {
-        return;
-    }
     dns_server_.Stop();
-    httpd_stop(server_);
-    server_ = nullptr;
-    ESP_LOGI(TAG, "Stopped");
+}
+
+void ConfigPortal::RegisterHandlers(httpd_handle_t server) {
+    const httpd_uri_t uris[kHandlerCount] = {
+        {kPath, HTTP_GET, HandleIndex, nullptr},
+        {"/api/setup/status", HTTP_GET, HandleStatus, nullptr},
+        {"/api/setup/scan", HTTP_GET, HandleScan, nullptr},
+        {"/api/setup/connect", HTTP_POST, HandleConnect, nullptr},
+        {"/api/setup/saved", HTTP_DELETE, HandleRemove, nullptr},
+        {"/api/setup/exit", HTTP_POST, HandleExit, nullptr},
+    };
+    for (auto& uri : uris) {
+        httpd_register_uri_handler(server, &uri);
+    }
+}
+
+// The Host header without the port, lower case; "" if there is none
+static std::string GetHost(httpd_req_t* req) {
+    char host[128] = {};
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) {
+        return "";
+    }
+    std::string value = host;
+    if (!value.empty() && value[0] == '[') {
+        return value;  // IPv6 literal: the device's own address
+    }
+    auto colon = value.find(':');
+    if (colon != std::string::npos) {
+        value.resize(colon);
+    }
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return std::tolower(c);
+    });
+    return value;
+}
+
+bool ConfigPortal::ShouldRedirect(httpd_req_t* req) {
+    auto& wifi = WifiService::GetInstance();
+    if (!wifi.IsInWifiConfigMode()) {
+        return false;
+    }
+    std::string host = GetHost(req);
+    return !host.empty() && host[0] != '[' && host != kAddress && !wifi.IsLocalName(host);
+}
+
+esp_err_t ConfigPortal::Redirect(httpd_req_t* req) {
+    static const std::string location = std::string("http://") + kAddress + kPath;
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", location.c_str());
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_send(req, nullptr, 0);
+    return ESP_OK;
+}
+
+bool ConfigPortal::CheckConfigMode(httpd_req_t* req) {
+    if (WifiService::GetInstance().IsInWifiConfigMode()) {
+        return true;
+    }
+    httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Not in Wi-Fi config mode");
+    return false;
 }
 
 esp_err_t ConfigPortal::HandleIndex(httpd_req_t* req) {
+    // Outside of config mode the page would only show errors
+    if (!WifiService::GetInstance().IsInWifiConfigMode()) {
+        httpd_resp_set_status(req, "302 Found");
+        httpd_resp_set_hdr(req, "Location", "/wifi");
+        return httpd_resp_send(req, nullptr, 0);
+    }
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     // EMBED_TXTFILES appends a NUL terminator
@@ -72,6 +107,9 @@ esp_err_t ConfigPortal::HandleIndex(httpd_req_t* req) {
 }
 
 esp_err_t ConfigPortal::HandleStatus(httpd_req_t* req) {
+    if (!CheckConfigMode(req)) {
+        return ESP_OK;
+    }
     auto& wifi = WifiService::GetInstance();
     cJSON* json = cJSON_CreateObject();
     cJSON_AddStringToObject(json, "device", wifi.GetDeviceName().c_str());
@@ -88,6 +126,9 @@ esp_err_t ConfigPortal::HandleStatus(httpd_req_t* req) {
 }
 
 esp_err_t ConfigPortal::HandleScan(httpd_req_t* req) {
+    if (!CheckConfigMode(req)) {
+        return ESP_OK;
+    }
     cJSON* json = cJSON_CreateObject();
     cJSON* aps = cJSON_AddArrayToObject(json, "aps");
     for (auto& network : WifiService::GetInstance().GetScanResults()) {
@@ -102,7 +143,12 @@ esp_err_t ConfigPortal::HandleScan(httpd_req_t* req) {
 
 // {"ssid", "password"}; an empty or missing password means an open network.
 // On success the device leaves config mode shortly after answering.
+// The credential test holds the admin page's server task for up to ~55 s;
+// nothing else is going on while the device is being set up.
 esp_err_t ConfigPortal::HandleConnect(httpd_req_t* req) {
+    if (!CheckConfigMode(req)) {
+        return ESP_OK;
+    }
     cJSON* json = ReadJsonBody(req);
     const char* ssid = json ? GetJsonString(json, "ssid") : nullptr;
     if (ssid == nullptr) {
@@ -131,6 +177,9 @@ esp_err_t ConfigPortal::HandleConnect(httpd_req_t* req) {
 
 // {"ssid"}
 esp_err_t ConfigPortal::HandleRemove(httpd_req_t* req) {
+    if (!CheckConfigMode(req)) {
+        return ESP_OK;
+    }
     cJSON* json = ReadJsonBody(req);
     const char* ssid = json ? GetJsonString(json, "ssid") : nullptr;
     if (ssid == nullptr) {
@@ -144,19 +193,13 @@ esp_err_t ConfigPortal::HandleRemove(httpd_req_t* req) {
 
 // Leave config mode and connect to the saved networks
 esp_err_t ConfigPortal::HandleExit(httpd_req_t* req) {
+    if (!CheckConfigMode(req)) {
+        return ESP_OK;
+    }
     auto& wifi = WifiService::GetInstance();
     if (wifi.GetSavedNetworks().empty()) {
         return SendError(req, "400 Bad Request", "还没有保存任何 Wi-Fi");
     }
     wifi.ExitWifiConfigMode(kExitDelayMs);
     return SendOk(req);
-}
-
-esp_err_t ConfigPortal::HandleNotFound(httpd_req_t* req, httpd_err_code_t error) {
-    static const std::string location = std::string("http://") + kAddress + "/";
-    httpd_resp_set_status(req, "302 Found");
-    httpd_resp_set_hdr(req, "Location", location.c_str());
-    httpd_resp_set_hdr(req, "Connection", "close");
-    httpd_resp_send(req, nullptr, 0);
-    return ESP_OK;
 }

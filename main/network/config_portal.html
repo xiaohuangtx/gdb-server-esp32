@@ -26,6 +26,7 @@ button.primary { background:var(--primary); border-color:var(--primary); color:#
 button.danger { color:var(--danger); border-color:var(--danger); }
 button.block { width:100%; margin-top:10px; }
 button:disabled { opacity:.5; }
+a.btn { display:block; text-align:center; text-decoration:none; padding:8px 16px; border-radius:8px; border:1px solid var(--line); color:var(--primary); margin-top:10px; }
 .err { color:var(--danger); font-size:13px; margin-top:10px; display:none; white-space:pre-wrap; }
 .empty { color:var(--muted); text-align:center; padding:16px 0; font-size:13px; }
 .ap { display:flex; align-items:center; gap:10px; width:100%; padding:11px 4px; border:none; border-top:1px solid var(--line); border-radius:0; background:none; text-align:left; }
@@ -61,6 +62,12 @@ button:disabled { opacity:.5; }
 <main>
 
 <div id="setup">
+  <div class="card">
+    <h2>不配网，直接调试</h2>
+    <div class="hint">连着本热点的电脑可以直接用 GDB 连 192.168.4.1:3333，或打开管理后台查看目标、烧录固件。</div>
+    <a class="btn" href="/">打开管理后台</a>
+  </div>
+
   <form class="card" id="form" autocomplete="off">
     <h2>连接 Wi-Fi</h2>
     <label for="ssid">Wi-Fi 名称</label>
@@ -181,7 +188,7 @@ function renderSaved(saved, max) {
       if (!confirm('删除已保存的 Wi-Fi「' + w.ssid + '」？')) return;
       del.disabled = true;
       try {
-        await sendJson('/api/saved', 'DELETE', { ssid: w.ssid });
+        await sendJson('/api/setup/saved', 'DELETE', { ssid: w.ssid });
       } catch (e) {
         alert(e.message);
       }
@@ -194,7 +201,7 @@ function renderSaved(saved, max) {
 
 async function loadStatus() {
   try {
-    const d = await api('/api/status');
+    const d = await api('/api/setup/status');
     device = d.device;
     $('dev').textContent = d.device;
     $('bandhint').textContent = d.support_5g ? '' : '本设备只支持 2.4 GHz Wi-Fi。';
@@ -206,7 +213,7 @@ async function scan() {
   if (finished) return;
   if (!busy) {
     try {
-      const d = await api('/api/scan');
+      const d = await api('/api/setup/scan');
       $('scanning').style.visibility = d.aps.length ? 'hidden' : 'visible';
       renderAps(d.aps);
     } catch (e) {}
@@ -244,7 +251,7 @@ $('form').onsubmit = async e => {
   $('overlaytext').textContent = '正在连接 ' + ssid + '…';
   $('overlay').classList.add('show');
   try {
-    const d = await sendJson('/api/connect', 'POST', { ssid, password });
+    const d = await sendJson('/api/setup/connect', 'POST', { ssid, password });
     const nodes = [para('设备已成功连接到 ', [d.ssid], '。')];
     if (d.ip) {
       nodes.push(para('热点 ', [device], ' 即将关闭。请将手机连回该 Wi-Fi，然后访问 ', ['http://' + d.ip + '/'], ' 打开管理后台。'));
@@ -270,7 +277,7 @@ $('form').onsubmit = async e => {
 $('exit').onclick = async () => {
   $('exit').disabled = true;
   try {
-    await sendJson('/api/exit', 'POST');
+    await sendJson('/api/setup/exit', 'POST');
     finish('正在退出配网', [para('设备将连接已保存的 Wi-Fi，热点 ', [device], ' 即将关闭。')]);
   } catch (e) {
     alert(e.message);

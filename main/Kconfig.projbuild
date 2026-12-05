@@ -200,9 +200,23 @@ config WIFI_AP_SSID_PREFIX
     help
         The device is named "<prefix>-XXXXXX" (last 3 bytes of the base MAC
         address): hostname, mDNS name (<name>.local, lower case) and the name
-        of the provisioning hotspot, which opens when no Wi-Fi is configured.
+        of the device's hotspot, which opens when no Wi-Fi is configured or
+        none of the saved ones can be reached.
         The mDNS name can be changed on the admin page (stored in NVS,
         namespace "mdns", key "hostname"; empty for this default).
+
+config WIFI_HOTSPOT_PASSWORD
+    string "Default hotspot password"
+    default ""
+    help
+        WPA2 password of the hotspot the device opens when none of the saved
+        Wi-Fi networks can be reached, so that it can still be debugged over
+        it. Leave empty for an open hotspot, otherwise 8 to 63 ASCII
+        characters. Can be changed on the admin page; the value is stored in
+        NVS (namespace "hotspot", key "password").
+        The provisioning hotspot (no Wi-Fi saved yet, or opened with the BOOT
+        button / from the admin page) is always open, so that a forgotten
+        password can be recovered.
 
 endmenu
 
