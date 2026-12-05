@@ -1,6 +1,7 @@
 #ifndef RTT_SERVER_H
 #define RTT_SERVER_H
 
+#include "sent_log.h"
 #include "text_ring.h"
 
 #include <sdkconfig.h>
@@ -49,6 +50,10 @@ public:
     // Up buffer 0 output received so far (by a client or for the page),
     // without the terminal switches
     TextRing& GetLog() { return log_; }
+    // What was written to down buffer 0 (from the page, or the client: its
+    // pieces joined within kSentJoinMs), at positions in GetLog()
+    SentLog& GetSent() { return sent_; }
+    static constexpr uint32_t kSentJoinMs = 100;
 
     // Virtual terminal of the bytes in GetLog() from "position" on, up to the
     // next switch
@@ -71,12 +76,14 @@ public:
     };
     static constexpr size_t kMaxNotes = 16;
     std::vector<Note> GetNotes();
-    // Called in the RTT task whenever GetLog() has new output. Set before Start().
+    // Called whenever GetLog() has new output or GetSent() a new piece (in
+    // the task that sent it). Set before Start().
     void SetOutputCallback(std::function<void()> callback) { output_callback_ = std::move(callback); }
     // From the admin page: written to down buffer 0 like what a client sends.
     // False with the reason when the control block is not found (yet), the
     // target has no down buffer, or it does not read what is already queued.
-    bool Send(const uint8_t* data, size_t length, std::string& error);
+    // hex: the page sent it as hex (for GetSent()).
+    bool Send(const uint8_t* data, size_t length, bool hex, std::string& error);
 
     struct Status {
         bool active = false;     // The target is being polled (client or page)
@@ -131,6 +138,7 @@ private:
     uint32_t access_generation_ = 0;  // AccessControl::GetGeneration() last checked
     std::atomic<int64_t> watch_until_us_ = 0;
     TextRing log_;
+    SentLog sent_;
     std::function<void()> output_callback_;
     // Of the output in log_: only used by the server task
     uint32_t terminal_ = 0;

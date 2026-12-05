@@ -1,6 +1,7 @@
 #ifndef UART_BRIDGE_H
 #define UART_BRIDGE_H
 
+#include "sent_log.h"
 #include "text_ring.h"
 
 #include <sdkconfig.h>
@@ -52,12 +53,15 @@ public:
     // supported: none); stop_bits in tenths (10, 15, 20). Values out of range
     // are replaced by the nearest supported ones.
     void SetLineCoding(uint32_t baud, int data_bits, char parity, int stop_bits, bool store);
-    // To the target (thread-safe). Bytes queued: fewer if the UART cannot
-    // keep up.
-    size_t Send(const uint8_t* data, size_t length);
+    // To the target (thread-safe), kept in GetSent(). Bytes queued: fewer if
+    // the UART cannot keep up. hex: the page sent it as hex.
+    size_t Send(const uint8_t* data, size_t length, SentLog::Source source, bool hex = false);
 
     // What the target sent, exactly the bytes
     TextRing& GetLog() { return log_; }
+    // What was sent to it, at positions in GetLog(). Pieces from the TCP
+    // client or the USB serial port are joined within GetBreakMs().
+    SentLog& GetSent() { return sent_; }
     // Line coding changes, for the page to mark where output with the new
     // settings starts: position in GetLog(), e.g. "115200 8N1". The latest
     // kMaxNotes, oldest first.
@@ -83,7 +87,8 @@ public:
     static constexpr uint32_t kDefaultBreakMs = 100;
     uint32_t GetBreakMs();
     void SetBreakMs(uint32_t ms);
-    // Called in the bridge task whenever GetLog() has new output. Set before Start().
+    // Called whenever GetLog() has new output or GetSent() a new piece (in
+    // the task that sent it). Set before Start().
     void SetOutputCallback(std::function<void()> callback) { output_callback_ = std::move(callback); }
 
     struct Status {
@@ -141,6 +146,7 @@ private:
 
     int listen_fd_ = -1;
     TextRing log_;
+    SentLog sent_;
     std::function<void()> output_callback_;
     // For the client, in the bridge task only: ring of queue_size_ bytes
     uint8_t* queue_ = nullptr;

@@ -45,6 +45,11 @@ static constexpr size_t kSwitchesInternalCount = 128;
 // When the output came in, for the page's times: one per poll with output
 static constexpr size_t kTimesPsramCount = kLogPsramSize / 16;
 static constexpr size_t kTimesInternalCount = 64;
+// What was written to down buffer 0, kept for the page
+static constexpr size_t kSentPsramSize = 8 * 1024;
+static constexpr size_t kSentInternalSize = 1024;
+static constexpr size_t kSentPsramCount = 256;
+static constexpr size_t kSentInternalCount = 32;
 // Virtual terminal switch in up buffer 0: kTerminalEscape, then the ID of the
 // terminal ('0'..'9', 'A'..'F' for 0..15)
 static constexpr uint8_t kTerminalEscape = 0xFF;
@@ -56,6 +61,7 @@ static constexpr int kIdleWaitMs = 200;
 void RttServer::Start() {
     log_.Init(kLogPsramSize, kLogInternalSize);
     log_.InitTimes(kTimesPsramCount, kTimesInternalCount);
+    sent_.Init(kSentPsramSize, kSentInternalSize, kSentPsramCount, kSentInternalCount);
     switches_ = static_cast<TerminalSwitch*>(
         heap_caps_malloc(kSwitchesPsramCount * sizeof(TerminalSwitch), MALLOC_CAP_SPIRAM));
     switches_size_ = kSwitchesPsramCount;
@@ -90,22 +96,28 @@ void RttServer::Watch() {
     watch_until_us_ = esp_timer_get_time() + kWatchTimeoutUs;
 }
 
-bool RttServer::Send(const uint8_t* data, size_t length, std::string& error) {
+bool RttServer::Send(const uint8_t* data, size_t length, bool hex, std::string& error) {
     Watch();
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!status_.found) {
-        error = "还没找到目标的 RTT 控制块";
-        return false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!status_.found) {
+            error = "还没找到目标的 RTT 控制块";
+            return false;
+        }
+        if (status_.down_size == 0) {
+            error = "目标没有 RTT 下行缓冲区";
+            return false;
+        }
+        if (page_pending_.size() + length > kMaxDownPending) {
+            error = "目标没有读取 RTT 下行缓冲区，待发送的数据已满";
+            return false;
+        }
+        page_pending_.insert(page_pending_.end(), data, data + length);
     }
-    if (status_.down_size == 0) {
-        error = "目标没有 RTT 下行缓冲区";
-        return false;
+    sent_.Add(log_.GetPosition(), SentLog::kPage, hex, data, length, 0);
+    if (output_callback_) {
+        output_callback_();
     }
-    if (page_pending_.size() + length > kMaxDownPending) {
-        error = "目标没有读取 RTT 下行缓冲区，待发送的数据已满";
-        return false;
-    }
-    page_pending_.insert(page_pending_.end(), data, data + length);
     return true;
 }
 
@@ -205,7 +217,12 @@ void RttServer::Serve(int fd, std::string client) {
             } else {
                 // Dropped if the target does not read its down buffer
                 size_t room = kMaxDownPending - std::min(kMaxDownPending, down_pending_.size());
-                down_pending_.insert(down_pending_.end(), buffer, buffer + std::min<size_t>(n, room));
+                size_t taken = std::min<size_t>(n, room);
+                down_pending_.insert(down_pending_.end(), buffer, buffer + taken);
+                sent_.Add(log_.GetPosition(), SentLog::kTcp, false, buffer, taken, kSentJoinMs);
+                if (taken > 0 && output_callback_) {
+                    output_callback_();
+                }
             }
         }
         if (ready > 0 && FD_ISSET(listen_fd_, &fds)) {

@@ -133,7 +133,7 @@ void WebServer::Start() {
     config.stack_size = 8192;
     config.max_uri_handlers = 52 + ConfigPortal::kHandlerCount;
     config.max_open_sockets = kMaxOpenSockets;
-    // /api/uart and /api/rtt send up to 9 besides the content type (the
+    // /api/uart and /api/rtt send up to 10 besides the content type (the
     // default 8 would drop the last ones)
     config.max_resp_headers = 12;
     config.lru_purge_enable = true;
@@ -569,31 +569,50 @@ static esp_err_t SendTextRing(httpd_req_t* req, TextRing& ring) {
     return httpd_resp_send(req, result.text.data(), result.text.size());
 }
 
-// When the bytes of a raw read from "start" to "until" came in
-// (TextRing::GetTimes), after the other entries of the body: X-Log-Times
-// entries of 8 bytes each, little endian: u32 offset in the bytes (0 for the
-// one from before them), u32 ms before X-Log-Now (ms since the device
-// started). Times of the device, so they do not depend on when the page read
-// the bytes: the page puts them on its own clock with X-Log-Now.
-struct TimeHeaders {
-    std::string count;
+// At the end of the body of a raw read from "start" to "until" (after the
+// other entries), both on the device's clock, so that neither depends on when
+// the page read them; the page puts them on its own clock with X-Log-Now (ms
+// since the device started):
+// - When the bytes came in (TextRing::GetTimes): X-Log-Times entries of 8
+//   bytes each, little endian: u32 offset in the bytes (0 for the one from
+//   before them), u32 ms before X-Log-Now.
+// - Then what was sent to the target meanwhile (SentLog::Get), X-Log-Sent
+//   bytes: per piece u32 id, u32 offset in the bytes where the output was
+//   then, u32 ms before X-Log-Now, u8 source (SentLog::Source), u8 flags (1:
+//   sent as hex, 2: its start is no longer kept), u16 0, u32 length, then the
+//   bytes. A piece may come again, longer, with the same id.
+struct HistoryHeaders {
+    std::string times;
     std::string now;
+    std::string sent;
 };
-static TimeHeaders AppendTimes(std::string& body, TextRing& ring, uint64_t start, uint64_t until) {
+static HistoryHeaders AppendHistory(std::string& body, TextRing& ring, SentLog& sent, uint64_t start,
+                                    uint64_t until) {
     auto times = ring.GetTimes(start, until);
+    auto pieces = sent.Get(start, until);
     int64_t now = esp_timer_get_time();
-    body.reserve(body.size() + times.size() * 8);
+    auto age = [now](int64_t time_us) {
+        return (uint32_t)std::min<int64_t>(std::max<int64_t>(now - time_us, 0) / 1000, UINT32_MAX);
+    };
     for (const auto& entry : times) {
-        uint32_t item[2] = {(uint32_t)(entry.position > start ? entry.position - start : 0),
-                            (uint32_t)std::min<int64_t>(std::max<int64_t>(now - entry.time_us, 0) / 1000, UINT32_MAX)};
+        uint32_t item[2] = {(uint32_t)(entry.position > start ? entry.position - start : 0), age(entry.time_us)};
         body.append(reinterpret_cast<const char*>(item), sizeof(item));
     }
-    return {std::to_string(times.size()), std::to_string(now / 1000)};
+    size_t sent_start = body.size();
+    for (const auto& piece : pieces) {
+        uint32_t item[5] = {piece.id, (uint32_t)(piece.position - start), age(piece.time_us),
+                            (uint32_t)piece.source | (piece.hex ? 1u << 8 : 0) | (piece.cut ? 2u << 8 : 0),
+                            (uint32_t)piece.data.size()};
+        body.append(reinterpret_cast<const char*>(item), sizeof(item));
+        body += piece.data;
+    }
+    return {std::to_string(times.size()), std::to_string(now / 1000), std::to_string(body.size() - sent_start)};
 }
 
-static void SetTimeHeaders(httpd_req_t* req, const TimeHeaders& headers) {
-    httpd_resp_set_hdr(req, "X-Log-Times", headers.count.c_str());
+static void SetHistoryHeaders(httpd_req_t* req, const HistoryHeaders& headers) {
+    httpd_resp_set_hdr(req, "X-Log-Times", headers.times.c_str());
     httpd_resp_set_hdr(req, "X-Log-Now", headers.now.c_str());
+    httpd_resp_set_hdr(req, "X-Log-Sent", headers.sent.c_str());
 }
 
 esp_err_t WebServer::HandleLogs(httpd_req_t* req) {
@@ -609,8 +628,8 @@ esp_err_t WebServer::HandleLogs(httpd_req_t* req) {
 // then X-Rtt-Terminals entries of 8 bytes each, little endian: u32 offset in
 // the bytes, u32 terminal the bytes from there on go to. The first entry may
 // be for the first byte (offset 0) from a switch before it; without one the
-// bytes up to the first switch are terminal 0's. Then when they came in, see
-// AppendTimes. X-Rtt-Notes: where a control block was found, "<position>
+// bytes up to the first switch are terminal 0's. Then when they came in and
+// what was sent, see AppendHistory. X-Rtt-Notes: where a control block was found, "<position>
 // <text>" separated by ",".
 esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
     if (!Self(req)->CheckAuth(req)) {
@@ -635,7 +654,7 @@ esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
                             entry.terminal};
         body.append(reinterpret_cast<const char*>(item), sizeof(item));
     }
-    TimeHeaders times = AppendTimes(body, ring, result.start, result.next);
+    HistoryHeaders history = AppendHistory(body, ring, rtt.GetSent(), result.start, result.next);
     // The header values must live until the response is sent
     std::string boot = std::to_string(ring.GetBootId());
     std::string next = std::to_string(result.next);
@@ -648,7 +667,7 @@ esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
     httpd_resp_set_hdr(req, "X-Log-Reset", since == 0 || result.reset ? "1" : "0");
     httpd_resp_set_hdr(req, "X-Log-Start", start.c_str());
     httpd_resp_set_hdr(req, "X-Rtt-Terminals", count.c_str());
-    SetTimeHeaders(req, times);
+    SetHistoryHeaders(req, history);
     if (!notes.empty()) {
         httpd_resp_set_hdr(req, "X-Rtt-Notes", notes.c_str());
     }
@@ -659,7 +678,7 @@ esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
 // SendTextRing, for the page to show as text or hex. The body: exactly the
 // bytes, then X-Uart-Gaps pauses before data (UartBridge::GetGaps) of 8 bytes
 // each, little endian: u32 offset in the bytes, u32 ms the line was idle,
-// then when the bytes came in (AppendTimes). X-Log-Start: position of the
+// then when the bytes came in and what was sent (AppendHistory). X-Log-Start: position of the
 // first byte. X-Uart-Notes: where the line coding changed, "<position>
 // <baud> <format>" separated by ",", e.g. "1024 115200 8N1,5000 9600 7E1".
 esp_err_t WebServer::HandleUart(httpd_req_t* req) {
@@ -690,7 +709,7 @@ esp_err_t WebServer::HandleUart(httpd_req_t* req) {
         body.append(reinterpret_cast<const char*>(entry), sizeof(entry));
         gap_count++;
     }
-    TimeHeaders times = AppendTimes(body, ring, result.start, result.start + length);
+    HistoryHeaders history = AppendHistory(body, ring, uart.GetSent(), result.start, result.start + length);
     // The header values must live until the response is sent
     std::string boot = std::to_string(ring.GetBootId());
     std::string next = std::to_string(result.next);
@@ -703,7 +722,7 @@ esp_err_t WebServer::HandleUart(httpd_req_t* req) {
     httpd_resp_set_hdr(req, "X-Log-Reset", since == 0 || result.reset ? "1" : "0");
     httpd_resp_set_hdr(req, "X-Log-Start", start.c_str());
     httpd_resp_set_hdr(req, "X-Uart-Gaps", count.c_str());
-    SetTimeHeaders(req, times);
+    SetHistoryHeaders(req, history);
     if (!notes.empty()) {
         httpd_resp_set_hdr(req, "X-Uart-Notes", notes.c_str());
     }
@@ -715,15 +734,17 @@ esp_err_t WebServer::HandleUart(httpd_req_t* req) {
 
 // {"text": "..."} or {"hex": "0510"}: what the page sends to the target (UART,
 // RTT). False with the reason, for a 400 response.
-static bool ReadSendBody(httpd_req_t* req, std::string& data, std::string& error) {
+static bool ReadSendBody(httpd_req_t* req, std::string& data, bool& hex_sent, std::string& error) {
     cJSON* json = ReadJsonBody(req);
     if (json == nullptr) {
         error = "请求格式错误";
         return false;
     }
+    hex_sent = false;
     if (const char* text = GetJsonString(json, "text")) {
         data = text;
     } else if (const char* hex = GetJsonString(json, "hex")) {
+        hex_sent = true;
         // A group between separators with an odd digit count gets a leading
         // 0: "5 10" is 05 10, "510" is 0510
         std::string digits;
@@ -765,11 +786,13 @@ esp_err_t WebServer::HandleUartSend(httpd_req_t* req) {
     }
 #if CONFIG_UART_BRIDGE_ENABLE
     std::string data;
+    bool hex;
     std::string error;
-    if (!ReadSendBody(req, data, error)) {
+    if (!ReadSendBody(req, data, hex, error)) {
         return SendError(req, "400 Bad Request", error);
     }
-    size_t sent = UartBridge::GetInstance().Send(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+    size_t sent = UartBridge::GetInstance().Send(reinterpret_cast<const uint8_t*>(data.data()), data.size(),
+                                                 SentLog::kPage, hex);
     if (sent < data.size()) {
         return SendError(req, "503 Service Unavailable", "串口发送失败");
     }
@@ -785,11 +808,12 @@ esp_err_t WebServer::HandleRttSend(httpd_req_t* req) {
         return ESP_OK;
     }
     std::string data;
+    bool hex;
     std::string error;
-    if (!ReadSendBody(req, data, error)) {
+    if (!ReadSendBody(req, data, hex, error)) {
         return SendError(req, "400 Bad Request", error);
     }
-    if (!RttServer::GetInstance().Send(reinterpret_cast<const uint8_t*>(data.data()), data.size(), error)) {
+    if (!RttServer::GetInstance().Send(reinterpret_cast<const uint8_t*>(data.data()), data.size(), hex, error)) {
         return SendError(req, "503 Service Unavailable", error);
     }
     return SendOk(req);
@@ -1148,9 +1172,12 @@ void WebServer::CheckForChanges(void* arg) {
     }
     size_t status = StatusFingerprint();
     uint64_t log_position = LogBuffer::GetInstance().GetRing().GetPosition();
-    uint64_t rtt_position = RttServer::GetInstance().GetLog().GetPosition();
+    // Output or something sent: both only grow
+    auto& rtt = RttServer::GetInstance();
+    uint64_t rtt_position = rtt.GetLog().GetPosition() + rtt.GetSent().GetGeneration();
 #if CONFIG_UART_BRIDGE_ENABLE
-    uint64_t uart_position = UartBridge::GetInstance().GetLog().GetPosition();
+    auto& uart = UartBridge::GetInstance();
+    uint64_t uart_position = uart.GetLog().GetPosition() + uart.GetSent().GetGeneration();
 #else
     uint64_t uart_position = 0;
 #endif

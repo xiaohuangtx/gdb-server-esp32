@@ -28,6 +28,7 @@ set(SOURCES "debug/swd.cc"
             "settings.cc"
             "encoding.cc"
             "text_ring.cc"
+            "sent_log.cc"
             "log_buffer.cc"
             "main.cc"
             )

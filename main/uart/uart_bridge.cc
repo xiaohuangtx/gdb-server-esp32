@@ -53,6 +53,11 @@ static constexpr size_t kGapsInternalCount = 128;
 // When the data came in, for the page's times: one per read of the UART
 static constexpr size_t kTimesPsramCount = kLogPsramSize / 16;
 static constexpr size_t kTimesInternalCount = 64;
+// What was sent to the target, kept for the page
+static constexpr size_t kSentPsramSize = 8 * 1024;
+static constexpr size_t kSentInternalSize = 1024;
+static constexpr size_t kSentPsramCount = 256;
+static constexpr size_t kSentInternalCount = 32;
 
 static_assert(CONFIG_UART_BRIDGE_TX_GPIO != CONFIG_UART_BRIDGE_RX_GPIO, "UART bridge TX and RX on the same GPIO");
 static_assert(CONFIG_UART_BRIDGE_TX_GPIO != CONFIG_SWD_SWCLK_GPIO && CONFIG_UART_BRIDGE_TX_GPIO != CONFIG_SWD_SWDIO_GPIO &&
@@ -111,6 +116,7 @@ void UartBridge::SetStatus(const LineCoding& coding) {
 void UartBridge::Start() {
     log_.Init(kLogPsramSize, kLogInternalSize);
     log_.InitTimes(kTimesPsramCount, kTimesInternalCount);
+    sent_.Init(kSentPsramSize, kSentInternalSize, kSentPsramCount, kSentInternalCount);
     queue_ = static_cast<uint8_t*>(heap_caps_malloc(kClientQueuePsramSize, MALLOC_CAP_SPIRAM));
     queue_size_ = kClientQueuePsramSize;
     if (queue_ == nullptr) {
@@ -194,7 +200,7 @@ void UartBridge::SetLineCoding(uint32_t baud, int data_bits, char parity, int st
     coding_pending_ = true;
 }
 
-size_t UartBridge::Send(const uint8_t* data, size_t length) {
+size_t UartBridge::Send(const uint8_t* data, size_t length, SentLog::Source source, bool hex) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!status_.running) {
@@ -205,8 +211,16 @@ size_t UartBridge::Send(const uint8_t* data, size_t length) {
     if (n <= 0) {
         return 0;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    status_.tx_bytes += n;
+    uint32_t join_ms;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_.tx_bytes += n;
+        join_ms = break_ms_;
+    }
+    sent_.Add(log_.GetPosition(), source, hex, data, n, join_ms);
+    if (output_callback_) {
+        output_callback_();
+    }
     return n;
 }
 
@@ -458,7 +472,7 @@ void UartBridge::Run() {
             if (n <= 0) {
                 Disconnected(fd);
             } else {
-                Send(buffer, n);
+                Send(buffer, n, SentLog::kTcp);
             }
         }
         if (ready > 0 && FD_ISSET(listen_fd_, &fds)) {
@@ -485,7 +499,7 @@ void UartBridge::Run() {
         // held back by USB flow control meanwhile.
         size_t usb_length = UsbDap::SerialRead(buffer, sizeof(buffer));
         if (usb_length > 0) {
-            Send(buffer, usb_length);
+            Send(buffer, usb_length, SentLog::kUsb);
         }
 #endif
 

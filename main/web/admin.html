@@ -1363,8 +1363,9 @@ function syncDeviceClock(dev, local) {
 // like the J-Link RTT Viewer, each terminal gets its own lines, shown all
 // together with the terminal in front ("1>") or one terminal at a time
 // (tabs in termsEl, for the terminals with output on the page, once there is
-// more than terminal 0). What this page sends
-// (addSent) is shown between them, where the output was then.
+// more than terminal 0). What was sent to the target (X-Log-Sent: kept on
+// the device, from any page, the TCP client or the USB serial port, the last
+// two marked) is shown between them, where the output was then.
 function streamView({ id, url, file, empty, key, termsEl }) {
   const el = $(id);
   const KEEP = 65536;  // Bytes kept on the page
@@ -1373,7 +1374,8 @@ function streamView({ id, url, file, empty, key, termsEl }) {
   let notes = [];   // { pos, text }, ascending
   let gaps = [];    // { pos, ms }: the line was idle ms before the byte at pos, ascending
   let stamps = [];  // { pos, at }: the bytes from pos on came in at local time at (ms), ascending (none before: unknown)
-  let sent = [];    // { pos, bytes, at }: sent from this page at local time at, before the byte at pos, ascending
+  let sent = [];    // { id, pos, at, bytes, source, hex, cut }: sent at local time at, before the byte at pos, by pos and id
+  let clearedId = 0;  // Sent pieces up to this one were cleared from the page
   let terms = [];   // { pos, t }: the bytes from pos on go to terminal t, ascending (none before: terminal 0)
   let seen = new Set([0]);  // Terminals with tabs, see findTerms
   let shown = false;
@@ -1393,7 +1395,7 @@ function streamView({ id, url, file, empty, key, termsEl }) {
         if (g.ms >= v.breakMs && g.pos > base && !notes.some(n => n.pos === g.pos)) marks.push({ pos:g.pos, brk:true });
       }
     }
-    marks.sort((a, b) => a.pos - b.pos || (a.sent ? a.sent.at : 0) - (b.sent ? b.sent.at : 0));
+    marks.sort((a, b) => a.pos - b.pos || (a.sent ? a.sent.id : 0) - (b.sent ? b.sent.id : 0));
     const out = []; let from = 0;
     for (const m of marks) {
       const at = Math.min(Math.max(m.pos - base, 0), data.length);
@@ -1490,15 +1492,29 @@ function streamView({ id, url, file, empty, key, termsEl }) {
   const hexOf = bytes => Array.from(bytes, b => HEX[b]).join(' ');
   // Same colors as idf.py monitor: by the level letter of "E (1234) tag: ..."
   const level = t => (/^([EWIDV]) \(\d+\)/.exec(t) || [])[1] || '';
-  // A line: received (收) or sent from this page (发)
+  // Bytes as they are (TCP client, USB serial port) as text: like decode,
+  // but control characters other than tabs as \xNN, and so are all bytes
+  // but printable ASCII when they are not UTF-8
+  const escaped = bytes => {
+    let t;
+    try { t = new TextDecoder('utf-8', { fatal:true }).decode(bytes); }
+    catch (e) { t = Array.from(bytes, b => (b >= 0x20 && b < 0x7f) || b === 9 || b === 10 || b === 13 ? String.fromCharCode(b) : '\\x' + HEX[b]).join(''); }
+    return t.replace(/\r?\n$/, '').replace(/\r/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, c => '\\x' + HEX[c.charCodeAt(0)]);
+  };
+  const SOURCES = [null, { name:'TCP', title:'TCP 客户端发送' }, { name:'USB', title:'USB 串口发送' }];
+  // A line: received (收) or sent (发)
   const row = l => {
     const bytes = l.sent ? l.sent.bytes : l.bytes, at = l.sent ? l.sent.at : timeAt(l.pos);
+    // From a page: not marked
+    const src = l.sent && l.sent.source ? SOURCES[l.sent.source] || { name:'?', title:'' } : null;
     // Sent as hex: shown as hex in the text view too ("a" is 0a, not a line feed)
-    let t = v.mode === 'hex' || (l.sent && l.sent.hex) ? hexOf(bytes) : decode(bytes);
+    let t = v.mode === 'hex' || (l.sent && l.sent.hex) ? hexOf(bytes) : src ? escaped(bytes) : decode(bytes);
     // Sent: only a line end or other control characters would show as nothing
     if (l.sent && !t.trim()) t = Array.from(bytes, b => ({ 13:'\\r', 10:'\\n', 9:'\\t' })[b] || '\\x' + HEX[b]).join('');
+    // Its start no longer kept on the device
+    if (l.sent && l.sent.cut) t = '…' + t;
     const cls = v.mode === 'hex' || l.sent ? '' : level(t);
-    return { at, dir:l.sent ? '发' : '收', t, cls, hex:!!(l.sent && l.sent.hex) };
+    return { at, dir:l.sent ? '发' : '收', t, cls, hex:!!(l.sent && l.sent.hex), src };
   };
   v.render = () => {
     findTerms();
@@ -1509,7 +1525,8 @@ function streamView({ id, url, file, empty, key, termsEl }) {
       const r = row(l);
       return `<div class="hl${l.sent ? ' tx' : ''}${tag ? ' tg' : ''}"><span class="ts">${clock(r.at)}</span><span class="dir">${r.dir}</span>` +
         (tag ? `<span class="tm${l.sent ? '' : ' t' + (l.term % 8)}">${l.sent ? '' : termName(l.term) + '&gt;'}</span>` : '') +
-        `<span${r.cls ? ` class="${r.cls}"` : ''}>${r.hex ? '<span class="kind" title="按十六进制发送">HEX</span>' : ''}${html(r.t)}</span></div>`;
+        `<span${r.cls ? ` class="${r.cls}"` : ''}>${r.src ? `<span class="kind" title="${r.src.title}">${r.src.name}</span>` : ''}` +
+        `${r.hex ? '<span class="kind" title="按十六进制发送">HEX</span>' : ''}${html(r.t)}</span></div>`;
     }).join('') : `<span class="note">${empty}</span>`;
     if (v.follow) el.scrollTop = el.scrollHeight;
     shown = true;
@@ -1521,7 +1538,7 @@ function streamView({ id, url, file, empty, key, termsEl }) {
     return lines().map(l => {
       if (l.note) return noteLine(l.note);
       const r = row(l);
-      return `${clock(r.at)}  ${r.dir}  ${tag ? (l.sent ? '   ' : termName(l.term) + '> ') : ''}${r.hex ? '[HEX] ' : ''}${r.t}`;
+      return `${clock(r.at)}  ${r.dir}  ${tag ? (l.sent ? '   ' : termName(l.term) + '> ') : ''}${r.src ? `[${r.src.name}] ` : ''}${r.hex ? '[HEX] ' : ''}${r.t}`;
     }).join('\n') + '\n';
   };
   v.setMode = mode => { v.mode = mode; localStorage.setItem(key, mode); v.follow = true; v.render(); };
@@ -1539,19 +1556,22 @@ function streamView({ id, url, file, empty, key, termsEl }) {
     sent = sent.filter(x => x.pos >= base);
   };
   v.load = single(async () => {
-    let bytes, reset, start, got, pauses, switches, times;
+    let bytes, reset, start, got, pauses, switches, times, pieces;
     try {
       const r = await fetch(`${url}?boot=${boot}&since=${next}`, { cache:'no-store' });
       const received = Date.now();
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const body = await r.arrayBuffer();
       // After the bytes: X-Uart-Gaps or X-Rtt-Terminals entries of 8 bytes,
-      // then X-Log-Times ones
+      // then X-Log-Times ones, then X-Log-Sent bytes of sent pieces
       const count = Number(r.headers.get('X-Uart-Gaps') || 0), termCount = Number(r.headers.get('X-Rtt-Terminals') || 0);
       const timeCount = Number(r.headers.get('X-Log-Times') || 0), now = Number(r.headers.get('X-Log-Now'));
-      bytes = new Uint8Array(body, 0, body.byteLength - (count + termCount + timeCount) * 8);
+      const sentSize = Number(r.headers.get('X-Log-Sent') || 0);
+      bytes = new Uint8Array(body, 0, body.byteLength - (count + termCount + timeCount) * 8 - sentSize);
       reset = r.headers.get('X-Log-Reset') === '1';
-      boot = r.headers.get('X-Log-Boot') || '';
+      const newBoot = r.headers.get('X-Log-Boot') || '';
+      if (newBoot !== boot) clearedId = 0;  // Sent piece ids start over
+      boot = newBoot;
       next = Number(r.headers.get('X-Log-Next') || 0);
       start = Number(r.headers.get('X-Log-Start') || next - bytes.length);
       const table = new DataView(body, bytes.length);
@@ -1563,6 +1583,15 @@ function streamView({ id, url, file, empty, key, termsEl }) {
         const at = (count + termCount + i) * 8;
         return { pos:start + table.getUint32(at, true), at:local(table.getUint32(at + 4, true)) };
       });
+      // Per piece: u32 id, offset, ms before now, u8 source, flags, u16, u32 length, the bytes
+      const sentAt = body.byteLength - sentSize, sv = new DataView(body, sentAt);
+      pieces = [];
+      for (let o = 0; o + 20 <= sentSize;) {
+        const length = sv.getUint32(o + 16, true), flags = sv.getUint8(o + 13);
+        pieces.push({ id:sv.getUint32(o, true), pos:start + sv.getUint32(o + 4, true), at:local(sv.getUint32(o + 8, true)),
+          source:sv.getUint8(o + 12), hex:!!(flags & 1), cut:!!(flags & 2), bytes:new Uint8Array(body, sentAt + o + 20, length) });
+        o += 20 + length;
+      }
       got = (r.headers.get('X-Uart-Notes') || r.headers.get('X-Rtt-Notes') || '').split(',').filter(Boolean).map(t => {
         const i = t.indexOf(' ');
         return { pos:Number(t.slice(0, i)), text:t.slice(i + 1) };
@@ -1572,9 +1601,13 @@ function streamView({ id, url, file, empty, key, termsEl }) {
       return;
     }
     const fresh = got.filter(n => !notes.some(o => o.pos === n.pos && o.text === n.text));
-    if (!reset && !bytes.length && !fresh.length && shown) return;  // Nothing new: keep the page (and any selection)
+    // The last piece comes again until there is output after it, longer if more was joined to it
+    const freshSent = pieces.filter(n => n.id > clearedId &&
+      !sent.some(o => o.id === n.id && o.bytes.length === n.bytes.length && o.cut === n.cut));
+    if (!reset && !bytes.length && !fresh.length && !freshSent.length && shown) return;  // Nothing new: keep the page (and any selection)
     if (reset) {
       data = bytes.slice(); base = start; notes = got; gaps = pauses; terms = switches; stamps = times;
+      sent = pieces.filter(x => x.id > clearedId);
     } else {
       const joined = new Uint8Array(data.length + bytes.length);
       joined.set(data); joined.set(bytes, data.length);
@@ -1583,15 +1616,14 @@ function streamView({ id, url, file, empty, key, termsEl }) {
       terms = terms.filter(x => !switches.some(y => y.pos === x.pos)).concat(switches).sort((a, b) => a.pos - b.pos);
       // The first may be for the byte at start again
       stamps = stamps.filter(x => !times.some(y => y.pos === x.pos)).concat(times).sort((a, b) => a.pos - b.pos);
+      sent = sent.filter(x => !freshSent.some(y => y.id === x.id)).concat(freshSent).sort((a, b) => a.pos - b.pos || a.id - b.id);
     }
     if (data.length > KEEP) { base += data.length - KEEP; data = data.slice(data.length - KEEP); }
     trim();
     v.render();
   });
-  // Where the output is now, for addSent: taken before sending, so that what
-  // comes back (an echo, a reply) shows after it
-  v.sendPos = () => base + data.length;
-  v.addSent = (pos, bytes, at, hex) => { sent.push({ pos, bytes, at, hex }); v.follow = true; v.render(); };
+  // Sent from this page: the device keeps it, with where the output was then
+  v.sent = () => { v.follow = true; v.load(); };
   // Text view: the text as shown; hex view: the bytes received themselves
   // (.bin), of the terminal shown
   v.download = () => {
@@ -1603,7 +1635,11 @@ function streamView({ id, url, file, empty, key, termsEl }) {
     a.click(); URL.revokeObjectURL(a.href);
   };
   // Only on the page: the next load continues after what was there
-  v.clear = () => { base += data.length; data = new Uint8Array(0); trim(); v.follow = true; v.render(); };
+  v.clear = () => {
+    base += data.length; data = new Uint8Array(0);
+    clearedId = sent.reduce((m, x) => Math.max(m, x.id), clearedId); sent = [];
+    trim(); v.follow = true; v.render();
+  };
   return v;
 }
 // The controls of a stream page, by id prefix: <p>view (text / hex),
@@ -1631,15 +1667,9 @@ function streamControls(p, view, sendUrl, placeholder) {
     const v = input.value;
     if (!v) return;
     const body = hexBox.checked ? { hex: v } : { text: v + { crlf:'\r\n', lf:'\n', cr:'\r', none:'' }[eol.value] };
-    // The bytes as the device decodes them (an invalid hex text is refused
-    // there): a group with an odd digit count gets a leading 0, "5 10" is 05 10
-    const bytes = body.hex !== undefined ? new Uint8Array(v.split(/[\s,:-]+/).map(g => g.length % 2 ? '0' + g : g).join('')
-      .match(/../g)?.map(h => parseInt(h, 16)) || [])
-      : new TextEncoder().encode(body.text);
-    const pos = view.sendPos(), at = Date.now();
     try {
       await postJson(sendUrl, body);
-      view.addSent(pos, bytes, at, body.hex !== undefined);
+      view.sent();
       note(p + 'msg', '');  // Shown in the output; only an error is said below it
     } catch (e) { show(p + 'msg', e.message); }
   };
