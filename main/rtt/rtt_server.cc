@@ -42,6 +42,9 @@ static constexpr size_t kLogInternalSize = 4 * 1024;
 // Terminal switches kept with it: enough unless the output switches every few bytes
 static constexpr size_t kSwitchesPsramCount = kLogPsramSize / 8;
 static constexpr size_t kSwitchesInternalCount = 128;
+// When the output came in, for the page's times: one per poll with output
+static constexpr size_t kTimesPsramCount = kLogPsramSize / 16;
+static constexpr size_t kTimesInternalCount = 64;
 // Virtual terminal switch in up buffer 0: kTerminalEscape, then the ID of the
 // terminal ('0'..'9', 'A'..'F' for 0..15)
 static constexpr uint8_t kTerminalEscape = 0xFF;
@@ -52,6 +55,7 @@ static constexpr int kIdleWaitMs = 200;
 
 void RttServer::Start() {
     log_.Init(kLogPsramSize, kLogInternalSize);
+    log_.InitTimes(kTimesPsramCount, kTimesInternalCount);
     switches_ = static_cast<TerminalSwitch*>(
         heap_caps_malloc(kSwitchesPsramCount * sizeof(TerminalSwitch), MALLOC_CAP_SPIRAM));
     switches_size_ = kSwitchesPsramCount;
@@ -320,7 +324,9 @@ void RttServer::Log(const char* data, size_t length) {
     if (length == 0) {
         return;
     }
-    // Output between switches goes to log_ in one piece
+    // Output between switches goes to log_ in one piece, all of the poll
+    // with the same time
+    int64_t now = esp_timer_get_time();
     size_t from = 0;
     for (size_t i = 0; i < length; i++) {
         uint8_t c = data[i];
@@ -334,15 +340,15 @@ void RttServer::Log(const char* data, size_t length) {
             }
             // Not a switch: the 0xFF held back is output after all
             const char escape = kTerminalEscape;
-            log_.Append(&escape, 1);
+            log_.Append(&escape, 1, now);
         }
         if (c == kTerminalEscape) {
-            log_.Append(data + from, i - from);
+            log_.Append(data + from, i - from, now);
             escape_ = true;  // The ID may come with the next poll
             from = i + 1;
         }
     }
-    log_.Append(data + from, length - from);
+    log_.Append(data + from, length - from, now);
     if (output_callback_) {
         output_callback_();
     }

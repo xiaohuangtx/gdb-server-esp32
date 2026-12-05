@@ -5,7 +5,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <vector>
 
 /**
  * Ring buffer of text output that a page reads piece by piece: every Read
@@ -19,8 +21,13 @@ public:
     // before any other method; false if there is no memory for it (the other
     // methods then do nothing).
     bool Init(size_t psram_size, size_t internal_size);
+    // Also keep when the output came in (GetTimes), for as many pieces as
+    // given (PSRAM when present). After Init, before the first Append.
+    void InitTimes(size_t psram_count, size_t internal_count);
 
-    void Append(const char* data, size_t length);
+    // time_us: when the data came in (esp_timer time), -1: now. Only kept
+    // with InitTimes.
+    void Append(const char* data, size_t length, int64_t time_us = -1);
 
     struct ReadResult {
         std::string text;  // Oldest first, ANSI color codes removed
@@ -38,12 +45,29 @@ public:
     // Random per boot: positions from another boot mean nothing
     uint32_t GetBootId() const { return boot_id_; }
 
+    // When the output came in: the bytes from "position" on, up to the next
+    // one, at esp_timer time time_us (per Append, at most one per ms)
+    struct Time {
+        uint64_t position;
+        int64_t time_us;
+    };
+    // The one the byte at "since" belongs to (none: no longer kept), then
+    // those after it and before "until", oldest first
+    std::vector<Time> GetTimes(uint64_t since, uint64_t until);
+
 private:
     portMUX_TYPE lock_ = portMUX_INITIALIZER_UNLOCKED;
     char* buffer_ = nullptr;
     size_t size_ = 0;
     uint64_t total_ = 0;  // Bytes written since Init; the next one goes to total_ % size_
     uint32_t boot_id_ = 0;
+    // Ring of times_size_ entries: times_count_ of them from times_head_ on.
+    // Only Append (one task) writes them.
+    std::mutex times_mutex_;
+    Time* times_ = nullptr;
+    size_t times_size_ = 0;
+    size_t times_head_ = 0;
+    size_t times_count_ = 0;
 };
 
 #endif // TEXT_RING_H

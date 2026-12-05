@@ -2,6 +2,7 @@
 
 #include <esp_heap_caps.h>
 #include <esp_random.h>
+#include <esp_timer.h>
 
 #include <algorithm>
 #include <cctype>
@@ -27,7 +28,43 @@ bool TextRing::Init(size_t psram_size, size_t internal_size) {
     return true;
 }
 
-void TextRing::Append(const char* data, size_t length) {
+void TextRing::InitTimes(size_t psram_count, size_t internal_count) {
+    if (times_ != nullptr) {
+        return;
+    }
+    Time* times = static_cast<Time*>(heap_caps_malloc(psram_count * sizeof(Time), MALLOC_CAP_SPIRAM));
+    size_t size = psram_count;
+    if (times == nullptr) {
+        times = static_cast<Time*>(heap_caps_malloc(internal_count * sizeof(Time), MALLOC_CAP_INTERNAL));
+        size = internal_count;
+    }
+    std::lock_guard<std::mutex> lock(times_mutex_);
+    times_ = times;
+    times_size_ = times != nullptr ? size : 0;
+}
+
+void TextRing::Append(const char* data, size_t length, int64_t time_us) {
+    if (length == 0) {
+        return;
+    }
+    if (times_size_ > 0) {
+        // Before the bytes: a Read that gets them also gets their time
+        if (time_us < 0) {
+            time_us = esp_timer_get_time();
+        }
+        std::lock_guard<std::mutex> lock(times_mutex_);
+        Time* last = times_count_ > 0 ? &times_[(times_head_ + times_count_ - 1) % times_size_] : nullptr;
+        // Within a ms of the one before (or earlier: an estimate) the bytes
+        // go with that one; the page shows ms
+        if (last == nullptr || time_us - last->time_us >= 1000) {
+            if (times_count_ == times_size_) {
+                times_head_ = (times_head_ + 1) % times_size_;
+                times_count_--;
+            }
+            times_[(times_head_ + times_count_) % times_size_] = {GetPosition(), time_us};
+            times_count_++;
+        }
+    }
     taskENTER_CRITICAL(&lock_);
     if (buffer_ != nullptr) {
         for (size_t i = 0; i < length; i++) {
@@ -35,6 +72,30 @@ void TextRing::Append(const char* data, size_t length) {
         }
     }
     taskEXIT_CRITICAL(&lock_);
+}
+
+std::vector<TextRing::Time> TextRing::GetTimes(uint64_t since, uint64_t until) {
+    std::lock_guard<std::mutex> lock(times_mutex_);
+    std::vector<Time> result;
+    // Ascending positions: from the last at or before "since" on
+    size_t lo = 0;
+    size_t hi = times_count_;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (times_[(times_head_ + mid) % times_size_].position <= since) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    for (size_t i = lo > 0 ? lo - 1 : 0; i < times_count_; i++) {
+        const Time& entry = times_[(times_head_ + i) % times_size_];
+        if (entry.position >= until) {
+            break;
+        }
+        result.push_back(entry);
+    }
+    return result;
 }
 
 uint64_t TextRing::GetPosition() {

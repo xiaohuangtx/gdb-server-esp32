@@ -50,6 +50,9 @@ static constexpr size_t kLogInternalSize = 4 * 1024;
 // can be in the log with packets of 8 bytes, fewer without PSRAM
 static constexpr size_t kGapsPsramCount = kLogPsramSize / 8;
 static constexpr size_t kGapsInternalCount = 128;
+// When the data came in, for the page's times: one per read of the UART
+static constexpr size_t kTimesPsramCount = kLogPsramSize / 16;
+static constexpr size_t kTimesInternalCount = 64;
 
 static_assert(CONFIG_UART_BRIDGE_TX_GPIO != CONFIG_UART_BRIDGE_RX_GPIO, "UART bridge TX and RX on the same GPIO");
 static_assert(CONFIG_UART_BRIDGE_TX_GPIO != CONFIG_SWD_SWCLK_GPIO && CONFIG_UART_BRIDGE_TX_GPIO != CONFIG_SWD_SWDIO_GPIO &&
@@ -107,6 +110,7 @@ void UartBridge::SetStatus(const LineCoding& coding) {
 
 void UartBridge::Start() {
     log_.Init(kLogPsramSize, kLogInternalSize);
+    log_.InitTimes(kTimesPsramCount, kTimesInternalCount);
     queue_ = static_cast<uint8_t*>(heap_caps_malloc(kClientQueuePsramSize, MALLOC_CAP_SPIRAM));
     queue_size_ = kClientQueuePsramSize;
     if (queue_ == nullptr) {
@@ -256,14 +260,17 @@ std::vector<UartBridge::Note> UartBridge::GetNotes() {
     return notes_;
 }
 
-void UartBridge::NoteGap(size_t length) {
+int64_t UartBridge::NoteGap(size_t length) {
     int64_t now = esp_timer_get_time();
     // Since the last data the line was busy with these bytes for a while:
     // a steady stream comes in pieces, with no pause between them
-    int64_t idle_us = last_rx_us_ == 0 ? now : now - last_rx_us_ - (int64_t)length * char_ns_ / 1000;
+    int64_t busy_us = (int64_t)length * char_ns_ / 1000;
+    int64_t idle_us = last_rx_us_ == 0 ? now : now - last_rx_us_ - busy_us;
+    // The first byte: after the last read took what was there
+    int64_t first_us = last_rx_us_ == 0 ? now - busy_us : std::max(now - busy_us, last_rx_us_);
     last_rx_us_ = now;
     if (idle_us < kMinGapMs * 1000LL || gaps_size_ == 0) {
-        return;
+        return first_us;
     }
     Gap gap = {log_.GetPosition(), (uint32_t)std::min<int64_t>(idle_us / 1000, UINT32_MAX)};
     std::lock_guard<std::mutex> lock(mutex_);
@@ -273,6 +280,7 @@ void UartBridge::NoteGap(size_t length) {
     }
     gaps_[(gaps_head_ + gaps_count_) % gaps_size_] = gap;
     gaps_count_++;
+    return first_us;
 }
 
 std::vector<UartBridge::Gap> UartBridge::GetGaps(uint64_t since) {
@@ -299,8 +307,8 @@ void UartBridge::SetBreakMs(uint32_t ms) {
     break_ms_ = ms;
 }
 
-void UartBridge::Forward(int& fd, const std::string& client, const uint8_t* data, size_t length) {
-    Log(reinterpret_cast<const char*>(data), length);
+void UartBridge::Forward(int& fd, const std::string& client, const uint8_t* data, size_t length, int64_t time_us) {
+    Log(reinterpret_cast<const char*>(data), length, time_us);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         status_.rx_bytes += length;
@@ -389,11 +397,11 @@ void UartBridge::Disconnected(int& fd) {
     status_.client.clear();
 }
 
-void UartBridge::Log(const char* data, size_t length) {
+void UartBridge::Log(const char* data, size_t length, int64_t time_us) {
     if (length == 0) {
         return;
     }
-    log_.Append(data, length);
+    log_.Append(data, length, time_us);
     if (output_callback_) {
         output_callback_();
     }
@@ -481,8 +489,11 @@ void UartBridge::Run() {
         }
 #endif
 
-        // From the target
+        // From the target. When each piece came in: from the first byte of
+        // what waits now on, a character time per byte
         bool first = true;
+        int64_t first_us = 0;
+        size_t offset = 0;
         while (true) {
             size_t available = 0;
             if (uart_get_buffered_data_len(kPort, &available) != ESP_OK || available == 0) {
@@ -491,14 +502,16 @@ void UartBridge::Run() {
             if (first) {
                 // All that waits, also what the next reads take: the task
                 // may have been held up (writing to a slow UART) meanwhile
-                NoteGap(available);
+                first_us = NoteGap(available);
                 first = false;
             }
             int n = uart_read_bytes(kPort, buffer, std::min(available, sizeof(buffer)), 0);
             if (n <= 0) {
                 break;
             }
-            Forward(fd, client, buffer, n);
+            int64_t time_us = std::min(first_us + (int64_t)offset * char_ns_ / 1000, esp_timer_get_time());
+            offset += n;
+            Forward(fd, client, buffer, n, time_us);
         }
     }
 }

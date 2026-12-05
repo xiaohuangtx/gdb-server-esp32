@@ -133,6 +133,9 @@ void WebServer::Start() {
     config.stack_size = 8192;
     config.max_uri_handlers = 52 + ConfigPortal::kHandlerCount;
     config.max_open_sockets = kMaxOpenSockets;
+    // /api/uart and /api/rtt send up to 9 besides the content type (the
+    // default 8 would drop the last ones)
+    config.max_resp_headers = 12;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 10;
     config.send_wait_timeout = 10;
@@ -566,6 +569,33 @@ static esp_err_t SendTextRing(httpd_req_t* req, TextRing& ring) {
     return httpd_resp_send(req, result.text.data(), result.text.size());
 }
 
+// When the bytes of a raw read from "start" to "until" came in
+// (TextRing::GetTimes), after the other entries of the body: X-Log-Times
+// entries of 8 bytes each, little endian: u32 offset in the bytes (0 for the
+// one from before them), u32 ms before X-Log-Now (ms since the device
+// started). Times of the device, so they do not depend on when the page read
+// the bytes: the page puts them on its own clock with X-Log-Now.
+struct TimeHeaders {
+    std::string count;
+    std::string now;
+};
+static TimeHeaders AppendTimes(std::string& body, TextRing& ring, uint64_t start, uint64_t until) {
+    auto times = ring.GetTimes(start, until);
+    int64_t now = esp_timer_get_time();
+    body.reserve(body.size() + times.size() * 8);
+    for (const auto& entry : times) {
+        uint32_t item[2] = {(uint32_t)(entry.position > start ? entry.position - start : 0),
+                            (uint32_t)std::min<int64_t>(std::max<int64_t>(now - entry.time_us, 0) / 1000, UINT32_MAX)};
+        body.append(reinterpret_cast<const char*>(item), sizeof(item));
+    }
+    return {std::to_string(times.size()), std::to_string(now / 1000)};
+}
+
+static void SetTimeHeaders(httpd_req_t* req, const TimeHeaders& headers) {
+    httpd_resp_set_hdr(req, "X-Log-Times", headers.count.c_str());
+    httpd_resp_set_hdr(req, "X-Log-Now", headers.now.c_str());
+}
+
 esp_err_t WebServer::HandleLogs(httpd_req_t* req) {
     if (!Self(req)->CheckAuth(req)) {
         return ESP_OK;
@@ -579,8 +609,9 @@ esp_err_t WebServer::HandleLogs(httpd_req_t* req) {
 // then X-Rtt-Terminals entries of 8 bytes each, little endian: u32 offset in
 // the bytes, u32 terminal the bytes from there on go to. The first entry may
 // be for the first byte (offset 0) from a switch before it; without one the
-// bytes up to the first switch are terminal 0's. X-Rtt-Notes: where a control
-// block was found, "<position> <text>" separated by ",".
+// bytes up to the first switch are terminal 0's. Then when they came in, see
+// AppendTimes. X-Rtt-Notes: where a control block was found, "<position>
+// <text>" separated by ",".
 esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
     if (!Self(req)->CheckAuth(req)) {
         return ESP_OK;
@@ -604,6 +635,7 @@ esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
                             entry.terminal};
         body.append(reinterpret_cast<const char*>(item), sizeof(item));
     }
+    TimeHeaders times = AppendTimes(body, ring, result.start, result.next);
     // The header values must live until the response is sent
     std::string boot = std::to_string(ring.GetBootId());
     std::string next = std::to_string(result.next);
@@ -616,6 +648,7 @@ esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
     httpd_resp_set_hdr(req, "X-Log-Reset", since == 0 || result.reset ? "1" : "0");
     httpd_resp_set_hdr(req, "X-Log-Start", start.c_str());
     httpd_resp_set_hdr(req, "X-Rtt-Terminals", count.c_str());
+    SetTimeHeaders(req, times);
     if (!notes.empty()) {
         httpd_resp_set_hdr(req, "X-Rtt-Notes", notes.c_str());
     }
@@ -625,10 +658,10 @@ esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
 // What the target sent on the bridged UART, read piece by piece like
 // SendTextRing, for the page to show as text or hex. The body: exactly the
 // bytes, then X-Uart-Gaps pauses before data (UartBridge::GetGaps) of 8 bytes
-// each, little endian: u32 offset in the bytes, u32 ms the line was idle.
-// X-Log-Start: position of the first byte. X-Uart-Notes: where the line
-// coding changed, "<position> <baud> <format>" separated by ",", e.g.
-// "1024 115200 8N1,5000 9600 7E1".
+// each, little endian: u32 offset in the bytes, u32 ms the line was idle,
+// then when the bytes came in (AppendTimes). X-Log-Start: position of the
+// first byte. X-Uart-Notes: where the line coding changed, "<position>
+// <baud> <format>" separated by ",", e.g. "1024 115200 8N1,5000 9600 7E1".
 esp_err_t WebServer::HandleUart(httpd_req_t* req) {
     if (!Self(req)->CheckAuth(req)) {
         return ESP_OK;
@@ -657,6 +690,7 @@ esp_err_t WebServer::HandleUart(httpd_req_t* req) {
         body.append(reinterpret_cast<const char*>(entry), sizeof(entry));
         gap_count++;
     }
+    TimeHeaders times = AppendTimes(body, ring, result.start, result.start + length);
     // The header values must live until the response is sent
     std::string boot = std::to_string(ring.GetBootId());
     std::string next = std::to_string(result.next);
@@ -669,6 +703,7 @@ esp_err_t WebServer::HandleUart(httpd_req_t* req) {
     httpd_resp_set_hdr(req, "X-Log-Reset", since == 0 || result.reset ? "1" : "0");
     httpd_resp_set_hdr(req, "X-Log-Start", start.c_str());
     httpd_resp_set_hdr(req, "X-Uart-Gaps", count.c_str());
+    SetTimeHeaders(req, times);
     if (!notes.empty()) {
         httpd_resp_set_hdr(req, "X-Uart-Notes", notes.c_str());
     }

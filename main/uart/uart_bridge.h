@@ -121,8 +121,9 @@ private:
     void Run();
     // Sets the UART to the pending line coding, if any
     void ApplyLineCoding();
-    // Sends data from the target to the client, the USB serial port and the page
-    void Forward(int& fd, const std::string& client, const uint8_t* data, size_t length);
+    // Sends data from the target to the client, the USB serial port and the
+    // page. time_us: when its first byte came in (esp_timer time).
+    void Forward(int& fd, const std::string& client, const uint8_t* data, size_t length, int64_t time_us);
     // Queues data for the client; drops what does not fit
     void Queue(const uint8_t* data, size_t length);
     // Sends what the client takes without waiting; drops the client if it
@@ -130,11 +131,13 @@ private:
     void Flush(int& fd, const std::string& client);
     void Connected(int fd, const std::string& client);
     void Disconnected(int& fd);
-    // Appends to log_, then signals the page
-    void Log(const char* data, size_t length);
+    // Appends to log_ (time_us: see Forward), then signals the page
+    void Log(const char* data, size_t length, int64_t time_us);
     // Notes the pause on the line before the data from the target that is
-    // waiting now (length bytes, all of it), if there was one
-    void NoteGap(size_t length);
+    // waiting now (length bytes, all of it), if there was one. Returns when
+    // the first of these bytes came in (esp_timer time), estimated from the
+    // character time.
+    int64_t NoteGap(size_t length);
 
     int listen_fd_ = -1;
     TextRing log_;

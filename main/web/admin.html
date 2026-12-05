@@ -1338,10 +1338,23 @@ function logView(id, url, file, empty) {
 const sysLog = logView('logs', '/api/logs', 'log', '（暂无日志）');
 $('lrefresh').onclick = sysLog.load;
 $('ldownload').onclick = sysLog.download;
+// The device's clock (X-Log-Now: ms since it started) on this computer's:
+// a response never comes before it was made, delays only add to the
+// difference, so the smallest one seen counts. Let up by 0.1 ms per second
+// for the two clocks running apart; started over when the device restarted
+// or this computer's clock jumped.
+const deviceClock = { offset:null, local:0, dev:0 };
+function syncDeviceClock(dev, local) {
+  const c = deviceClock, sample = local - dev;
+  const relaxed = c.offset === null ? null : c.offset + Math.max(local - c.local, 0) * 1e-4;
+  c.offset = relaxed === null || dev < c.dev - 1000 || sample < relaxed || sample - relaxed > 2000 ? sample : relaxed;
+  c.local = local; c.dev = dev;
+}
 // Target output (/api/uart, /api/rtt): the device returns exactly the bytes,
-// shown as text or as hex (binary data), a line each with the local time this
-// page received its first byte (what was already on the device when the page
-// opened gets that time). Where the line coding changed comes separately
+// shown as text or as hex (binary data), a line each with the time its first
+// byte came in on the device (X-Log-Times), on this computer's clock: not
+// when the page read it, so output that was already there when the page
+// opened keeps its own time. Where the line coding changed comes separately
 // (X-Uart-Notes) and is marked in both views; so do the pauses on the line
 // (after the bytes, X-Uart-Gaps entries): one of breakMs or more starts a new
 // line, as does a line feed in the data. /api/rtt has no pauses; its notes
@@ -1359,7 +1372,7 @@ function streamView({ id, url, file, empty, key, termsEl }) {
   let data = new Uint8Array(0), base = 0;  // base: device position of data[0]
   let notes = [];   // { pos, text }, ascending
   let gaps = [];    // { pos, ms }: the line was idle ms before the byte at pos, ascending
-  let stamps = [];  // { pos, at }: the bytes from pos on came in at local time at (ms), ascending
+  let stamps = [];  // { pos, at }: the bytes from pos on came in at local time at (ms), ascending (none before: unknown)
   let sent = [];    // { pos, bytes, at }: sent from this page at local time at, before the byte at pos, ascending
   let terms = [];   // { pos, t }: the bytes from pos on go to terminal t, ascending (none before: terminal 0)
   let seen = new Set([0]);  // Terminals with tabs, see findTerms
@@ -1526,15 +1539,17 @@ function streamView({ id, url, file, empty, key, termsEl }) {
     sent = sent.filter(x => x.pos >= base);
   };
   v.load = single(async () => {
-    let bytes, reset, start, got, pauses, switches;
-    const received = Date.now();
+    let bytes, reset, start, got, pauses, switches, times;
     try {
       const r = await fetch(`${url}?boot=${boot}&since=${next}`, { cache:'no-store' });
+      const received = Date.now();
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const body = await r.arrayBuffer();
-      // After the bytes: X-Uart-Gaps or X-Rtt-Terminals entries of 8 bytes
+      // After the bytes: X-Uart-Gaps or X-Rtt-Terminals entries of 8 bytes,
+      // then X-Log-Times ones
       const count = Number(r.headers.get('X-Uart-Gaps') || 0), termCount = Number(r.headers.get('X-Rtt-Terminals') || 0);
-      bytes = new Uint8Array(body, 0, body.byteLength - (count + termCount) * 8);
+      const timeCount = Number(r.headers.get('X-Log-Times') || 0), now = Number(r.headers.get('X-Log-Now'));
+      bytes = new Uint8Array(body, 0, body.byteLength - (count + termCount + timeCount) * 8);
       reset = r.headers.get('X-Log-Reset') === '1';
       boot = r.headers.get('X-Log-Boot') || '';
       next = Number(r.headers.get('X-Log-Next') || 0);
@@ -1542,6 +1557,12 @@ function streamView({ id, url, file, empty, key, termsEl }) {
       const table = new DataView(body, bytes.length);
       pauses = Array.from({ length:count }, (_, i) => ({ pos:start + table.getUint32(i * 8, true), ms:table.getUint32(i * 8 + 4, true) }));
       switches = Array.from({ length:termCount }, (_, i) => ({ pos:start + table.getUint32((count + i) * 8, true), t:table.getUint32((count + i) * 8 + 4, true) }));
+      if (r.headers.has('X-Log-Now')) syncDeviceClock(now, received);
+      const local = ms => deviceClock.offset === null ? received : now - ms + deviceClock.offset;
+      times = Array.from({ length:timeCount }, (_, i) => {
+        const at = (count + termCount + i) * 8;
+        return { pos:start + table.getUint32(at, true), at:local(table.getUint32(at + 4, true)) };
+      });
       got = (r.headers.get('X-Uart-Notes') || r.headers.get('X-Rtt-Notes') || '').split(',').filter(Boolean).map(t => {
         const i = t.indexOf(' ');
         return { pos:Number(t.slice(0, i)), text:t.slice(i + 1) };
@@ -1553,14 +1574,15 @@ function streamView({ id, url, file, empty, key, termsEl }) {
     const fresh = got.filter(n => !notes.some(o => o.pos === n.pos && o.text === n.text));
     if (!reset && !bytes.length && !fresh.length && shown) return;  // Nothing new: keep the page (and any selection)
     if (reset) {
-      data = bytes.slice(); base = start; notes = got; gaps = pauses; terms = switches; stamps = [{ pos:start, at:received }];
+      data = bytes.slice(); base = start; notes = got; gaps = pauses; terms = switches; stamps = times;
     } else {
       const joined = new Uint8Array(data.length + bytes.length);
       joined.set(data); joined.set(bytes, data.length);
       data = joined; notes = notes.concat(fresh).sort((a, b) => a.pos - b.pos); gaps = gaps.concat(pauses);
       // The first may be the one already there for the byte at start
       terms = terms.filter(x => !switches.some(y => y.pos === x.pos)).concat(switches).sort((a, b) => a.pos - b.pos);
-      if (bytes.length) stamps.push({ pos:start, at:received });
+      // The first may be for the byte at start again
+      stamps = stamps.filter(x => !times.some(y => y.pos === x.pos)).concat(times).sort((a, b) => a.pos - b.pos);
     }
     if (data.length > KEEP) { base += data.length - KEEP; data = data.slice(data.length - KEEP); }
     trim();
