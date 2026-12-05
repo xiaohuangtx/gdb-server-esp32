@@ -143,7 +143,6 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TAG: dev
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -161,7 +160,15 @@ jobs:
         run: |
           version=$(sed -nE 's/^set\(PROJECT_VER[[:space:]]+"([^"]+)"\)$/\1/p' CMakeLists.txt | head -n1)
           echo "TITLE=开发版 v$version-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
-          last=$(git describe --tags --abbrev=0 --match 'v*.*.*' 2>/dev/null || true)
+          # GitHub orders releases by the date of the tagged commit, and those
+          # of the same day by the tag as a version; a tag like "dev" is not a
+          # version and sank below a release of the same day. The next patch
+          # version with -dev (0.2.0 -> v0.2.1-dev) is above the release it is
+          # built on, so the dev pre-release stays on top.
+          IFS=. read -r major minor patch <<< "${version%%-*}"
+          TAG="v$major.$minor.$((patch + 1))-dev"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          last=$(git describe --tags --abbrev=0 --match 'v*.*.*' --exclude '*-dev' 2>/dev/null || true)
           {
             echo "main 分支最新提交 $GITHUB_SHA 的自动构建，未经测试，每次提交都会被覆盖；正式版本请看 [Releases]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest)。"
             echo
@@ -174,10 +181,17 @@ jobs:
 
       - name: Replace the dev pre-release
         run: |
-          # Delete the previous dev release and its tag, then recreate both at
-          # this commit (the file names contain the commit, so the old assets
-          # could not just be overwritten)
-          gh release delete "$TAG" --cleanup-tag --yes || true
+          # Delete the previous dev release and its tag (its name changes with
+          # the version; "dev" is the old name), then recreate both at this
+          # commit (the file names contain the commit, so the old assets could
+          # not just be overwritten)
+          gh release list --limit 100 --json tagName --jq '.[].tagName' |
+            grep -E '^(dev|v.*-dev)$' |
+            while read -r old; do
+              gh release delete "$old" --cleanup-tag --yes
+            done
+          # A tag left without its release would block creating it again
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" 2>/dev/null || true
           gh release create "$TAG" dist/*.bin \
             --target "$GITHUB_SHA" \
             --title "$TITLE" \

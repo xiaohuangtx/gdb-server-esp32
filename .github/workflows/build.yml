@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*.*.*"
+      # The dev pre-release of ci.yml (e.g. v0.2.1-dev) is not a release
+      - "!v*-dev"
   workflow_dispatch:
 
 permissions:
@@ -125,6 +127,9 @@ jobs:
 
       - name: Generate Release Notes
         run: |
+          # The dev pre-release tag (e.g. v0.2.1-dev) is above this version
+          # and would be taken for the previous release
+          git tag -l '*-dev' | xargs -r git tag -d
           touch CHANGELOG_TEMP.md
           npx conventional-changelog -p conventionalcommits -i CHANGELOG_TEMP.md -s -r 2
           {
