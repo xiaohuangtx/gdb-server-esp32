@@ -485,9 +485,7 @@ a.tile:hover { border-color:var(--accent); }
   <div class="card">
     <div class="card-h"><h2>串口参数</h2><span class="sp"></span><span class="none">保存后重启仍然有效</span></div>
     <div class="form-row">
-      <div><label class="lbl">波特率</label><input type="number" id="ubaud" list="ubauds" min="300" max="5000000"></div>
-      <datalist id="ubauds"><option value="9600"><option value="19200"><option value="38400"><option value="57600">
-        <option value="115200"><option value="230400"><option value="460800"><option value="921600"><option value="1000000"><option value="2000000"></datalist>
+      <div><label class="lbl">波特率</label><select id="ubaud"></select></div>
       <div><label class="lbl">数据位</label><select id="udata">
         <option value="8">8</option><option value="7">7</option><option value="6">6</option><option value="5">5</option>
       </select></div>
@@ -1094,7 +1092,7 @@ const loadStatus = single(async () => {
       (u.usb ? pill(u.usb_open ? 'ok' : 'gray', 'USB ' + usbSerial(s, u)) : '');
     // Not while the user is changing them
     if (!uartEdited && !UART_CONTROLS.includes(document.activeElement?.id)) {
-      $('ubaud').value = u.baud; $('udata').value = u.data_bits; $('uparity').value = u.parity; $('ustop').value = u.stop_bits;
+      setUartBaud(u.baud); $('udata').value = u.data_bits; $('uparity').value = u.parity; $('ustop').value = u.stop_bits;
     }
     if (document.activeElement?.id !== 'ubreak' && u.break_ms !== undefined) {
       $('ubreak').value = u.break_ms;
@@ -1698,13 +1696,27 @@ $('ubreak').onchange = async () => {
   try { await postJson('/api/config', { uart_break_ms:ms }); show('umsg', ms ? `间隔超过 ${ms} ms 另起一行，已保存` : '已关闭超时换行', true); }
   catch (e) { show('umsg', e.message); }
 };
+// Standard baud rates offered in the list; a rate set some other way (USB serial, older
+// firmware) is shown as an extra option so the list still shows what the port is running at
+const UART_BAUDS = [1200, 2400, 4800, 9600, 14400, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
+$('ubaud').innerHTML = UART_BAUDS.map(b => `<option value="${b}">${b}</option>`).join('');
+function setUartBaud(baud) {
+  const sel = $('ubaud');
+  sel.querySelectorAll('option.cur').forEach(o => { if (Number(o.value) !== baud) o.remove(); });
+  if (!sel.querySelector(`option[value="${baud}"]`)) {
+    const o = new Option(String(baud), String(baud));
+    o.className = 'cur';
+    const next = [...sel.options].find(x => Number(x.value) > baud);
+    sel.insertBefore(o, next || null);
+  }
+  sel.value = String(baud);
+}
 // Serial settings changed on the page and not applied yet: status updates leave them alone
 const UART_CONTROLS = ['ubaud', 'udata', 'uparity', 'ustop'];
 let uartEdited = false;
 UART_CONTROLS.forEach(id => { $(id).oninput = () => { uartEdited = true; }; });
 $('ubaudsave').onclick = async () => {
   const v = Number($('ubaud').value);
-  if (!Number.isInteger(v) || v < 300 || v > 5000000) return show('ubaudmsg', '波特率请输入 300 到 5000000 之间的整数');
   const body = { uart_baud: v, uart_data_bits: Number($('udata').value), uart_parity: $('uparity').value,
                  uart_stop_bits: Number($('ustop').value) };
   try {
