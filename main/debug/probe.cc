@@ -108,6 +108,7 @@ Probe::Host Probe::GetExternalHost() {
 
 bool Probe::Attach() {
     if (attached_) {
+        last_use_us_ = esp_timer_get_time();
         return true;
     }
     if (IsExternalActive()) {
@@ -143,6 +144,7 @@ bool Probe::Attach() {
         ESP_LOGW(TAG, "Read protection Level %d: the flash cannot be read or programmed", rdp_level);
     }
     attached_ = true;
+    last_use_us_ = esp_timer_get_time();
     ESP_LOGI(TAG, "Attached: IDCODE 0x%08lx, %s, %s", (unsigned long)dap_.GetIdcode(), core_.GetName().c_str(),
              flash_ ? flash_->GetName().c_str() : "no flash driver");
 
@@ -226,6 +228,10 @@ bool Probe::CheckPresent() {
     swd_.SetClock(clock_khz_);
     swd_.Configure(1, false);
     if (dap_.Connect()) {
+        // Only looked: no debug power left requested
+        if (!attached_) {
+            dap_.PowerDown();
+        }
         return true;
     }
     OnError();
@@ -237,6 +243,50 @@ void Probe::Detach() {
         core_.SetFaultCatch(false, false);
     } else if (!core_.Detach()) {
         OnError();
+    }
+}
+
+bool Probe::Release(ReleaseReason reason) {
+    if (!attached_) {
+        return true;
+    }
+    bool halted = false;
+    if (!core_.IsHalted(&halted)) {
+        OnError();
+        return !attached_;
+    }
+    if (halted && reason != ReleaseReason::kManual) {
+        return false;
+    }
+    if (!core_.Detach() || !dap_.PowerDown()) {
+        OnError();
+        return !attached_;
+    }
+    attached_ = false;
+    flash_.reset();
+    flm_id_ = -1;
+    if (reason == ReleaseReason::kIdle) {
+        ESP_LOGI(TAG, "Released the target after %d s unused: debug off", (int)(kIdleReleaseUs / 1000000));
+    } else {
+        ESP_LOGI(TAG, "Released the target on request: debug off%s", halted ? ", core resumed" : "");
+    }
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    status_.attached = false;
+    status_.released = reason;
+    status_.state = CoreState::kUnknown;
+    status_.fault = 0;
+    status_.last_error.clear();
+    return true;
+}
+
+void Probe::ReleaseIfIdle() {
+    if (esp_timer_get_time() - last_use_us_ < kIdleReleaseUs) {
+        return;
+    }
+    // Held: in use right now
+    std::unique_lock<std::recursive_mutex> lock(mutex_, std::try_to_lock);
+    if (lock.owns_lock() && attached_ && esp_timer_get_time() - last_use_us_ >= kIdleReleaseUs) {
+        Release(ReleaseReason::kIdle);
     }
 }
 

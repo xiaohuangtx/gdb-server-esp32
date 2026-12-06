@@ -126,6 +126,14 @@ bool Dap::Connect() {
     return true;
 }
 
+bool Dap::PowerDown() {
+    if (!WriteDp(kDpCtrlStat, 0)) {
+        return false;
+    }
+    swd_.Idle(8);
+    return true;
+}
+
 bool Dap::ReadDp(uint8_t reg, uint32_t* value) {
     return Transfer(DpRequest(reg, true), value);
 }

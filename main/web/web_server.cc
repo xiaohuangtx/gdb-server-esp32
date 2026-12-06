@@ -164,6 +164,7 @@ void WebServer::Start() {
         {"/api/config", HTTP_GET, HandleGetConfig, this},
         {"/api/config", HTTP_POST, HandleSetConfig, this},
         {"/api/target/connect", HTTP_POST, HandleTargetConnect, this},
+        {"/api/target/release", HTTP_POST, HandleTargetRelease, this},
         {"/api/target/reset", HTTP_POST, HandleTargetReset, this},
         {"/api/fault", HTTP_GET, HandleGetFault, this},
         {"/api/fault", HTTP_POST, HandleAnalyzeFault, this},
@@ -389,6 +390,11 @@ static void AddTargetStatus(cJSON* json) {
     auto target = probe.GetStatus();
     cJSON* target_json = cJSON_AddObjectToObject(json, "target");
     cJSON_AddBoolToObject(target_json, "attached", target.attached);
+    // "idle" / "manual" after Probe::Release, else ""
+    cJSON_AddStringToObject(target_json, "released",
+                            target.released == Probe::ReleaseReason::kIdle     ? "idle"
+                            : target.released == Probe::ReleaseReason::kManual ? "manual"
+                                                                                : "");
     cJSON_AddNumberToObject(target_json, "idcode", target.idcode);
     cJSON_AddStringToObject(target_json, "core", target.core.c_str());
     cJSON_AddStringToObject(target_json, "flash", target.flash.c_str());
@@ -1128,7 +1134,7 @@ static size_t StatusFingerprint() {
     key += '\0';
     key += Application::GetInstance().GetMdnsHostname();
     double values[] = {
-        (double)target.attached, (double)target.idcode, (double)target.state, (double)target.external,
+        (double)target.attached, (double)target.released, (double)target.idcode, (double)target.state, (double)target.external,
         (double)target.flm_id, (double)target.rdp_level, (double)target.fault,
         (double)FaultAnalyzer::GetInstance().GetSequence(),
         (double)CmsisDap::Usb().IsConnected(), (double)CmsisDap::Network().IsConnected(),
@@ -1392,6 +1398,23 @@ esp_err_t WebServer::HandleTargetConnect(httpd_req_t* req) {
     probe.Disconnect();  // Connect again even if connected
     if (!probe.Attach()) {
         return SendError(req, "409 Conflict", probe.GetStatus().last_error);
+    }
+    return SendOk(req);
+}
+
+// Leaves the target as without a probe (Probe::Release), a halted core
+// resumed
+esp_err_t WebServer::HandleTargetRelease(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    if (GdbServer::GetInstance().GetStatus().connected) {
+        return SendError(req, "409 Conflict", "GDB 已连接，请先在 GDB 中断开（detach）");
+    }
+    auto& probe = Probe::GetInstance();
+    std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    if (!probe.Release(Probe::ReleaseReason::kManual)) {
+        return SendError(req, "409 Conflict", "断开失败");
     }
     return SendOk(req);
 }
@@ -2162,7 +2185,16 @@ esp_err_t WebServer::HandleGetFlm(httpd_req_t* req) {
         return ESP_OK;
     }
     auto& store = FlmStore::GetInstance();
-    auto target = Probe::GetInstance().GetStatus();
+    auto& probe = Probe::GetInstance();
+    {
+        // The page shows the chip connected now, and keeps it connected while
+        // it does. Not waiting while another task uses the target (flashing).
+        std::unique_lock<std::recursive_mutex> lock(probe.GetMutex(), std::try_to_lock);
+        if (lock.owns_lock()) {
+            probe.Attach();
+        }
+    }
+    auto target = probe.GetStatus();
     cJSON* json = cJSON_CreateObject();
     cJSON_AddBoolToObject(json, "available", store.IsAvailable());
     cJSON_AddNumberToObject(json, "capacity", store.GetCapacity());

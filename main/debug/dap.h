@@ -36,6 +36,9 @@ public:
     // Switches the target to SWD, reads IDCODE and powers up the debug and
     // system domains. Does not touch the core.
     bool Connect();
+    // Withdraws the power-up requests of Connect(): the target may power the
+    // debug domain down (low-power modes). Connect() again before any access.
+    bool PowerDown();
     uint32_t GetIdcode() const { return idcode_; }
     uint32_t GetApIdr() const { return ap_idr_; }
     // Acknowledge of the last transfer. After a failed access, kSwdAckFault

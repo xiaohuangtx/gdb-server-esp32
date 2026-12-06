@@ -19,6 +19,7 @@
 #include <esp_log.h>
 #include <esp_app_desc.h>
 #include <esp_mac.h>
+#include <esp_timer.h>
 #include <mdns.h>
 #include <esp_netif.h>
 
@@ -27,6 +28,8 @@
 #include <cstring>
 
 #define TAG "Application"
+
+static constexpr int64_t kIdleCheckIntervalUs = 5 * 1000 * 1000;
 
 // "<prefix>-XXXXXX" with the last 3 bytes of the base MAC
 static std::string MakeDeviceName(const char* prefix) {
@@ -163,6 +166,25 @@ void Application::Initialize() {
     });
     UartBridge::GetInstance().Start();
 #endif
+
+    // The target is left as without a probe once nobody uses it: in the main
+    // task, which may access the target for it
+    esp_timer_create_args_t args = {};
+    args.callback = [](void* arg) {
+        static_cast<Application*>(arg)->Schedule([]() {
+            // A GDB session needs the target set up even while it does not
+            // touch it (target running)
+            if (!GdbServer::GetInstance().GetStatus().connected) {
+                Probe::GetInstance().ReleaseIfIdle();
+            }
+        });
+    };
+    args.arg = this;
+    args.name = "probe_idle";
+    esp_timer_handle_t timer = nullptr;
+    if (esp_timer_create(&args, &timer) == ESP_OK) {
+        esp_timer_start_periodic(timer, kIdleCheckIntervalUs);
+    }
 }
 
 void Application::StartMdns() {

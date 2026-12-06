@@ -57,6 +57,19 @@ public:
     // Breakpoints and fault catch off, core running, debug disabled. Stays
     // connected.
     void Detach();
+    // Done with the target (nobody needs it connected): as Detach(), then the
+    // debug power-up request withdrawn, so the target runs as with no probe
+    // attached (BKPT faults instead of halting, low-power modes may power the
+    // debug domain down). kIdle leaves a halted core as it is (someone
+    // stopped it and expects it to stay so); kManual resumes it. The next
+    // Attach() connects again. Returns whether it is released.
+    enum class ReleaseReason { kNone, kIdle, kManual };
+    bool Release(ReleaseReason reason);
+    // Release() once nothing used the target (Attach()) for kIdleReleaseUs.
+    // The caller makes sure nobody needs it connected meanwhile (GDB).
+    // Called periodically; does not wait for the mutex.
+    void ReleaseIfIdle();
+    static constexpr int64_t kIdleReleaseUs = 30 * 1000 * 1000;
     // Halt on entry to the fault handlers (CortexM::SetFaultCatch): now if
     // connected, else when connecting
     void SetFaultCatch(bool enabled);
@@ -100,6 +113,9 @@ public:
     enum class CoreState { kUnknown, kRunning, kHalted, kSleeping, kLockup };
     struct Status {
         bool attached = false;
+        // Released (Release()) since the last connection, and why: the
+        // fields below up to rdp_level are what that connection found
+        ReleaseReason released = ReleaseReason::kNone;
         uint32_t idcode = 0;
         std::string core;
         std::string flash;
@@ -131,6 +147,8 @@ private:
     int flm_id_ = -1;
     FlmRule chip_ = {};
     bool attached_ = false;
+    // Last Attach() while connected, for ReleaseIfIdle()
+    std::atomic<int64_t> last_use_us_ = 0;
     uint32_t clock_khz_ = 0;
     // 0 while no host is active
     std::atomic<int64_t> external_until_us_ = 0;

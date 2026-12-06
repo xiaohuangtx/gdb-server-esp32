@@ -405,6 +405,7 @@ a.tile:hover { border-color:var(--accent); }
       </div>
       <div class="btns">
         <button class="btn" id="tconnect"></button>
+        <button class="btn" id="trelease" title="关闭目标的调试功能，目标像没接调试器一样运行；暂停中的目标会恢复运行"><svg class="i"><use href="#i-x"/></svg>断开</button>
         <button class="btn" id="treset"><svg class="i"><use href="#i-play"/></svg>复位运行</button>
         <button class="btn" id="tresethalt"><svg class="i"><use href="#i-pause"/></svg>复位并暂停</button>
         <button class="btn" id="tfault"><svg class="i"><use href="#i-search"/></svg>故障分析</button>
@@ -914,6 +915,8 @@ document.addEventListener('click', e => {
 });
 
 const RDP_LEVEL = { 0:'Level 0（无保护）', 1:'Level 1（Flash 不能读写；「烧录」页勾选「烧录前解除读保护」后烧录）', 2:'Level 2（永久锁死）', [-1]:'读不到' };
+// Probe::kIdleReleaseUs
+const IDLE_RELEASE_S = 30;
 const STATE = { running:['运行中', 'ok'], halted:['已暂停', 'warn'], sleeping:['睡眠', 'ok'], lockup:['锁死（Lockup）', 'bad'], unknown:['未知', 'gray'] };
 const RESET = { power_on:'上电', software:'软件重启', panic:'崩溃', interrupt_watchdog:'中断看门狗', task_watchdog:'任务看门狗',
   watchdog:'看门狗', brownout:'电压过低', deep_sleep:'深度睡眠唤醒', external:'外部复位', other:'其他' };
@@ -1029,7 +1032,8 @@ const loadStatus = single(async () => {
   $('hdrver').textContent = 'v' + s.version;
   $('devname').textContent = s.device; document.title = s.device + ' 管理后台';
 
-  let text = '未连接', cls = 'gray', name = '未连接目标', sub = t.error || '';
+  // A failed connection stands out from one never made or left on purpose
+  let text = '未连接', cls = t.error ? 'warn' : 'gray', name = '未连接目标', sub = t.error || '';
   if (t.attached) {
     [text, cls] = STATE[t.state] || STATE.unknown;
     if (t.fault) {
@@ -1040,19 +1044,28 @@ const loadStatus = single(async () => {
     sub = t.flash ? `烧录驱动：${t.flash}，${kb(t.flash_size)}` : '没有烧录驱动（不能 load），可在「Flash 算法」页上传 FLM';
   } else if (t.external) {
     text = '使用中'; cls = 'info'; name = t.external_host; sub = '目标正被这台主机通过 CMSIS-DAP 调试';
+  } else if (t.released === 'idle') {
+    text = '空闲'; cls = 'info'; name = t.core || '未知内核';
+    sub = `${IDLE_RELEASE_S} 秒没有调试操作，已自动断开，目标像没接调试器一样运行（不是故障）。调试、烧录、读取 RTT 时会自动重新连接；下面是上次连接时的信息`;
+  } else if (t.released) {
+    text = '已断开'; cls = 'info'; name = t.core || '未知内核';
+    sub = '已手动断开，目标像没接调试器一样运行。点「连接」重新连接；下面是上次连接时的信息';
   }
   $('tname').textContent = name;
   $('tstate').innerHTML = pill(cls, text);
   $('tsub').textContent = sub;
   $('ticon').className = 'hero-ic ' + cls;
-  const target = [['IDCODE', t.attached ? hex(t.idcode) : '-', 'mono'],
+  const known = t.attached || t.released;
+  const target = [['IDCODE', known ? hex(t.idcode) : '-', 'mono'],
     ['Flash', t.flash ? `${hex(t.flash_start)} 起 ${kb(t.flash_size)}` + (t.flash_readable && t.flash_readable < t.flash_size ?
       `（调试口能读到 ${kb(t.flash_readable)}，算法也用于容量更大的芯片）` : '') : '-'],
     ['SWD 时钟', s.swd.clock_khz ? s.swd.clock_khz + ' kHz' : '最快'],
     ['SWD 引脚（GPIO）', `CLK ${s.swd.swclk} · DIO ${s.swd.swdio}` + (s.swd.nrst >= 0 ? ` · RST ${s.swd.nrst}` : '')]];
-  if (t.attached && t.rdp_level >= 0) target.push(['读保护', RDP_LEVEL[t.rdp_level] || RDP_LEVEL[-1]]);
+  if (known && t.rdp_level >= 0) target.push(['读保护', RDP_LEVEL[t.rdp_level] || RDP_LEVEL[-1]]);
   $('target').innerHTML = kv(target);
   $('tconnect').innerHTML = ic('link') + (t.attached ? '重新连接' : '连接');
+  // GDB's own detach does it while GDB is connected
+  $('trelease').style.display = t.attached && !g.connected ? '' : 'none';
   // A new fault was analyzed (caught by GDB, or from this page)
   if (t.fault_seq !== faultSeq) { faultSeq = t.fault_seq; loadFault(); }
 
@@ -1083,7 +1096,8 @@ const loadStatus = single(async () => {
   $('servers').innerHTML = tiles.join('');
 
   $('rttstate').innerHTML = t.external ? pill('info', t.external_host + ' 使用中') :
-    !t.attached ? pill('gray', '目标未连接') : !r.active ? pill('gray', '未读取') :
+    !t.attached ? (t.released ? pill('info', '目标空闲（读取时自动连接）') : pill('gray', '目标未连接')) :
+    !r.active ? pill('gray', '未读取') :
     r.found ? pill('ok', `控制块 ${hex(r.address)}`) + pill('gray', `上行 ${bytes(r.up_size)} · 下行 ${bytes(r.down_size)}`) : pill('warn', '查找控制块…');
   $('uarttab').style.display = u.enabled ? '' : 'none';
   if (u.enabled) {
@@ -1149,6 +1163,7 @@ async function targetAction(path, body, button, done) {
   loadStatus();
 }
 $('tconnect').onclick = () => targetAction('/api/target/connect', null, $('tconnect'), '已连接');
+$('trelease').onclick = () => targetAction('/api/target/release', null, $('trelease'), '已断开，目标运行中');
 $('treset').onclick = () => targetAction('/api/target/reset', { halt:false }, $('treset'), '已复位，目标运行中');
 $('tresethalt').onclick = () => targetAction('/api/target/reset', { halt:true }, $('tresethalt'), '已复位并暂停在复位向量');
 $('tfault').onclick = async () => {
@@ -2463,7 +2478,7 @@ function updateProgramForm() {
   $('preset').disabled = $('pprotect').checked;
   $('pstate').innerHTML = !t ? '' : status.gdb.connected ? pill('bad', 'GDB 已连接，不能在这里烧录')
     : t.attached ? pill('ok', '目标已连接 · ' + t.core) : t.external ? pill('info', t.external_host + ' 使用中')
-    : pill('gray', '目标未连接');
+    : t.released ? pill('info', '目标空闲（烧录时自动连接）') : pill('gray', '目标未连接');
 }
 $('palgo').onchange = updateProgramForm;
 $('pprotect').onchange = updateProgramForm;
