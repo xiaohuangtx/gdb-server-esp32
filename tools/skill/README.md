@@ -7,12 +7,23 @@
 
 Windows、Linux、macOS 通用。
 
-安装：把 `tools/skill` 目录复制或链接到所用 Agent 读取 skill 的目录下，目录名用 `mcu-debug`，例如：
+安装：将本目录复制或链接为 `mcu-debug`。常用 CLI 的命令如下：
 
 ```sh
-ln -s "$(pwd)/tools/skill" <Agent 的 skill 目录>/mcu-debug                 # macOS / Linux
-mklink /J "<Agent 的 skill 目录>\mcu-debug" "%CD%\tools\skill"             # Windows(cmd)
+# Codex CLI（macOS / Linux）
+mkdir -p ~/.codex/skills
+ln -sfn "$(pwd)/tools/skill" ~/.codex/skills/mcu-debug
+
+# Claude Code（macOS / Linux）
+mkdir -p ~/.claude/skills
+ln -sfn "$(pwd)/tools/skill" ~/.claude/skills/mcu-debug
+
+# Windows cmd：将路径替换为对应的 skill 目录
+mklink /J "%USERPROFILE%\.codex\skills\mcu-debug" "%CD%\tools\skill"
+mklink /J "%USERPROFILE%\.claude\skills\mcu-debug" "%CD%\tools\skill"
 ```
+
+安装后重启对应 CLI，或重新打开会话使 skill 生效。
 
 使用时告诉 Agent 调试器地址（如 `gdb-a1b2c3.local` 或 IP），或者说明调试器是用 USB 接的、芯片是什么型号。调试器设了管理密码时，在管理后台「设置 → 访问控制」把电脑加入白名单，就不需要把密码告诉 Agent。脚本也可以直接用（Windows 上把 `python3` 换成 `py -3`）：
 
