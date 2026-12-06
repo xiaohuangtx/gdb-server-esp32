@@ -80,6 +80,13 @@ struct ScannedNetwork {
  * Both hotspots use the 2.4 GHz channel among 1 / 6 / 11 the last station
  * scan found the least busy.
  *
+ * Power save: connected to a router, the station turns on modem sleep
+ * (WIFI_PS_MIN_MODEM) once nothing has called NoteActivity() for the power
+ * save timeout, and turns it off again on the next call. Modem sleep holds
+ * packets to the device until the next DTIM beacon (~100-300 ms), so the
+ * first packet after an idle spell is late, the following ones are not.
+ * The hotspots never sleep.
+ *
  * All Wi-Fi state changes run in one task: driver events, timers and the
  * public methods only post messages to it. The network event callback is
  * invoked from that task.
@@ -150,6 +157,16 @@ public:
     bool HasHotspotPassword() const;
     std::string SetHotspotPassword(const std::string& password);
 
+    // Power save. Debug traffic (GDB, ElaphureLink, RTT / UART data sent to
+    // the target or read by a client) calls NoteActivity(); cheap and
+    // callable from any task.
+    void NoteActivity();
+    // Idle time before power save in seconds, 0 = never. Stored.
+    static constexpr int kMaxPowerSaveTimeoutSec = 86400;
+    int GetPowerSaveTimeout() const { return power_save_timeout_sec_; }
+    std::string SetPowerSaveTimeout(int seconds);
+    bool IsPowerSaving() const { return power_save_; }
+
 private:
     // Config: provisioning hotspot, Hotspot: fallback hotspot
     enum class Mode { Off, Station, Config, Hotspot };
@@ -164,6 +181,8 @@ private:
         ScanDone,        // value: status, 0 = success
         Disconnected,    // value: reason
         GotIp,           // value: IPv4 address
+        IdleCheck,       // Idle for the power save timeout
+        Wake,            // Activity during power save
     };
 
     struct Message {
@@ -208,6 +227,10 @@ private:
     void OnHotspotScanDone(bool success);
     bool ShouldAutoExit(const std::vector<wifi_ap_record_t>& records) const;
 
+    // Power save, in the Wi-Fi task
+    void EnterPowerSave();
+    void ExitPowerSave();
+
     // Access point, shared by both hotspots. password "" = open
     void ConfigureAccessPoint(const std::string& password);
     // Whether DHCP hands out the hotspot as gateway
@@ -231,7 +254,18 @@ private:
     esp_timer_handle_t scan_timer_ = nullptr;
     esp_timer_handle_t connect_timer_ = nullptr;
     esp_timer_handle_t exit_timer_ = nullptr;
+    esp_timer_handle_t idle_timer_ = nullptr;
     std::atomic<Mode> mode_{Mode::Off};
+
+    // Power save
+    std::atomic<int64_t> last_activity_us_{0};
+    std::atomic<int> power_save_timeout_sec_{0};
+    // Serializes SetPowerSaveTimeout: the stored and the current value agree
+    std::mutex power_save_mutex_;
+    // Modem sleep is on, or about to go off (cleared by NoteActivity)
+    std::atomic<bool> power_save_{false};
+    // Modem sleep is on, only used by the Wi-Fi task
+    bool modem_sleep_ = false;
 
     // Station state, only used by the Wi-Fi task
     std::vector<WifiCredential> candidates_;  // Saved networks in range, strongest first

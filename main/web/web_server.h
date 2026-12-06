@@ -112,6 +112,7 @@ private:
     static esp_err_t HandleRemoveWifi(httpd_req_t* req);
     static esp_err_t HandleSetHotspot(httpd_req_t* req);
     static esp_err_t HandleExitHotspot(httpd_req_t* req);
+    static esp_err_t HandleSetPowerSave(httpd_req_t* req);
     static esp_err_t HandleTargetRead(httpd_req_t* req);
     static esp_err_t HandleTargetProgram(httpd_req_t* req);
     static esp_err_t HandleTargetPresent(httpd_req_t* req);

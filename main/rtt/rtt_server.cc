@@ -2,6 +2,7 @@
 #include "probe.h"
 #include "tcp_listener.h"
 #include "access_control.h"
+#include "wifi_service.h"
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -115,6 +116,7 @@ bool RttServer::Send(const uint8_t* data, size_t length, bool hex, std::string& 
         page_pending_.insert(page_pending_.end(), data, data + length);
     }
     sent_.Add(log_.GetPosition(), SentLog::kPage, hex, data, length, 0);
+    WifiService::GetInstance().NoteActivity();
     if (output_callback_) {
         output_callback_();
     }
@@ -215,6 +217,7 @@ void RttServer::Serve(int fd, std::string client) {
             if (n <= 0) {
                 Disconnected(fd);
             } else {
+                WifiService::GetInstance().NoteActivity();
                 // Dropped if the target does not read its down buffer
                 size_t room = kMaxDownPending - std::min(kMaxDownPending, down_pending_.size());
                 size_t taken = std::min<size_t>(n, room);
@@ -308,6 +311,9 @@ void RttServer::Serve(int fd, std::string client) {
         // Outside the probe lock: a slow client must not hold up GDB
         const char* p = up_data.data();
         size_t left = fd >= 0 ? up_data.size() : 0;
+        if (left > 0) {
+            WifiService::GetInstance().NoteActivity();
+        }
         while (left > 0) {
             int n = send(fd, p, left, 0);
             if (n <= 0) {

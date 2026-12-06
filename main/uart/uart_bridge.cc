@@ -2,6 +2,7 @@
 #include "settings.h"
 #include "tcp_listener.h"
 #include "access_control.h"
+#include "wifi_service.h"
 #if CONFIG_USB_SERIAL_ENABLE
 #include "usb_dap.h"
 #endif
@@ -218,6 +219,10 @@ size_t UartBridge::Send(const uint8_t* data, size_t length, SentLog::Source sour
         join_ms = break_ms_;
     }
     sent_.Add(log_.GetPosition(), source, hex, data, n, join_ms);
+    // The USB serial port does not need Wi-Fi
+    if (source != SentLog::kUsb) {
+        WifiService::GetInstance().NoteActivity();
+    }
     if (output_callback_) {
         output_callback_();
     }
@@ -331,6 +336,7 @@ void UartBridge::Forward(int& fd, const std::string& client, const uint8_t* data
     UsbDap::SerialWrite(data, length);
 #endif
     if (fd >= 0) {
+        WifiService::GetInstance().NoteActivity();
         Queue(data, length);
         Flush(fd, client);
     }

@@ -1,4 +1,5 @@
 #include "http_utils.h"
+#include "wifi_service.h"
 
 #include <cstring>
 #include <strings.h>
@@ -57,6 +58,8 @@ bool RecvExact(httpd_req_t* req, char* buffer, size_t length) {
         if (ret <= 0) {
             return false;
         }
+        // Uploads (OTA, programming) can outlast the power save timeout
+        WifiService::GetInstance().NoteActivity();
         offset += ret;
     }
     return true;

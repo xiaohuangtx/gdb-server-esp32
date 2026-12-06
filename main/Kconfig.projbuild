@@ -218,6 +218,21 @@ config WIFI_HOTSPOT_PASSWORD
         button / from the admin page) is always open, so that a forgotten
         password can be recovered.
 
+config WIFI_POWER_SAVE_TIMEOUT
+    int "Default idle time before Wi-Fi power save (seconds, 0 = never)"
+    range 0 86400
+    default 600
+    help
+        Connected to a router, the station turns on modem sleep
+        (WIFI_PS_MIN_MODEM) once GDB, RTT and the target UART have been idle
+        for this long, and turns it off again with the next activity.
+        Activity is data exchanged with GDB / ElaphureLink, and RTT / UART
+        data sent to the target or read by a TCP client or the admin page;
+        an idle connection does not count. Modem sleep delays packets to the
+        device until the next DTIM beacon (~100-300 ms). The hotspots never
+        sleep. Can be changed on the admin page; the value is stored in NVS
+        (namespace "wifi_ps", key "timeout").
+
 endmenu
 
 menu "Admin web page"

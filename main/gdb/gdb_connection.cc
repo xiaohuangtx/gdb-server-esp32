@@ -1,5 +1,6 @@
 #include "gdb_connection.h"
 #include "encoding.h"
+#include "wifi_service.h"
 
 #include <esp_log.h>
 #include <lwip/sockets.h>
@@ -32,12 +33,14 @@ int GdbConnection::ReadByte(int timeout_ms) {
     if (n <= 0) {
         return -2;
     }
+    WifiService::GetInstance().NoteActivity();
     buffer_pos_ = 1;
     buffer_len_ = n;
     return buffer_[0];
 }
 
 bool GdbConnection::WriteAll(const char* data, size_t length) {
+    WifiService::GetInstance().NoteActivity();
     while (length > 0) {
         int n = send(fd_, data, length, 0);
         if (n <= 0) {

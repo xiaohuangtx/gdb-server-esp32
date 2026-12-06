@@ -698,6 +698,17 @@ a.tile:hover { border-color:var(--accent); }
     <div class="actions"><button class="btn primary" id="hsave">保存密码</button><button class="btn" id="hclear" style="display:none">取消密码</button>
       <button class="btn" id="hexit" style="display:none"><svg class="i"><use href="#i-wifi"/></svg>关闭热点，连接已保存的 Wi-Fi</button><span class="msg" id="hmsg"></span></div>
   </div>
+  <div class="card">
+    <div class="card-h"><h2>空闲省电</h2><span class="badge gray" id="psstate"></span></div>
+    <div class="field"><label>没有调试活动多久后省电</label><select id="pstimeout">
+      <option value="0">不省电</option><option value="60">1 分钟</option><option value="300">5 分钟</option>
+      <option value="600">10 分钟</option><option value="1800">30 分钟</option><option value="3600">1 小时</option>
+    </select>
+      <div class="help">连着路由器时，GDB、RTT、串口都没有收发数据超过这个时间，Wi-Fi 进入省电模式（Modem Sleep），一有活动立即恢复。
+        只连着不收发不算活动；RTT 和串口收到的数据要被 TCP 客户端或本页面读走才算。
+        省电时设备收包会延迟约 0.1 ~ 0.3 秒，恢复后的第一个请求会慢一点。设备热点不省电。</div></div>
+    <div class="actions"><button class="btn primary" id="pssave">保存</button><span class="msg" id="psmsg"></span></div>
+  </div>
 </section>
 
 <section id="ota">
@@ -1115,7 +1126,9 @@ const loadStatus = single(async () => {
   const v = s.wifi.rssi, hs = s.wifi.hotspot, su = s.wifi.setup;
   const level = hs || su ? 4 : !v ? 0 : v > -55 ? 4 : v > -65 ? 3 : v > -75 ? 2 : 1;
   const netName = hs ? '设备热点 ' + s.wifi.hotspot_ssid : su ? '配网热点 ' + s.wifi.hotspot_ssid : s.wifi.ssid || '未连接 Wi-Fi';
-  const netSub = hs ? '已保存的 Wi-Fi 都连不上，电脑连这个热点调试' : su ? '还没有连接 Wi-Fi' : '信号 ' + rssi(v);
+  const netSub = hs ? '已保存的 Wi-Fi 都连不上，电脑连这个热点调试' : su ? '还没有连接 Wi-Fi'
+    : '信号 ' + rssi(v) + (s.wifi.power_save ? ' · 空闲省电中' : '');
+  renderPowerSaveState(s.wifi.power_save);
   $('setupbox').style.display = su ? '' : 'none';
   $('net').innerHTML = `<div class="netw"><span class="sig b${level}"><i></i><i></i><i></i><i></i></span>` +
     `<div style="min-width:0"><div class="n">${esc(netName)}</div><div class="s">${esc(netSub)}</div></div></div>` +
@@ -1708,6 +1721,7 @@ async function loadWifi() {
   try { data = await api('/api/wifi'); } catch (e) { $('wlist').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
   wifiList = data.items; wifiConnected = data.connected;
   renderHotspot(data.hotspot);
+  renderPowerSave(data.power_save);
   $('wcount').textContent = data.items.length + ' / ' + data.max;
   if (!data.items.length) { $('wlist').innerHTML = '<div class="empty">没有已保存的 Wi-Fi</div>'; return; }
   $('wlist').innerHTML = data.items.map((w, i) => {
@@ -1815,6 +1829,34 @@ $('hexit').onclick = async () => {
   if (!confirm('确定关闭热点？设备会去连接已保存的 Wi-Fi，本页面和热点上的调试连接会断开；连不上时热点会重新打开。')) return;
   try { await postJson('/api/wifi/hotspot/exit'); show('hmsg', '热点即将关闭，请把电脑切回原来的 Wi-Fi', true); }
   catch (e) { show('hmsg', e.message); }
+};
+
+// Wi-Fi modem sleep after the debug ports have been idle for the timeout
+function renderPowerSaveState(active) {
+  $('psstate').textContent = active ? '省电中' : '未省电';
+  $('psstate').className = 'badge ' + (active ? 'green' : 'gray');
+}
+function renderPowerSave(p) {
+  renderPowerSaveState(p.active);
+  const sel = $('pstimeout'), value = String(p.timeout);
+  // A value set in menuconfig that is not in the list
+  if (![...sel.options].some(o => o.value === value)) {
+    const o = document.createElement('option');
+    o.value = value;
+    o.textContent = p.timeout % 60 ? p.timeout + ' 秒' : p.timeout / 60 + ' 分钟';
+    sel.add(o);
+  }
+  sel.value = value;
+  [...sel.options].forEach(o => o.textContent = o.textContent.replace('（默认）', '')
+    + (Number(o.value) === p.default ? '（默认）' : ''));
+}
+$('pssave').onclick = async () => {
+  const timeout = Number($('pstimeout').value);
+  try {
+    await postJson('/api/wifi/power-save', { timeout });
+    show('psmsg', timeout ? '已保存' : '已关闭空闲省电', true);
+  } catch (e) { show('psmsg', e.message); }
+  loadWifi();
 };
 
 // Flash algorithms. The .FLM (an ARM ELF file) is taken apart here and sent as

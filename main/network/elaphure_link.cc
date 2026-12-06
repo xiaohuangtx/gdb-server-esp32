@@ -2,6 +2,7 @@
 #include "cmsis_dap.h"
 #include "tcp_listener.h"
 #include "access_control.h"
+#include "wifi_service.h"
 
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
@@ -142,6 +143,8 @@ void ElaphureLink::Run() {
             Disconnected(fd);
             continue;
         }
+        // Each command is answered: the replies need no call of their own
+        WifiService::GetInstance().NoteActivity();
         pending.insert(pending.end(), buffer, buffer + n);
 
         out.clear();

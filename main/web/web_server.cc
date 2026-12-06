@@ -176,6 +176,7 @@ void WebServer::Start() {
         {"/api/wifi", HTTP_DELETE, HandleRemoveWifi, this},
         {"/api/wifi/hotspot", HTTP_POST, HandleSetHotspot, this},
         {"/api/wifi/hotspot/exit", HTTP_POST, HandleExitHotspot, this},
+        {"/api/wifi/power-save", HTTP_POST, HandleSetPowerSave, this},
         {"/api/target/read", HTTP_POST, HandleTargetRead, this},
         {"/api/target/program", HTTP_POST, HandleTargetProgram, this},
         {"/api/target/present", HTTP_POST, HandleTargetPresent, this},
@@ -318,6 +319,11 @@ bool WebServer::IsAuthorized(httpd_req_t* req) {
 
 bool WebServer::CheckAuth(httpd_req_t* req) {
     if (IsAuthorized(req)) {
+        // An action (programming, OTA, settings ...) rather than the page's
+        // polling: out of Wi-Fi power save before its body comes in
+        if (req->method != HTTP_GET) {
+            WifiService::GetInstance().NoteActivity();
+        }
         // Logged in: the debug ports let this computer in for a while
         if (HasPassword()) {
             AccessControl::GetInstance().Grant(GetPeerAddress(httpd_req_to_sockfd(req)));
@@ -521,6 +527,7 @@ esp_err_t WebServer::HandleStatus(httpd_req_t* req) {
     cJSON_AddBoolToObject(wifi_json, "hotspot", wifi.IsHotspotActive());
     cJSON_AddBoolToObject(wifi_json, "setup", wifi.IsInWifiConfigMode());
     cJSON_AddStringToObject(wifi_json, "hotspot_ssid", wifi.GetHotspotSsid().c_str());
+    cJSON_AddBoolToObject(wifi_json, "power_save", wifi.IsPowerSaving());
 
     AddTargetStatus(json);
 
@@ -640,6 +647,10 @@ esp_err_t WebServer::HandleRtt(httpd_req_t* req) {
     TextRing& ring = rtt.GetLog();
     uint64_t since = GetSince(req, ring);
     auto result = ring.Read(since, true);
+    // Reading new output is debugging; polling with nothing new is not
+    if (!result.text.empty()) {
+        WifiService::GetInstance().NoteActivity();
+    }
     std::string notes;
     for (const auto& note : rtt.GetNotes()) {
         if (note.position >= result.start) {
@@ -690,6 +701,10 @@ esp_err_t WebServer::HandleUart(httpd_req_t* req) {
     TextRing& ring = uart.GetLog();
     uint64_t since = GetSince(req, ring);
     auto result = ring.Read(since, true);
+    // Reading new output is debugging; polling with nothing new is not
+    if (!result.text.empty()) {
+        WifiService::GetInstance().NoteActivity();
+    }
     std::string notes;
     for (const auto& note : uart.GetNotes()) {
         if (note.position >= result.start) {
@@ -1125,6 +1140,7 @@ static size_t StatusFingerprint() {
         (double)rtt.search_start, (double)rtt.search_size,
         (double)Probe::GetInstance().GetClock(),
         (double)AccessControl::GetInstance().GetGeneration(),
+        (double)wifi.IsPowerSaving(),
 #if CONFIG_UART_BRIDGE_ENABLE
         (double)uart.running, (double)uart.connected, (double)uart.baud, (double)uart.usb_open,
 #endif
@@ -1521,6 +1537,10 @@ esp_err_t WebServer::HandleGetWifi(httpd_req_t* req) {
     cJSON_AddStringToObject(hotspot, "ssid", wifi.GetHotspotSsid().c_str());
     cJSON_AddBoolToObject(hotspot, "has_password", wifi.HasHotspotPassword());
     cJSON_AddBoolToObject(hotspot, "active", wifi.IsHotspotActive());
+    cJSON* power_save = cJSON_AddObjectToObject(json, "power_save");
+    cJSON_AddNumberToObject(power_save, "timeout", wifi.GetPowerSaveTimeout());
+    cJSON_AddNumberToObject(power_save, "default", CONFIG_WIFI_POWER_SAVE_TIMEOUT);
+    cJSON_AddBoolToObject(power_save, "active", wifi.IsPowerSaving());
     cJSON* items = cJSON_AddArrayToObject(json, "items");
     for (auto& network : wifi.GetSavedNetworks()) {
         cJSON* item = cJSON_CreateObject();
@@ -1598,6 +1618,22 @@ esp_err_t WebServer::HandleSetHotspot(httpd_req_t* req) {
         return SendError(req, "400 Bad Request", "请求格式错误");
     }
     auto error = WifiService::GetInstance().SetHotspotPassword(password);
+    cJSON_Delete(json);
+    return SendResult(req, error);
+}
+
+// {"timeout"}: seconds without debug traffic before Wi-Fi power save, 0 = never
+esp_err_t WebServer::HandleSetPowerSave(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    cJSON* json = ReadJsonBody(req);
+    cJSON* timeout = json ? cJSON_GetObjectItem(json, "timeout") : nullptr;
+    if (!cJSON_IsNumber(timeout) || timeout->valuedouble != timeout->valueint) {
+        cJSON_Delete(json);
+        return SendError(req, "400 Bad Request", "请求格式错误");
+    }
+    auto error = WifiService::GetInstance().SetPowerSaveTimeout(timeout->valueint);
     cJSON_Delete(json);
     return SendResult(req, error);
 }

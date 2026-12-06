@@ -38,6 +38,8 @@ static constexpr int kMaxHotspotClients = 4;
 // WPA2 passphrase
 static constexpr size_t kMinHotspotPasswordLength = 8;
 static constexpr size_t kMaxHotspotPasswordLength = 63;
+// How often the idle time is checked for power save
+static constexpr int kIdleCheckIntervalMs = 1000;
 
 // Credential test from the setup page
 static constexpr int kTestAttempts = 2;
@@ -158,6 +160,9 @@ void WifiService::Start(const std::string& device_name) {
         std::lock_guard<std::mutex> lock(mutex_);
         hotspot_password_ = password;
     }
+    int timeout = Settings("wifi_ps").GetInt("timeout", CONFIG_WIFI_POWER_SAVE_TIMEOUT);
+    power_save_timeout_sec_ = std::clamp(timeout, 0, kMaxPowerSaveTimeoutSec);
+    last_activity_us_ = esp_timer_get_time();
 
     ESP_ERROR_CHECK(esp_netif_init());
     esp_err_t err = esp_event_loop_create_default();
@@ -203,6 +208,18 @@ void WifiService::Start(const std::string& device_name) {
         static_cast<WifiService*>(arg)->Post(MessageType::ExitConfig);
     };
     esp_timer_create(&timer_args, &exit_timer_);
+    // Only posts once the station has been idle long enough
+    timer_args.name = "wifi_idle";
+    timer_args.callback = [](void* arg) {
+        auto* self = static_cast<WifiService*>(arg);
+        int timeout = self->power_save_timeout_sec_;
+        if (timeout > 0 && !self->power_save_ && self->mode_ == Mode::Station && self->IsConnected() &&
+            esp_timer_get_time() - self->last_activity_us_ >= timeout * 1000000LL) {
+            self->Post(MessageType::IdleCheck);
+        }
+    };
+    esp_timer_create(&timer_args, &idle_timer_);
+    esp_timer_start_periodic(idle_timer_, kIdleCheckIntervalMs * 1000ULL);
 
     xTaskCreate([](void* arg) {
         static_cast<WifiService*>(arg)->Run();
@@ -347,6 +364,12 @@ void WifiService::HandleMessage(const Message& message) {
                 xEventGroupSetBits(test_events_, kTestConnected);
             }
             break;
+        case MessageType::IdleCheck:
+            EnterPowerSave();
+            break;
+        case MessageType::Wake:
+            ExitPowerSave();
+            break;
     }
 }
 
@@ -399,6 +422,7 @@ void WifiService::StartStation() {
 }
 
 void WifiService::StopStation() {
+    ExitPowerSave();
     esp_timer_stop(scan_timer_);
     esp_timer_stop(connect_timer_);
     mode_ = Mode::Off;
@@ -502,6 +526,7 @@ void WifiService::ConnectNext() {
 void WifiService::OnStationDisconnected(int reason) {
     if (IsConnected()) {
         ESP_LOGW(TAG, "Disconnected from %s, reason %d", current_.ssid.c_str(), reason);
+        ExitPowerSave();
         SetState(false, current_.ssid, "");
         OnNetworkEvent(NetworkEvent::Disconnected);
         connecting_ = true;
@@ -912,6 +937,71 @@ bool WifiService::Supports5G() {
 std::vector<ScannedNetwork> WifiService::GetScanResults() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return scan_results_;
+}
+
+// ==================== Power save ====================
+
+void WifiService::NoteActivity() {
+    last_activity_us_ = esp_timer_get_time();
+    if (power_save_.exchange(false)) {
+        Post(MessageType::Wake);
+    }
+}
+
+std::string WifiService::SetPowerSaveTimeout(int seconds) {
+    if (seconds < 0 || seconds > kMaxPowerSaveTimeoutSec) {
+        return "省电等待时间需要在 0 到 " + std::to_string(kMaxPowerSaveTimeoutSec) + " 秒之间";
+    }
+    {
+        // Not mutex_: the idle check in the esp_timer task takes that one
+        // (IsConnected) and must not wait for the NVS write
+        std::lock_guard<std::mutex> lock(power_save_mutex_);
+        if (seconds == power_save_timeout_sec_) {
+            return "";
+        }
+        Settings("wifi_ps", true).SetInt("timeout", seconds);
+        power_save_timeout_sec_ = seconds;
+    }
+    ESP_LOGI(TAG, "Power save timeout %d s", seconds);
+    // Sleeps again within a second if still idle for the new timeout
+    if (power_save_.exchange(false)) {
+        Post(MessageType::Wake);
+    }
+    return "";
+}
+
+void WifiService::EnterPowerSave() {
+    int timeout = power_save_timeout_sec_;
+    if (modem_sleep_ || timeout <= 0 || mode_ != Mode::Station || !IsConnected()) {
+        return;
+    }
+    int64_t last = last_activity_us_;
+    if (esp_timer_get_time() - last < timeout * 1000000LL) {
+        return;
+    }
+    power_save_ = true;
+    esp_err_t err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to turn on power save: %s", esp_err_to_name(err));
+        power_save_ = false;
+        return;
+    }
+    modem_sleep_ = true;
+    ESP_LOGI(TAG, "Power save on, idle for %d s", timeout);
+    // Activity that came before power_save_ was set did not post a wake
+    if (last_activity_us_ != last) {
+        ExitPowerSave();
+    }
+}
+
+void WifiService::ExitPowerSave() {
+    power_save_ = false;
+    if (!modem_sleep_) {
+        return;
+    }
+    modem_sleep_ = false;
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    ESP_LOGI(TAG, "Power save off");
 }
 
 // ==================== Getters / saved networks ====================
