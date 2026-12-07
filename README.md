@@ -10,6 +10,41 @@
 
 完整功能说明、配置细节、已知限制和实测记录见[文档索引](docs/README.md)。
 
+## 后台管理截图
+
+<table>
+  <tr>
+    <td align="center">
+      <strong>概览</strong><br>
+      <img src="docs/images/dash/dashboard-1.png" width="420">
+    </td>
+    <td align="center">
+      <strong>Flash 算法</strong><br>
+      <img src="docs/images/dash/dashboard-4.png" width="420">
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <strong>RTT</strong><br>
+      <img src="docs/images/dash/dashboard-2.png" width="420">
+    </td> 
+    <td align="center">
+      <strong>串口</strong><br>
+      <img src="docs/images/dash/dashboard-6.png" width="420">
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <strong>烧录</strong><br>
+      <img src="docs/images/dash/dashboard-3.png" width="420">
+    </td>
+    <td align="center">
+      <strong>系统</strong><br>
+      <img src="docs/images/dash/dashboard-5.png" width="420">
+    </td>
+  </tr>
+</table>
+
 ## 快速开始
 
 ### 1. 接线
@@ -240,6 +275,13 @@ python3 tools/skill/scripts/gdbs.py -h
 - 内置 Flash 驱动仅覆盖 STM32F0 / F1 / F3，其他芯片需要 FLM。
 - ARMv8-M TrustZone 和 SecureFault 尚未完整分析。
 - 高速串口和特殊目标芯片请先实测。
+
+## 致谢
+
+- [CMSIS-DAP](https://github.com/ARM-software/CMSIS-DAP)
+- [Open-CMSIS-Pack-Spec](https://github.com/Open-CMSIS-Pack/Open-CMSIS-Pack-Spec)
+- [elaphureLink](https://github.com/windowsair/elaphureLink)
+- [Cortex-Debug](https://github.com/Marus/cortex-debug)
 
 ## 许可证和反馈
 
