@@ -106,6 +106,7 @@ private:
     static esp_err_t HandleTargetReset(httpd_req_t* req);
     static esp_err_t HandleGetFault(httpd_req_t* req);
     static esp_err_t HandleAnalyzeFault(httpd_req_t* req);
+    static esp_err_t HandleStopFaultMonitor(httpd_req_t* req);
     static esp_err_t HandleOta(httpd_req_t* req);
     static esp_err_t HandleReboot(httpd_req_t* req);
     static esp_err_t HandleWifiConfigMode(httpd_req_t* req);

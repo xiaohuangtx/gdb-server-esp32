@@ -1,5 +1,6 @@
 #include "application.h"
 #include "probe.h"
+#include "fault_monitor.h"
 #include "gdb_server.h"
 #include "rtt_server.h"
 #include "access_control.h"
@@ -24,6 +25,7 @@
 #include <esp_netif.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 
@@ -172,9 +174,9 @@ void Application::Initialize() {
     esp_timer_create_args_t args = {};
     args.callback = [](void* arg) {
         static_cast<Application*>(arg)->Schedule([]() {
-            // A GDB session needs the target set up even while it does not
-            // touch it (target running)
-            if (!GdbServer::GetInstance().GetStatus().connected) {
+            // A GDB session and the fault monitor need the target set up
+            // even while they do not touch it (target running)
+            if (!GdbServer::GetInstance().GetStatus().connected && !FaultMonitor::GetInstance().IsArmed()) {
                 Probe::GetInstance().ReleaseIfIdle();
             }
         });
@@ -184,6 +186,26 @@ void Application::Initialize() {
     esp_timer_handle_t timer = nullptr;
     if (esp_timer_create(&args, &timer) == ESP_OK) {
         esp_timer_start_periodic(timer, kIdleCheckIntervalUs);
+    }
+
+    // The fault monitor, while started: in the main task too (the analysis
+    // reads a lot), at most one poll queued
+    args.callback = [](void* arg) {
+        static std::atomic<bool> queued = false;
+        if (!FaultMonitor::GetInstance().IsArmed() || queued.exchange(true)) {
+            return;
+        }
+        static_cast<Application*>(arg)->Schedule([]() {
+            queued = false;
+            if (FaultMonitor::GetInstance().Poll()) {
+                WebServer::GetInstance().CheckSoon();
+            }
+        });
+    };
+    args.name = "fault_monitor";
+    timer = nullptr;
+    if (esp_timer_create(&args, &timer) == ESP_OK) {
+        esp_timer_start_periodic(timer, FaultMonitor::kPollIntervalUs);
     }
 }
 

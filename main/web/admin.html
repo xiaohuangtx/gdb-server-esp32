@@ -960,13 +960,17 @@ const FAULT_TEXT = {
   read_only_write: f => `写入 ${hex(f.address)}：这个地址能读，可能是只读区域（直接写了 Flash？）`,
   frame_unreadable: f => `压栈的寄存器在 ${hex(f.address)}，读不到（栈溢出？）`,
   frame_not_found: () => '找不到压栈的寄存器：处理函数已经改动了 LR 和栈',
-  not_at_entry: () => '处理函数已经执行了一段，寄存器可能已被改动，结论仅供参考。连接 GDB 时会在故障发生的那一刻暂停，结果最准',
+  not_at_entry: () => '处理函数已经执行了一段，寄存器可能已被改动，结论仅供参考。连接 GDB 时，或者目标正常运行时点「故障分析」开启后台监测，会在故障发生的那一刻暂停，结果最准',
   bad_initial_sp: f => `向量表里的初始 SP 无效：${hex(f.address)}`,
   bad_vector: f => `向量 ${f.extra}（${excName(f.extra)}）无效：${hex(f.address)}，应为奇数并指向代码`,
   bad_vector_table: f => `向量表 ${hex(f.address)} 读不到`,
   no_fault: () => '内核当前不在故障处理中',
   stale_flags: () => '故障状态寄存器里有之前的故障留下的标志（处理函数已经返回）',
 };
+const FAULT_SOURCE = { gdb:'GDB 捕获', monitor:'后台监测捕获' };
+// FaultMonitor's state on the overview; off is not shown
+const FAULT_MONITOR = { armed:'监测中，GDB 连接时自动退出', caught:'已捕获，内核暂停在故障现场', gdb:'GDB 已连接，已退出监测',
+  external:'CMSIS-DAP 主机接管，已退出监测', released:'目标已断开，已退出监测' };
 // Last fault report shown, by FaultAnalyzer's sequence number
 let faultSeq = 0;
 function renderFault(r) {
@@ -976,7 +980,7 @@ function renderFault(r) {
   const findings = r.findings.filter(f => f.code !== 'no_fault' || !r.fault)
     .map(f => `<li>${esc((FAULT_TEXT[f.code] || (() => f.code))(f))}</li>`).join('');
   let html = `<div class="fault-h">${ic(r.fault ? 'alert' : 'ok')}<div><div class="fault-t">${esc(title)}</div>` +
-    `<div class="fault-s">${r.source === 'gdb' ? 'GDB 捕获' : '后台分析'} · ${ago(r.age)}</div></div>` +
+    `<div class="fault-s">${FAULT_SOURCE[r.source] || '后台分析'} · ${ago(r.age)}</div></div>` +
     `<button class="btn sm ghost" id="faultclose">${ic('x')}关闭</button></div><ul>${findings}</ul>`;
   const fr = r.frame, items = [];
   if (fr) {
@@ -1062,10 +1066,15 @@ const loadStatus = single(async () => {
     ['SWD 时钟', s.swd.clock_khz ? s.swd.clock_khz + ' kHz' : '最快'],
     ['SWD 引脚（GPIO）', `CLK ${s.swd.swclk} · DIO ${s.swd.swdio}` + (s.swd.nrst >= 0 ? ` · RST ${s.swd.nrst}` : '')]];
   if (known && t.rdp_level >= 0) target.push(['读保护', RDP_LEVEL[t.rdp_level] || RDP_LEVEL[-1]]);
+  if (FAULT_MONITOR[t.fault_monitor]) target.push(['故障监测', FAULT_MONITOR[t.fault_monitor]]);
   $('target').innerHTML = kv(target);
   $('tconnect').innerHTML = ic('link') + (t.attached ? '重新连接' : '连接');
   // GDB's own detach does it while GDB is connected
   $('trelease').style.display = t.attached && !g.connected ? '' : 'none';
+  const watching = t.fault_monitor === 'armed';
+  $('tfault').innerHTML = watching ? ic('stop') + '停止监测' : ic('search') + '故障分析';
+  $('tfault').title = watching ? '停止后台故障监测' :
+    '分析目标当前是否在故障中；没有故障时开启后台监测，出现故障时暂停在故障现场并分析，GDB 连接时自动退出';
   // A new fault was analyzed (caught by GDB, or from this page)
   if (t.fault_seq !== faultSeq) { faultSeq = t.fault_seq; loadFault(); }
 
@@ -1168,13 +1177,18 @@ $('treset').onclick = () => targetAction('/api/target/reset', { halt:false }, $(
 $('tresethalt').onclick = () => targetAction('/api/target/reset', { halt:true }, $('tresethalt'), '已复位并暂停在复位向量');
 $('tfault').onclick = async () => {
   const button = $('tfault');
+  if (status && status.target.fault_monitor === 'armed')
+    return targetAction('/api/fault/monitor/stop', null, button, '已停止故障监测');
   button.disabled = true;
   try {
-    const r = (await postJson('/api/fault')).report;
+    const { report: r, monitor } = await postJson('/api/fault');
     renderFault(r);
-    show('tmsg', r.fault ? '已分析，见下方' : '内核当前不在故障处理中', true);
+    show('tmsg', r.fault ? '已分析，见下方'
+      : monitor === 'armed' ? '内核当前不在故障处理中，已开始后台监测：出现故障时暂停在故障现场并分析，GDB 连接时自动退出'
+      : '内核当前不在故障处理中。GDB 已连接，由 GDB 的 faultcatch 设置捕获故障', true);
   } catch (e) { show('tmsg', e.message); }
   button.disabled = false;
+  loadStatus();
 };
 
 async function loadConfig() {

@@ -93,7 +93,7 @@ struct FaultReport {
 
     std::vector<Finding> findings;
 
-    std::string source;    // "gdb" or "web"
+    std::string source;    // "gdb", "web" or "monitor" (FaultMonitor)
     int64_t time_us = 0;   // esp_timer_get_time() of the analysis
 };
 

@@ -228,7 +228,7 @@ http://gdb-a1b2c3.local/
 
 GDB 连接期间，设备会捕获 HardFault；在支持的 Cortex-M 内核上也会捕获 MemManage、BusFault 和 UsageFault，并在异常处理函数执行前暂停。GDB 控制台会打印故障 PC、寄存器、指令和可能原因，`bt` 可以回溯到出错函数。
 
-也可以在后台查看目标是否卡在 HardFault 中，并执行「故障分析」。
+也可以在后台查看目标是否卡在 HardFault 中，并执行「故障分析」。目标没有故障时点「故障分析」会开始后台监测：没有 GDB 连接时一旦发生故障，目标就暂停在故障现场并自动分析；GDB 连接时监测自动退出。
 
 ## AI Agent 调试
 

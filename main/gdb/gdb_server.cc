@@ -1,6 +1,7 @@
 #include "gdb_server.h"
 #include "probe.h"
 #include "fault_analyzer.h"
+#include "fault_monitor.h"
 #include "rtt_server.h"
 #include "encoding.h"
 #include "settings.h"
@@ -222,6 +223,8 @@ void GdbServer::StartPrimary(Session& session) {
         }
         has_fpu_ = probe.GetCore().HasFpu();
     }
+    // Under the mutex: the admin page cannot start it again meanwhile
+    FaultMonitor::GetInstance().OnGdbConnected();
     probe.SetFaultCatch(fault_catch_);
 }
 

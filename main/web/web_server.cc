@@ -2,6 +2,7 @@
 #include "application.h"
 #include "probe.h"
 #include "fault_analyzer.h"
+#include "fault_monitor.h"
 #include "flm_store.h"
 #include "flm_flash.h"
 #include "flash_programmer.h"
@@ -131,7 +132,7 @@ void WebServer::Start() {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     // Programming the target runs the flash drivers here, as the GDB server task does
     config.stack_size = 8192;
-    config.max_uri_handlers = 52 + ConfigPortal::kHandlerCount;
+    config.max_uri_handlers = 53 + ConfigPortal::kHandlerCount;
     config.max_open_sockets = kMaxOpenSockets;
     // /api/uart and /api/rtt send up to 10 besides the content type (the
     // default 8 would drop the last ones)
@@ -170,6 +171,7 @@ void WebServer::Start() {
         {"/api/target/reset", HTTP_POST, HandleTargetReset, this},
         {"/api/fault", HTTP_GET, HandleGetFault, this},
         {"/api/fault", HTTP_POST, HandleAnalyzeFault, this},
+        {"/api/fault/monitor/stop", HTTP_POST, HandleStopFaultMonitor, this},
         {"/api/ota", HTTP_POST, HandleOta, this},
         {"/api/reboot", HTTP_POST, HandleReboot, this},
         {"/api/wifi/config-mode", HTTP_POST, HandleWifiConfigMode, this},
@@ -407,6 +409,8 @@ static void AddTargetStatus(cJSON* json) {
     cJSON_AddStringToObject(target_json, "state", CoreStateName(target.state));
     cJSON_AddNumberToObject(target_json, "fault", target.attached ? target.fault : 0);
     cJSON_AddNumberToObject(target_json, "fault_seq", FaultAnalyzer::GetInstance().GetSequence());
+    cJSON_AddStringToObject(target_json, "fault_monitor",
+                            FaultMonitor::GetStateName(FaultMonitor::GetInstance().GetState()));
     cJSON_AddNumberToObject(target_json, "rdp_level", target.attached ? target.rdp_level : -1);
     cJSON_AddStringToObject(target_json, "error", target.last_error.c_str());
     cJSON_AddBoolToObject(target_json, "external", target.external);
@@ -1161,7 +1165,7 @@ static size_t StatusFingerprint() {
     double values[] = {
         (double)target.attached, (double)target.released, (double)target.idcode, (double)target.state, (double)target.external,
         (double)target.flm_id, (double)target.rdp_level, (double)target.fault,
-        (double)FaultAnalyzer::GetInstance().GetSequence(),
+        (double)FaultAnalyzer::GetInstance().GetSequence(), (double)FaultMonitor::GetInstance().GetState(),
         (double)CmsisDap::Usb().IsConnected(), (double)CmsisDap::Network().IsConnected(),
 #if CONFIG_USB_DAP_ENABLE
         (double)UsbDap::IsMounted(),
@@ -1438,6 +1442,7 @@ esp_err_t WebServer::HandleTargetRelease(httpd_req_t* req) {
     }
     auto& probe = Probe::GetInstance();
     std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+    FaultMonitor::GetInstance().Stop();
     if (!probe.Release(Probe::ReleaseReason::kManual)) {
         return SendError(req, "409 Conflict", "断开失败");
     }
@@ -1521,8 +1526,9 @@ esp_err_t WebServer::HandleGetFault(httpd_req_t* req) {
     return SendJson(req, json);
 }
 
-// Analyzes the target now: {"report": ...}. A core in a fault handler is
-// halted for it and resumed after.
+// Analyzes the target now: {"report": ..., "monitor": FaultMonitor state}. A
+// core in a fault handler is halted for it and resumed after. Without a
+// fault and without GDB, starts the fault monitor.
 esp_err_t WebServer::HandleAnalyzeFault(httpd_req_t* req) {
     if (!Self(req)->CheckAuth(req)) {
         return ESP_OK;
@@ -1542,11 +1548,31 @@ esp_err_t WebServer::HandleAnalyzeFault(httpd_req_t* req) {
             probe.OnError();
             return SendError(req, "409 Conflict", "读取目标失败");
         }
+        // GDB's own fault catch setting applies while it is connected
+        if (!report.fault && !GdbServer::GetInstance().GetStatus().connected &&
+            !FaultMonitor::GetInstance().Start()) {
+            return SendError(req, "409 Conflict", "开启故障监测失败");
+        }
     }
     Self(req)->CheckSoon();
     cJSON* json = cJSON_CreateObject();
     cJSON_AddItemToObject(json, "report", FaultReportJson(report));
+    cJSON_AddStringToObject(json, "monitor", FaultMonitor::GetStateName(FaultMonitor::GetInstance().GetState()));
     return SendJson(req, json);
+}
+
+// Stops the fault monitor (FaultMonitor::Stop)
+esp_err_t WebServer::HandleStopFaultMonitor(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    {
+        auto& probe = Probe::GetInstance();
+        std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+        FaultMonitor::GetInstance().Stop();
+    }
+    Self(req)->CheckSoon();
+    return SendOk(req);
 }
 
 esp_err_t WebServer::HandleReboot(httpd_req_t* req) {
