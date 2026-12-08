@@ -153,8 +153,10 @@ void WebServer::Start() {
         {"/api/logs", HTTP_GET, HandleLogs, this},
         {"/api/rtt", HTTP_GET, HandleRtt, this},
         {"/api/rtt/send", HTTP_POST, HandleRttSend, this},
+        {"/api/rtt/clear", HTTP_POST, HandleRttClear, this},
         {"/api/uart", HTTP_GET, HandleUart, this},
         {"/api/uart/send", HTTP_POST, HandleUartSend, this},
+        {"/api/uart/clear", HTTP_POST, HandleUartClear, this},
         {"/api/access", HTTP_GET, HandleGetAccess, this},
         {"/api/access", HTTP_POST, HandleSetAccess, this},
         {"/api/access/revoke", HTTP_POST, HandleRevokeAccess, this},
@@ -838,6 +840,29 @@ esp_err_t WebServer::HandleRttSend(httpd_req_t* req) {
         return SendError(req, "503 Service Unavailable", error);
     }
     return SendOk(req);
+}
+
+// The clear button: the output and what was sent kept on the device go too,
+// so that a reload (or another page) does not show them again
+esp_err_t WebServer::HandleRttClear(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+    RttServer::GetInstance().Clear();
+    return SendOk(req);
+}
+
+// See HandleRttClear
+esp_err_t WebServer::HandleUartClear(httpd_req_t* req) {
+    if (!Self(req)->CheckAuth(req)) {
+        return ESP_OK;
+    }
+#if CONFIG_UART_BRIDGE_ENABLE
+    UartBridge::GetInstance().Clear();
+    return SendOk(req);
+#else
+    return SendError(req, "404 Not Found", "固件没有启用串口透传");
+#endif
 }
 
 // Debug services on the network that AccessControl guards, with their ports

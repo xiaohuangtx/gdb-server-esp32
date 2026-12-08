@@ -35,7 +35,9 @@ public:
     // the piece before when that is from the same source (not the page),
     // with no output since and its last byte at most join_ms ago (0: no limit).
     void Add(uint64_t position, Source source, bool hex, const uint8_t* data, size_t length, uint32_t join_ms);
-    // Changes with every Add
+    // Drop all pieces kept so far (ids go on)
+    void Clear();
+    // Changes with every Add and Clear
     uint32_t GetGeneration() const { return generation_; }
 
     struct Entry {

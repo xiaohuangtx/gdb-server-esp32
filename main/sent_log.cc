@@ -50,6 +50,15 @@ void SentLog::Add(uint64_t position, Source source, bool hex, const uint8_t* dat
     generation_++;
 }
 
+void SentLog::Clear() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        head_ = 0;
+        count_ = 0;
+    }
+    generation_++;
+}
+
 std::vector<SentLog::Entry> SentLog::Get(uint64_t since, uint64_t until) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<Entry> result;

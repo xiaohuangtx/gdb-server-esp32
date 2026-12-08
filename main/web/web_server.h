@@ -84,8 +84,10 @@ private:
     static esp_err_t HandleLogs(httpd_req_t* req);
     static esp_err_t HandleRtt(httpd_req_t* req);
     static esp_err_t HandleRttSend(httpd_req_t* req);
+    static esp_err_t HandleRttClear(httpd_req_t* req);
     static esp_err_t HandleUart(httpd_req_t* req);
     static esp_err_t HandleUartSend(httpd_req_t* req);
+    static esp_err_t HandleUartClear(httpd_req_t* req);
     static esp_err_t HandleGetAccess(httpd_req_t* req);
     static esp_err_t HandleSetAccess(httpd_req_t* req);
     static esp_err_t HandleRevokeAccess(httpd_req_t* req);

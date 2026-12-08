@@ -274,6 +274,14 @@ void UartBridge::ApplyLineCoding() {
     }
 }
 
+void UartBridge::Clear() {
+    sent_.Clear();
+    log_.Clear();
+    if (output_callback_) {
+        output_callback_();
+    }
+}
+
 std::vector<UartBridge::Note> UartBridge::GetNotes() {
     std::lock_guard<std::mutex> lock(mutex_);
     return notes_;

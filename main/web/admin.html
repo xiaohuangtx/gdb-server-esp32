@@ -1660,7 +1660,8 @@ function streamView({ id, url, file, empty, key, termsEl }) {
     a.download = ($('devname').textContent || 'gdb-server') + '-' + file + (v.term === 'all' ? '' : '-' + termName(v.term)) + (binary ? '.bin' : '.txt');
     a.click(); URL.revokeObjectURL(a.href);
   };
-  // Only on the page: the next load continues after what was there
+  // On the page: the next load continues after what was there (the device
+  // drops it too, see streamControls)
   v.clear = () => {
     base += data.length; data = new Uint8Array(0);
     clearedId = sent.reduce((m, x) => Math.max(m, x.id), clearedId); sent = [];
@@ -1670,15 +1671,20 @@ function streamView({ id, url, file, empty, key, termsEl }) {
 }
 // The controls of a stream page, by id prefix: <p>view (text / hex),
 // <p>clear, <p>refresh, <p>download, and the send bar <p>send, <p>eol,
-// <p>hex, <p>sendbtn, <p>msg
-function streamControls(p, view, sendUrl, placeholder) {
+// <p>hex, <p>sendbtn, <p>msg. clearUrl: drops the output kept on the device
+function streamControls(p, view, sendUrl, clearUrl, placeholder) {
   const seg = $(p + 'view');
   const showMode = () => seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === view.mode));
   seg.querySelectorAll('button').forEach(b => b.onclick = () => { view.setMode(b.dataset.v); showMode(); });
   showMode();
   $(p + 'refresh').onclick = view.load;
   $(p + 'download').onclick = view.download;
-  $(p + 'clear').onclick = view.clear;
+  // The device's copy too: a reload (or another page) does not show it again
+  $(p + 'clear').onclick = async () => {
+    view.clear();
+    try { await postJson(clearUrl); note(p + 'msg', ''); view.load(); }
+    catch (e) { show(p + 'msg', '设备上的缓存没有清除：' + e.message); }
+  };
   const input = $(p + 'send'), eol = $(p + 'eol'), hexBox = $(p + 'hex'), eolKey = p + 'Eol';
   input.placeholder = placeholder;
   // No line end unless chosen, kept for next time
@@ -1701,9 +1707,9 @@ function streamControls(p, view, sendUrl, placeholder) {
   };
 }
 const rttLog = streamView({ id:'rttlog', url:'/api/rtt', file:'rtt', empty:'（暂无输出）', key:'rttView', termsEl:'rterm' });
-streamControls('r', rttLog, '/api/rtt/send', '发送到目标 RTT 下行通道 0');
+streamControls('r', rttLog, '/api/rtt/send', '/api/rtt/clear', '发送到目标 RTT 下行通道 0');
 const uartLog = streamView({ id:'uartlog', url:'/api/uart', file:'uart', empty:'（暂无输出）', key:'uartView' });
-streamControls('u', uartLog, '/api/uart/send', '发送到目标串口');
+streamControls('u', uartLog, '/api/uart/send', '/api/uart/clear', '发送到目标串口');
 $('ubreak').onchange = async () => {
   const ms = Number($('ubreak').value);
   if (!Number.isInteger(ms) || ms < 0 || (ms > 0 && ms < 10) || ms > 60000) return show('umsg', '超时换行请输入 0（不换行）或 10 到 60000 之间的毫秒数');

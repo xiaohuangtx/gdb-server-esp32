@@ -4,6 +4,7 @@
 #include <freertos/FreeRTOS.h>
 
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -42,8 +43,12 @@ public:
     ReadResult Read(uint64_t since, bool raw_bytes = false);
     // Bytes written since Init: changes whenever there is new output
     uint64_t GetPosition();
-    // Random per boot: positions from another boot mean nothing
+    // Random per boot and Clear: positions from before mean nothing
     uint32_t GetBootId() const { return boot_id_; }
+    // Drop what was written so far: Read returns only what comes after.
+    // Positions go on from where they are; the boot id changes, so that a
+    // page reading from an earlier position starts over (reset) too.
+    void Clear();
 
     // When the output came in: the bytes from "position" on, up to the next
     // one, at esp_timer time time_us (per Append, at most one per ms)
@@ -60,7 +65,8 @@ private:
     char* buffer_ = nullptr;
     size_t size_ = 0;
     uint64_t total_ = 0;  // Bytes written since Init; the next one goes to total_ % size_
-    uint32_t boot_id_ = 0;
+    uint64_t floor_ = 0;  // Nothing before this position is returned (Clear)
+    std::atomic<uint32_t> boot_id_ = 0;
     // Ring of times_size_ entries: times_count_ of them from times_head_ on.
     // Only Append (one task) writes them.
     std::mutex times_mutex_;

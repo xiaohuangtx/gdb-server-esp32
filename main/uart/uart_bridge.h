@@ -62,6 +62,8 @@ public:
     // What was sent to it, at positions in GetLog(). Pieces from the TCP
     // client or the USB serial port are joined within GetBreakMs().
     SentLog& GetSent() { return sent_; }
+    // Drop the output and what was sent kept so far (the page's clear button)
+    void Clear();
     // Line coding changes, for the page to mark where output with the new
     // settings starts: position in GetLog(), e.g. "115200 8N1". The latest
     // kMaxNotes, oldest first.

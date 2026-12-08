@@ -98,6 +98,14 @@ std::vector<TextRing::Time> TextRing::GetTimes(uint64_t since, uint64_t until) {
     return result;
 }
 
+void TextRing::Clear() {
+    taskENTER_CRITICAL(&lock_);
+    floor_ = total_;
+    taskEXIT_CRITICAL(&lock_);
+    uint32_t boot_id = esp_random();
+    boot_id_ = boot_id != boot_id_ ? boot_id : boot_id + 1;
+}
+
 uint64_t TextRing::GetPosition() {
     taskENTER_CRITICAL(&lock_);
     uint64_t total = total_;
@@ -132,11 +140,12 @@ TextRing::ReadResult TextRing::Read(uint64_t since, bool raw_bytes) {
     taskENTER_CRITICAL(&lock_);
     bool ready = buffer_ != nullptr;
     uint64_t total = total_;
+    uint64_t floor = floor_;
     taskEXIT_CRITICAL(&lock_);
     if (!ready) {
         return result;
     }
-    uint64_t oldest = total > size_ ? total - size_ : 0;
+    uint64_t oldest = std::max(total > size_ ? total - size_ : 0, floor);
     result.reset = since < oldest || since > total;
     uint64_t start = result.reset ? oldest : since;
     result.next = total;
@@ -157,7 +166,8 @@ TextRing::ReadResult TextRing::Read(uint64_t since, bool raw_bytes) {
     }
     // Output written meanwhile may have overwritten the start of the copy
     taskENTER_CRITICAL(&lock_);
-    uint64_t now_oldest = total_ > size_ ? total_ - size_ : 0;
+    uint64_t now_oldest = std::max(total_ > size_ ? total_ - size_ : 0, floor_);
+    floor = floor_;
     taskEXIT_CRITICAL(&lock_);
     if (now_oldest > start) {
         raw.erase(0, std::min<uint64_t>(now_oldest - start, raw.size()));
@@ -169,8 +179,8 @@ TextRing::ReadResult TextRing::Read(uint64_t since, bool raw_bytes) {
         result.text = std::move(raw);
         return result;
     }
-    if (result.reset && start > 0) {
-        // The first line was partly overwritten
+    if (result.reset && start > floor) {
+        // The first line was partly overwritten (not cut off by Clear)
         size_t newline = raw.find('\n');
         size_t cut = newline == std::string::npos ? raw.size() : newline + 1;
         raw.erase(0, cut);

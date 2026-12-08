@@ -54,6 +54,8 @@ public:
     // pieces joined within kSentJoinMs), at positions in GetLog()
     SentLog& GetSent() { return sent_; }
     static constexpr uint32_t kSentJoinMs = 100;
+    // Drop the output and what was sent kept so far (the page's clear button)
+    void Clear();
 
     // Virtual terminal of the bytes in GetLog() from "position" on, up to the
     // next switch

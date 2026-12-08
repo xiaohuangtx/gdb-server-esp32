@@ -404,6 +404,14 @@ void RttServer::SwitchTerminal(uint32_t terminal) {
     switches_count_++;
 }
 
+void RttServer::Clear() {
+    sent_.Clear();
+    log_.Clear();
+    if (output_callback_) {
+        output_callback_();
+    }
+}
+
 std::vector<RttServer::TerminalSwitch> RttServer::GetTerminalSwitches(uint64_t since, uint64_t until) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<TerminalSwitch> result;
