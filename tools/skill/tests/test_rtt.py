@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 
-from support import FakeRtt, run, start, wait_for
+from support import FakeRtt, close_socket, run, start, wait_for
 
 
 class Collector(unittest.TestCase):
@@ -85,7 +85,7 @@ class Collector(unittest.TestCase):
         port = self.rtt.port
         self.rtt.close()
         if getattr(self.rtt, "current", None):
-            self.rtt.current.close()
+            close_socket(self.rtt.current)
         self.assertTrue(wait_for(lambda: "### disconnected" in self.log()))
         rc, out = self.cmd("x", "-t", "0")
         self.assertEqual(rc, 1)

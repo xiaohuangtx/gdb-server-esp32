@@ -49,6 +49,17 @@ def wait_for(cond, timeout=5.0, step=0.05):
     return cond()
 
 
+def close_socket(s):
+    """真正关掉 socket：Linux 上另一个线程阻塞在 accept()/recv() 时只 close() 关不掉
+    (监听的端口还能连上，连接也不会断)，要先 shutdown() 唤醒它；macOS 上对监听 socket
+    shutdown 会报错，忽略"""
+    try:
+        s.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    s.close()
+
+
 class TcpServer:
     """127.0.0.1 上系统分配的端口；每个连接一个线程跑 handle(conn)"""
 
@@ -80,7 +91,7 @@ class TcpServer:
 
     def close(self):
         self.closed = True
-        self.sock.close()
+        close_socket(self.sock)
 
 
 class FakeGdb(TcpServer):
