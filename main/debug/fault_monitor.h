@@ -12,7 +12,8 @@
  *
  * Started from the admin page, not kept across reboots. Ends when a fault is
  * caught, when GDB or a CMSIS-DAP host takes the target, when the target is
- * released (Probe::Release turns fault catch off) or on request.
+ * released (Probe::Release turns fault catch off), when the target stays
+ * unreachable for kLostTimeoutUs or on request.
  */
 class FaultMonitor {
 public:
@@ -30,6 +31,7 @@ public:
         kGdb,       // Ended: GDB connected (its own fault catch setting applies)
         kExternal,  // Ended: a CMSIS-DAP host took the target
         kReleased,  // Ended: fault catch was turned off (target released)
+        kLost,      // Ended: the target did not answer for kLostTimeoutUs
     };
     static const char* GetStateName(State state);
     State GetState() const { return state_; }
@@ -48,6 +50,9 @@ public:
     // Returns whether a fault was caught.
     bool Poll();
     static constexpr int64_t kPollIntervalUs = 200 * 1000;
+    // A target unreachable this long is gone (SWD unplugged, powered off);
+    // a shorter outage (reset, brief power cycle) is ridden through
+    static constexpr int64_t kLostTimeoutUs = 3 * 1000 * 1000;
 
 private:
     FaultMonitor() = default;
@@ -55,6 +60,8 @@ private:
     void End(State state, bool catch_off);
 
     std::atomic<State> state_ = State::kOff;
+    // Since when Attach() has been failing, 0 while reachable
+    int64_t unreachable_since_us_ = 0;
 };
 
 #endif // FAULT_MONITOR_H

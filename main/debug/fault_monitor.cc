@@ -3,6 +3,7 @@
 #include "probe.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #define TAG "FaultMonitor"
 
@@ -16,6 +17,7 @@ const char* FaultMonitor::GetStateName(State state) {
         case State::kGdb: return "gdb";
         case State::kExternal: return "external";
         case State::kReleased: return "released";
+        case State::kLost: return "lost";
         default: return "off";
     }
 }
@@ -31,6 +33,7 @@ bool FaultMonitor::Start() {
         probe.SetFaultCatch(false);
         return false;
     }
+    unreachable_since_us_ = 0;
     state_ = State::kArmed;
     ESP_LOGI(TAG, "Watching for faults");
     return true;
@@ -76,10 +79,18 @@ bool FaultMonitor::Poll() {
         End(State::kReleased, false);
         return false;
     }
-    // Reconnects after a power cycle, which sets fault catch up again
+    // Reconnects after a power cycle, which sets fault catch up again; gives
+    // up on a target gone for good
     if (!probe.Attach()) {
+        int64_t now = esp_timer_get_time();
+        if (unreachable_since_us_ == 0) {
+            unreachable_since_us_ = now;
+        } else if (now - unreachable_since_us_ >= kLostTimeoutUs) {
+            End(State::kLost, true);
+        }
         return false;
     }
+    unreachable_since_us_ = 0;
     bool halted = false;
     if (!core.IsHalted(&halted)) {
         probe.OnError();

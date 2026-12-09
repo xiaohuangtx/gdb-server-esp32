@@ -970,7 +970,7 @@ const FAULT_TEXT = {
 const FAULT_SOURCE = { gdb:'GDB 捕获', monitor:'后台监测捕获' };
 // FaultMonitor's state on the overview; off is not shown
 const FAULT_MONITOR = { armed:'监测中，GDB 连接时自动退出', caught:'已捕获，内核暂停在故障现场', gdb:'GDB 已连接，已退出监测',
-  external:'CMSIS-DAP 主机接管，已退出监测', released:'目标已断开，已退出监测' };
+  external:'CMSIS-DAP 主机接管，已退出监测', released:'目标已断开，已退出监测', lost:'目标无响应，已退出监测' };
 // Last fault report shown, by FaultAnalyzer's sequence number
 let faultSeq = 0;
 function renderFault(r) {
