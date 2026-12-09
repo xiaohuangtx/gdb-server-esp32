@@ -1,0 +1,17 @@
+#ifndef RESOURCE_H
+#define RESOURCE_H
+
+#define IDD_SETUP 100
+
+#define IDC_HOST 1001
+#define IDC_PORT 1002
+#define IDC_TEST 1003
+#define IDC_INFO 1004
+#define IDC_RESET 1005
+#define IDC_SCAN 1006
+#define IDC_ERASE_ALL 1010
+#define IDC_PROGRAM 1011
+#define IDC_VERIFY 1012
+#define IDC_RESET_RUN 1013
+
+#endif // RESOURCE_H

@@ -1,0 +1,16 @@
+LIBRARY GdbEsp32
+EXPORTS
+    EnumUvARM7
+    DllUv3Cap
+    AG_Init
+    AG_MemAcc
+    AG_AllReg
+    AG_RegAcc
+    AG_MemAtt
+    AG_BpInfo
+    AG_BreakFunc
+    AG_GoStep
+    AG_Serial
+    AG_HistFunc
+    AG_MemAccX
+    AG_DapAcc

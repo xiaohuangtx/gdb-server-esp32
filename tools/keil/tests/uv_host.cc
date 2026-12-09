@@ -1,0 +1,683 @@
+// A stand-in for µVision: loads GdbEsp32.dll and drives it as µVision does
+// (debug session, flash download, lost connection), against
+// tests/fake_gdb_server.py. Built with MinGW, run under Wine by run_tests.py.
+//
+//   uv_host.exe <GdbEsp32.dll> <port>
+
+#include <windows.h>
+
+#include "AGDI.H"
+#include "BOM.H"
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr UL32 kFlash = 0x08000000;
+constexpr UL32 kRam = 0x20000000;
+constexpr UL32 kCounter = kRam + 0x100;
+constexpr UL32 kDrop = 0xDEAD0000;
+
+int failures = 0;
+int checks = 0;
+
+#define CHECK(cond)                                                                  \
+    do {                                                                             \
+        checks++;                                                                    \
+        if (!(cond)) {                                                               \
+            failures++;                                                              \
+            printf("uv_host.cc:%d: CHECK failed: %s\n", __LINE__, #cond);            \
+            fflush(stdout);                                                          \
+        }                                                                            \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                                            \
+    do {                                                                                          \
+        checks++;                                                                                 \
+        unsigned long long va = (unsigned long long)(a);                                          \
+        unsigned long long vb = (unsigned long long)(b);                                          \
+        if (va != vb) {                                                                           \
+            failures++;                                                                           \
+            printf("uv_host.cc:%d: CHECK_EQ failed: %s == %s (0x%llx vs 0x%llx)\n", __LINE__, #a, #b, va, vb); \
+            fflush(stdout);                                                                       \
+        }                                                                                         \
+    } while (0)
+
+// The driver's exports
+using EnumFn = int (*)(void*, DWORD);
+using CapFn = int (*)(DWORD, void*);
+using InitFn = U32 (*)(U16, void*);
+using MemAccFn = U32 (*)(U16, UC8*, GADR*, UL32);
+using AllRegFn = U32 (*)(U16, void*);
+using RegAccFn = U32 (*)(U16, U32, GVAL*);
+using BreakFuncFn = AG_BP* (*)(U16, U16, GADR*, AG_BP*);
+using GoStepFn = U32 (*)(U16, U32, GADR*);
+
+EnumFn dll_EnumUvARM7;
+CapFn dll_DllUv3Cap;
+InitFn dll_AG_Init;
+MemAccFn dll_AG_MemAcc;
+AllRegFn dll_AG_AllReg;
+RegAccFn dll_AG_RegAcc;
+BreakFuncFn dll_AG_BreakFunc;
+GoStepFn dll_AG_GoStep;
+
+// µVision's side
+struct bom ioc;
+struct dbgblk dbg;
+struct dbgext dbgx;
+AG_BP* bp_head = nullptr;
+UL32 cur_pc = 0;
+HWND window;
+UINT uv_message;
+std::string output;       // Command / build window
+std::string message_box;  // Last message box
+bool terminated = false;  // MSG_UV2_TERMINATE received
+REGDSC register_copy;  // µVision copies it (the driver's is on its stack)
+REGDSC* registers = nullptr;
+int progress_calls = 0;
+int notify_calls = 0;
+
+// Flash download image
+struct Block {
+    UL32 start;
+    std::vector<UC8> data;
+};
+std::vector<Block> flash_blocks;
+size_t flash_next = 0;
+FLASHPARM flash_param;
+
+LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == uv_message) {
+        if (wparam == MSG_UV2_CMDLINE || wparam == MSG_UV2_TRNLINE) {
+            output += reinterpret_cast<const char*>(lparam);
+            if (wparam == MSG_UV2_TRNLINE) {
+                output += "\n";
+            }
+        } else if (wparam == MSG_UV2_TERMINATE) {
+            terminated = true;
+        }
+        return 0;
+    }
+    return DefWindowProcA(hwnd, message, wparam, lparam);
+}
+
+void FillFlashParam() {
+    if (flash_next < flash_blocks.size()) {
+        Block& b = flash_blocks[flash_next];
+        flash_param.start = b.start;
+        flash_param.many = static_cast<UL32>(b.data.size());
+        flash_param.image = b.data.data();
+    } else {
+        flash_param.many = 0;
+    }
+}
+
+// Returns pointers whole (as a 64-bit µVision must)
+uintptr_t Callback(U32 code, void* vp) {
+    switch (code) {
+        case AG_CB_GETBOMPTR:
+            return reinterpret_cast<uintptr_t>(&ioc);
+        case AG_CB_INITREGV:
+            register_copy = *static_cast<REGDSC*>(vp);
+            registers = &register_copy;
+            return 0;
+        case AG_CB_MSGBOX:
+            message_box = static_cast<AG_MSGBOX*>(vp)->pMsg;
+            printf("  [message box] %s\n", message_box.c_str());
+            return IDOK;
+        case AG_CB_PROGRESS:
+            progress_calls++;
+            return 0;
+        case AG_CB_GETFLASHPARAM: {
+            if (vp == nullptr) {
+                flash_next = 0;
+                UL32 total = 0;
+                for (const auto& b : flash_blocks) {
+                    total += static_cast<UL32>(b.data.size());
+                }
+                memset(&flash_param, 0, sizeof(flash_param));
+                flash_param.ActSize = total;
+            } else {
+                flash_next++;
+            }
+            FillFlashParam();
+            return reinterpret_cast<uintptr_t>(&flash_param);
+        }
+        default:
+            return 0;
+    }
+}
+
+DWORD Notify(DWORD code, void*) {
+    if (code == UV_UPDATE_SELECTIVE) {
+        notify_calls++;
+    }
+    return 0;
+}
+
+void Pump() {
+    MSG msg;
+    while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+}
+
+void PumpFor(DWORD ms) {
+    DWORD end = GetTickCount() + ms;
+    while (static_cast<int>(end - GetTickCount()) > 0) {
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
+        Pump();
+    }
+}
+
+// dll_AG_GoStep on a worker thread, as µVision does; the GUI thread keeps
+// pumping messages and may act meanwhile ('during')
+struct GoArgs {
+    U16 code;
+    U32 steps;
+    GADR address;
+    bool has_address;
+};
+
+DWORD WINAPI GoThread(LPVOID p) {
+    auto* args = static_cast<GoArgs*>(p);
+    dll_AG_GoStep(args->code, args->steps, args->has_address ? &args->address : nullptr);
+    return 0;
+}
+
+template <typename F>
+bool Go(U16 code, U32 steps, UL32 address, F during) {
+    static GoArgs args;
+    args.code = code;
+    args.steps = steps;
+    args.address.Adr = address;
+    args.has_address = address != 0;
+    dll_AG_Init(AG_EXECITEM | AG_RUNSTART, nullptr);  // As µVision: around every Go and Step
+    HANDLE thread = CreateThread(nullptr, 0, GoThread, &args, 0, nullptr);
+    during();
+    DWORD end = GetTickCount() + 10000;
+    while (true) {
+        DWORD wait = MsgWaitForMultipleObjects(1, &thread, FALSE, 50, QS_ALLINPUT);
+        if (wait == WAIT_OBJECT_0) {
+            break;
+        }
+        Pump();
+        if (static_cast<int>(end - GetTickCount()) < 0) {
+            printf("  Go did not return: stopping\n");
+            dll_AG_GoStep(AG_STOPRUN, 0, nullptr);
+            WaitForSingleObject(thread, 5000);
+            CloseHandle(thread);
+            return false;
+        }
+    }
+    CloseHandle(thread);
+    dll_AG_Init(AG_EXECITEM | AG_RUNSTOP, nullptr);
+    Pump();
+    return true;
+}
+
+bool Go(U16 code, U32 steps = 0, UL32 address = 0) {
+    return Go(code, steps, address, [] {});
+}
+
+U32 ReadWord(UL32 address, U32* error = nullptr) {
+    U32 value = 0;
+    GADR a;
+    memset(&a, 0, sizeof(a));
+    a.Adr = address;
+    U32 e = dll_AG_MemAcc(AG_READ, reinterpret_cast<UC8*>(&value), &a, 4);
+    if (error) *error = e;
+    return value;
+}
+
+U32 Reg(U32 number) {
+    GVAL v;
+    memset(&v, 0, sizeof(v));
+    dll_AG_RegAcc(AG_READ, number, &v);
+    return v.u32;
+}
+
+void Connect(const char* args, bool flash_load) {
+    memset(&ioc, 0, sizeof(ioc));
+    memset(&dbg, 0, sizeof(dbg));
+    memset(&dbgx, 0, sizeof(dbgx));
+    dbg.pDbgX = &dbgx;
+    dbgx.pBom = &ioc;
+    ioc.Notify = Notify;
+    ioc.periodic = 1;
+    ioc.FlashLoad = flash_load ? 1 : 0;
+    strcpy(dbg.TargArgs, args);
+    output.clear();
+    message_box.clear();
+    terminated = false;
+    registers = nullptr;
+
+    CHECK_EQ(dll_EnumUvARM7(&dbg, 2), 7);
+    dll_AG_Init(AG_INITITEM | AG_INITPHANDLEP, window);
+    dll_AG_Init(AG_INITITEM | AG_INITUSRMSG, reinterpret_cast<void*>(static_cast<uintptr_t>(uv_message)));
+    dll_AG_Init(AG_INITITEM | AG_INITBPHEAD, &bp_head);
+    dll_AG_Init(AG_INITITEM | AG_INITCURPC, &cur_pc);
+    dll_AG_Init(AG_INITITEM | AG_INITCALLBACK, reinterpret_cast<void*>(Callback));
+}
+
+AG_BP MakeBreakpoint(int type, UL32 address, int number) {
+    AG_BP bp;
+    memset(&bp, 0, sizeof(bp));
+    bp.type = type;
+    bp.enabled = 1;
+    bp.Adr = address;
+    bp.rcount = 1;
+    bp.ocount = 1;
+    bp.number = number;
+    return bp;
+}
+
+void Link(AG_BP* bp) {
+    GADR a;
+    memset(&a, 0, sizeof(a));
+    a.Adr = bp->Adr;
+    AG_BP* accepted = dll_AG_BreakFunc(AG_BF_ACCEPT, 0, &a, bp);
+    CHECK(accepted != reinterpret_cast<AG_BP*>(static_cast<uintptr_t>(0xFFFFFFFF)));
+    dll_AG_BreakFunc(AG_BF_LINK, 0, &a, bp);
+}
+
+void TestDebugSession(const std::string& target) {
+    printf("debug session\n");
+    Connect(("-H127.0.0.1 -P" + target + " -R1").c_str(), false);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    printf("  output: %s", output.c_str());
+    CHECK(output.find("Cortex-M4 with FPU, 6 breakpoints, 4 watchpoints") != std::string::npos);
+    CHECK_EQ(dll_AG_Init(AG_GETFEATURE | AG_F_MEMACCR, nullptr), 1);
+    CHECK(registers != nullptr && registers->nRitems > 100);  // With the FPU registers
+    CHECK_EQ(cur_pc, kFlash);  // Reset and halted
+
+    // Registers
+    CHECK_EQ(Reg(mPC), kFlash);
+    CHECK_EQ(Reg(13), kRam + 0x10000);
+    GVAL v;
+    memset(&v, 0, sizeof(v));
+    v.u32 = 0x11223344;
+    CHECK_EQ(dll_AG_RegAcc(AG_WRITE, 0, &v), 0);
+    CHECK_EQ(Reg(0), 0x11223344u);
+    v.u32 = 0x40490FDB;  // 3.14159f in S7
+    CHECK_EQ(dll_AG_RegAcc(AG_WRITE, 0x97, &v), 0);
+    CHECK_EQ(Reg(0x97), 0x40490FDBu);
+    RgARMCM core;
+    CHECK_EQ(dll_AG_AllReg(AG_READ, &core), 0);
+    CHECK_EQ(core.Rn[15], kFlash);
+    CHECK_EQ(core.xPSR, 0x01000000u);
+    RgARMFPU fpu;
+    CHECK_EQ(dll_AG_AllReg(AG_READFPU, &fpu), 0);
+    CHECK_EQ(fpu.Sn[7], 0x40490FDBu);
+
+    // Register window
+    if (registers != nullptr) {
+        registers->RegGet(nullptr, UPR_NORMAL);
+        bool found = false;
+        for (int i = 0; i < registers->nRitems; i++) {
+            RITEM* item = &registers->RegArr[i];
+            if (item->nItem == 15) {
+                registers->RegGet(item, 0);
+                CHECK(strcmp(item->szVal, "0x08000000") == 0);
+                found = true;
+            }
+            if (item->nItem == 0x77) {  // S7 as float
+                registers->RegGet(item, 0);
+                CHECK(strncmp(item->szVal, "3.14159", 7) == 0);
+            }
+        }
+        CHECK(found);
+    }
+
+    // Memory
+    UC8 data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    UC8 back[8] = {};
+    GADR a;
+    memset(&a, 0, sizeof(a));
+    a.Adr = kRam + 0x400;
+    CHECK_EQ(dll_AG_MemAcc(AG_WRITE, data, &a, 8), 0);
+    CHECK_EQ(dll_AG_MemAcc(AG_READ, back, &a, 8), 0);
+    CHECK(memcmp(data, back, 8) == 0);
+    a.Adr = 0x30000000;
+    CHECK_EQ(dll_AG_MemAcc(AG_READ, back, &a, 8), AG_RDFAILED);
+    CHECK_EQ(a.ErrAdr, 0x30000000u);
+
+    // Breakpoint
+    AG_BP bp1 = MakeBreakpoint(AG_ABREAK, kFlash + 0x40, 1);
+    bp_head = &bp1;
+    Link(&bp1);
+    CHECK(Go(AG_GOFORBRK));
+    CHECK_EQ(cur_pc, kFlash + 0x40);
+    CHECK_EQ(ioc.hitbp.nAcc, HIT_EXEC);
+    CHECK_EQ(ioc.hitbp.nBpNum, 1);
+
+    // Step off it
+    CHECK(Go(AG_NSTEP, 1));
+    CHECK_EQ(cur_pc, kFlash + 0x42);
+    // Around the program loop back to it
+    CHECK(Go(AG_GOFORBRK));
+    CHECK_EQ(cur_pc, kFlash + 0x40);
+    // Starting on the breakpoint: runs off it and around again
+    U32 counter = ReadWord(kCounter);
+    CHECK(Go(AG_GOFORBRK));
+    CHECK_EQ(cur_pc, kFlash + 0x40);
+    CHECK(ReadWord(kCounter) > counter);
+
+    // Count: stops at the third hit
+    bp1.rcount = 3;
+    counter = ReadWord(kCounter);
+    CHECK(Go(AG_GOFORBRK));
+    CHECK_EQ(cur_pc, kFlash + 0x40);
+    CHECK_EQ(bp1.rcount, 1);
+    CHECK(ReadWord(kCounter) >= counter + 3 * 8);  // 3 loops of 128 instructions, a count every 16
+
+    // Run to an address
+    CHECK(Go(AG_GOTILADR, 0, kFlash + 0x60));
+    CHECK_EQ(cur_pc, kFlash + 0x60);
+
+    // Write watchpoint on the counter
+    bp1.enabled = 0;
+    AG_BP bp2 = MakeBreakpoint(AG_WBREAK, kCounter, 2);
+    bp2.tsize = 4;
+    bp2.many = 1;
+    bp2.acc = 2;
+    bp1.next = &bp2;
+    Link(&bp2);
+    counter = ReadWord(kCounter);
+    CHECK(Go(AG_GOFORBRK));
+    CHECK_EQ(ioc.hitbp.nAcc, HIT_WRITE);
+    CHECK_EQ(ioc.hitbp.nBpNum, 2);
+    CHECK_EQ(ReadWord(kCounter), counter + 1);
+    bp_head = nullptr;
+
+    // Running: live memory, no registers, Stop button
+    notify_calls = 0;
+    U32 first = 0;
+    U32 second = 0;
+    U32 reg_error = 0;
+    CHECK(Go(AG_GOFORBRK, 0, 0, [&] {
+        PumpFor(300);
+        first = ReadWord(kCounter);
+        PumpFor(800);
+        second = ReadWord(kCounter);
+        GVAL r;
+        reg_error = dll_AG_RegAcc(AG_READ, 0, &r);
+        dll_AG_GoStep(AG_STOPRUN, 0, nullptr);
+    }));
+    CHECK(second > first);
+    CHECK_EQ(reg_error, AG_NOACCESS);
+    CHECK_EQ(ioc.hitbp.nAcc, HIT_ESC);
+    CHECK(notify_calls >= 1);  // Periodic window updates
+
+    // A breakpoint set while running
+    bp1 = MakeBreakpoint(AG_ABREAK, kFlash + 0x40, 1);
+    CHECK(Go(AG_GOFORBRK, 0, 0, [&] {
+        PumpFor(300);
+        bp_head = &bp1;
+        Link(&bp1);
+    }));
+    CHECK_EQ(cur_pc, kFlash + 0x40);
+    CHECK_EQ(ioc.hitbp.nBpNum, 1);
+
+    // More breakpoints than the core has
+    AG_BP many[7];
+    for (int i = 0; i < 7; i++) {
+        many[i] = MakeBreakpoint(AG_ABREAK, kFlash + 0x80 + i * 2, 10 + i);
+        many[i].next = i < 6 ? &many[i + 1] : nullptr;
+    }
+    bp_head = many;
+    message_box.clear();
+    CHECK(Go(AG_GOFORBRK));
+    CHECK(message_box.find("all 6 hardware breakpoints are in use") != std::string::npos);
+    bp_head = nullptr;
+
+    // Conditional breakpoints are refused
+    AG_BP cond = MakeBreakpoint(AG_CBREAK, 0, 20);
+    GADR ca;
+    memset(&ca, 0, sizeof(ca));
+    CHECK(dll_AG_BreakFunc(AG_BF_ACCEPT, 0, &ca, &cond) == reinterpret_cast<AG_BP*>(static_cast<uintptr_t>(0xFFFFFFFF)));
+
+    // BKPT instruction: stops there, the next Go steps over it
+    a.Adr = kFlash + 0x80;
+    UC8 bkpt[2] = {0x00, 0xBE};
+    CHECK_EQ(dll_AG_MemAcc(AG_WRITE, bkpt, &a, 2), 0);
+    CHECK(Go(AG_GOFORBRK));
+    CHECK_EQ(cur_pc, kFlash + 0x80);
+    counter = ReadWord(kCounter);
+    CHECK(Go(AG_GOFORBRK));  // Around the loop: hits it again
+    CHECK_EQ(cur_pc, kFlash + 0x80);
+    CHECK(ReadWord(kCounter) > counter);
+    UC8 erased[2] = {0xFF, 0xFF};
+    dll_AG_MemAcc(AG_WRITE, erased, &a, 2);
+
+    // Reset
+    dll_AG_Init(AG_EXECITEM | AG_RESET, nullptr);
+    CHECK_EQ(cur_pc, kFlash);
+
+    // Loading the application for debugging: flash parts are left alone
+    ioc.Loading = 1;
+    UC8 code[16];
+    memset(code, 0x42, sizeof(code));
+    a.Adr = kFlash + 0x1000;
+    CHECK_EQ(dll_AG_MemAcc(AG_WROPC, code, &a, sizeof(code)), 0);
+    a.Adr = kRam + 0x800;
+    CHECK_EQ(dll_AG_MemAcc(AG_WROPC, code, &a, sizeof(code)), 0);
+    ioc.Loading = 0;
+    CHECK_EQ(ReadWord(kFlash + 0x1000), 0xFFFFFFFFu);
+    CHECK_EQ(ReadWord(kRam + 0x800), 0x42424242u);
+
+    // End: settings go back to the project
+    memset(dbg.TargArgs, 0, sizeof(dbg.TargArgs));
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+    CHECK(strstr(dbg.TargArgs, "-H127.0.0.1") != nullptr);
+    CHECK(!terminated);
+    CHECK(message_box.empty() || message_box.find("hardware breakpoints") != std::string::npos);
+}
+
+void TestFlashLoad(const std::string& target) {
+    printf("flash download\n");
+    flash_blocks.clear();
+    Block b1{kFlash, std::vector<UC8>(5000)};
+    for (size_t i = 0; i < b1.data.size(); i++) {
+        b1.data[i] = static_cast<UC8>(i * 13);
+    }
+    Block b2{kFlash + 5000, std::vector<UC8>(100, 0x5A)};  // Continues the first
+    Block b3{kFlash + 0x8000, std::vector<UC8>(64, 0x33)};
+    flash_blocks = {b1, b2, b3};
+
+    Connect(("-H127.0.0.1 -P" + target + " -FE0 -FP1 -FV1 -FR1").c_str(), true);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    CHECK_EQ(dll_AG_Init(AG_INITITEM | AG_INITFLASHLOAD, nullptr), 0);
+    progress_calls = 0;
+    CHECK_EQ(dll_AG_Init(AG_INITITEM | AG_STARTFLASHLOAD, nullptr), 0);
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+    printf("%s", output.c_str());
+    CHECK(output.find("Programming Done.") != std::string::npos);
+    CHECK(output.find("Verify OK.") != std::string::npos);
+    CHECK(output.find("Application running ...") != std::string::npos);
+    CHECK(output.find("Flash Load finished at") != std::string::npos);
+    CHECK(progress_calls > 4);
+    CHECK(!terminated);
+}
+
+// Settings dialog: opened through DllUv3Cap, filled in and confirmed by a
+// helper thread, as a user would
+DWORD WINAPI DialogUser(LPVOID) {
+    for (int i = 0; i < 100; i++) {
+        HWND dialog = FindWindowA(nullptr, "ESP32 GDB Server (Wi-Fi)");
+        char host[64] = {};
+        if (dialog != nullptr) {
+            GetDlgItemTextA(dialog, 1001, host, sizeof(host));
+        }
+        if (strcmp(host, "1.2.3.4") == 0) {  // Initialized from the settings
+            SetDlgItemTextA(dialog, 1001, "gdb-abc123.local");  // IDC_HOST
+            SetDlgItemTextA(dialog, 1002, "3344");              // IDC_PORT
+            SendDlgItemMessageA(dialog, 1013, BM_SETCHECK, BST_UNCHECKED, 0);  // IDC_RESET_RUN
+            SendMessageA(dialog, WM_COMMAND, IDOK, 0);
+            return 1;
+        }
+        Sleep(50);
+    }
+    return 0;
+}
+
+void TestSettingsDialog() {
+    printf("settings dialog\n");
+    char value[1024] = "-H1.2.3.4 -P3333 -FR1";
+    QDLL q;
+    memset(&q, 0, sizeof(q));
+    q.value = value;
+    q.ValSize = sizeof(value);
+    HANDLE user = CreateThread(nullptr, 0, DialogUser, nullptr, 0, nullptr);
+    CHECK_EQ(dll_DllUv3Cap(1, &q), 1);
+    DWORD found = 0;
+    WaitForSingleObject(user, 10000);
+    GetExitCodeThread(user, &found);
+    CloseHandle(user);
+    CHECK_EQ(found, 1);
+    printf("  %s\n", value);
+    CHECK(strstr(value, "-Hgdb-abc123.local") != nullptr);
+    CHECK(strstr(value, "-P3344") != nullptr);
+    CHECK(strstr(value, "-FR0") != nullptr);
+}
+
+// Scan: opens without an address, so it scans by itself (GDBESP32_MDNS points
+// it at the fake responder); a debugger is picked from the list
+DWORD WINAPI ScanUser(LPVOID) {
+    for (int i = 0; i < 200; i++) {
+        HWND dialog = FindWindowA(nullptr, "ESP32 GDB Server (Wi-Fi)");
+        HWND combo = dialog != nullptr ? GetDlgItem(dialog, 1001) : nullptr;
+        if (combo != nullptr && SendMessageA(combo, CB_GETCOUNT, 0, 0) == 3) {
+            char item[128] = {};
+            SendMessageA(combo, CB_GETLBTEXT, 2, reinterpret_cast<LPARAM>(item));
+            printf("  item 2: %s\n", item);
+            // As a user: down to the third entry in the open list, close it. The
+            // combo box itself notifies and puts the item into the field.
+            COMBOBOXINFO info;
+            info.cbSize = sizeof(info);
+            GetComboBoxInfo(combo, &info);
+            for (int key = 0; key < 3; key++) {
+                PostMessageA(info.hwndItem, WM_KEYDOWN, VK_DOWN, 0);
+                Sleep(50);
+            }
+            SendMessageA(combo, CB_SHOWDROPDOWN, FALSE, 0);  // (Enter would also press OK)
+            Sleep(300);
+            char host[128] = {};
+            GetDlgItemTextA(dialog, 1001, host, sizeof(host));
+            printf("  field: %s\n", host);
+            char port[16] = {};
+            GetDlgItemTextA(dialog, 1002, port, sizeof(port));
+            printf("  port: %s\n", port);
+            SendMessageA(dialog, WM_COMMAND, IDOK, 0);
+            // The field holds exactly the address (no IP, no spaces), the port follows
+            return strcmp(item, "gdb-bbbb02.local") == 0 && strcmp(host, "gdb-bbbb02.local") == 0 &&
+                           strcmp(port, "4444") == 0
+                       ? 1
+                       : 2;
+        }
+        Sleep(50);
+    }
+    return 0;
+}
+
+void TestScan() {
+    if (getenv("GDBESP32_MDNS") == nullptr) {
+        printf("scan: skipped (GDBESP32_MDNS not set)\n");
+        return;
+    }
+    printf("scan\n");
+    char value[1024] = "-P3333";
+    QDLL q;
+    memset(&q, 0, sizeof(q));
+    q.value = value;
+    q.ValSize = sizeof(value);
+    HANDLE user = CreateThread(nullptr, 0, ScanUser, nullptr, 0, nullptr);
+    CHECK_EQ(dll_DllUv3Cap(1, &q), 1);
+    DWORD result = 0;
+    WaitForSingleObject(user, 15000);
+    GetExitCodeThread(user, &result);
+    CloseHandle(user);
+    CHECK_EQ(result, 1);
+    printf("  %s\n", value);
+    CHECK(strstr(value, "-Hgdb-bbbb02.local") != nullptr);
+    CHECK(strstr(value, "-P4444") != nullptr);
+}
+
+void TestNoAddress() {
+    printf("no address\n");
+    Connect("-P3333", false);
+    CHECK(dll_AG_Init(AG_INITFEATURES, nullptr) != 0);
+    CHECK(message_box.find("address of the ESP32 debugger is not set") != std::string::npos);
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+}
+
+void TestLostConnection(const std::string& target) {
+    printf("lost connection\n");
+    Connect(("-H127.0.0.1 -P" + target + " -R1").c_str(), false);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    U32 error = 0;
+    ReadWord(kDrop, &error);  // The fake server drops the connections
+    CHECK(error != 0);
+    PumpFor(100);
+    CHECK(message_box.find("connection to the debugger was lost") != std::string::npos);
+    CHECK(terminated);  // µVision is asked to end the session
+    CHECK_EQ(ReadWord(kRam, &error), 0u);
+    CHECK_EQ(error, AG_NOACCESS);
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        printf("usage: uv_host <GdbEsp32.dll> <port>\n");
+        return 2;
+    }
+    HMODULE dll = LoadLibraryA(argv[1]);
+    if (dll == nullptr) {
+        printf("cannot load %s (%lu)\n", argv[1], GetLastError());
+        return 2;
+    }
+#define LOAD(name) dll_##name = reinterpret_cast<decltype(dll_##name)>(reinterpret_cast<void*>(GetProcAddress(dll, #name)))
+    LOAD(EnumUvARM7);
+    LOAD(DllUv3Cap);
+    LOAD(AG_Init);
+    LOAD(AG_MemAcc);
+    LOAD(AG_AllReg);
+    LOAD(AG_RegAcc);
+    LOAD(AG_BreakFunc);
+    LOAD(AG_GoStep);
+    if (!dll_EnumUvARM7 || !dll_DllUv3Cap || !dll_AG_Init || !dll_AG_MemAcc || !dll_AG_AllReg || !dll_AG_RegAcc || !dll_AG_BreakFunc ||
+        !dll_AG_GoStep) {
+        printf("missing exports\n");
+        return 2;
+    }
+    CHECK_EQ(dll_DllUv3Cap(2, nullptr), 7);
+    CHECK_EQ(dll_DllUv3Cap(100, nullptr), 1);
+
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = WindowProc;
+    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.lpszClassName = "UvHost";
+    RegisterClassA(&wc);
+    window = CreateWindowA("UvHost", "uv_host", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    uv_message = RegisterWindowMessageA("UV2_MESSAGE");
+
+    std::string port = argv[2];
+    TestDebugSession(port);
+    TestFlashLoad(port);
+    TestNoAddress();
+    TestSettingsDialog();
+    TestScan();
+    TestLostConnection(port);
+
+    printf("%d checks, %d failed\n", checks, failures);
+    fflush(stdout);
+    return failures == 0 ? 0 : 1;
+}
