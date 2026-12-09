@@ -3,6 +3,7 @@
 
 #include "debug_session.h"
 #include "driver_config.h"
+#include "i18n.h"
 #include "mdns.h"
 
 #include <chrono>
@@ -58,6 +59,25 @@ void TestConfig() {
     CHECK(d.reset_after_connect && !d.erase_all && d.program && d.verify && d.reset_run);
     CHECK(DriverConfig::Parse(nullptr).host.empty());
     CHECK_EQ(DriverConfig::Parse("-P99999").port, 3333);
+}
+
+// Every language has every text, English is the default
+void TestTexts() {
+    CHECK(i18n::LanguageCount() >= 2);
+    CHECK(strcmp(i18n::LanguageCode(0), "en") == 0);
+    CHECK_EQ(i18n::FindLanguage("zh"), 1u);
+    CHECK_EQ(i18n::FindLanguage("xx"), 0u);
+    for (size_t language = 0; language < i18n::LanguageCount(); language++) {
+        for (int text = 0; text < i18n::kTextCount; text++) {
+            if (!i18n::Translated(language, static_cast<i18n::Text>(text))) {
+                fprintf(stderr, "language %s: text %d missing\n", i18n::LanguageCode(language), text);
+                CHECK(false);
+            }
+        }
+    }
+    CHECK(i18n::Format(0, i18n::kCannotConnect, {"h:1", "{1} refused"}) == "Cannot connect to h:1: {1} refused");
+    CHECK(i18n::Format(1, i18n::kFoundMany, {"3"}) == "找到 3 个调试器（在地址列表中选择）：");
+    CHECK(i18n::Format(0, i18n::kMonitorInfoFailed, {""}) == "Connected, but \"monitor info\" failed.");
 }
 
 void TestParsers() {
@@ -285,6 +305,13 @@ void TestNoTarget(int port) {
     std::string error;
     CHECK(!s.Open(options, &error));
     CHECK(error.find("cannot reach the target") != std::string::npos);
+
+    // The driver's language: the errors follow it
+    i18n::SetCurrent(i18n::FindLanguage("zh"));
+    DebugSession again;
+    CHECK(!again.Open(options, &error));
+    CHECK(error == "调试器连接不到目标（请检查接线和目标供电）");
+    i18n::SetCurrent(0);
 }
 
 void TestNoServer() {
@@ -348,6 +375,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     TestConfig();
+    TestTexts();
     TestParsers();
     TestSession(atoi(argv[1]));
     if (argc > 2) {

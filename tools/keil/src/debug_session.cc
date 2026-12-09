@@ -1,4 +1,5 @@
 #include "debug_session.h"
+#include "i18n.h"
 
 #include <algorithm>
 #include <array>
@@ -92,7 +93,7 @@ bool DebugSession::Open(const Options& options, std::string* error) {
     std::string reply;
     // The first packet makes this the controlling connection: the core halts
     if (!control_.Handshake(false, &features) || !control_.Command("?", &reply)) {
-        *error = "no answer from the GDB server at " + options.host;
+        *error = i18n::Format(i18n::kErrNoAnswer, {options.host});
         control_.Close();
         return false;
     }
@@ -110,7 +111,7 @@ bool DebugSession::Open(const Options& options, std::string* error) {
         ParseInfo(info, &core_);
     }
     if (info.find("Target not connected") != std::string::npos) {
-        *error = "the debugger cannot reach the target (check the wiring and the target's power)";
+        *error = i18n::Get(i18n::kErrNoTarget);
         control_.Close();
         return false;
     }
@@ -159,7 +160,7 @@ bool DebugSession::IsOpen() const {
 
 bool DebugSession::ControlCommand(const std::string& packet, std::string* reply, int timeout_ms) {
     if (!control_.Command(packet, reply, timeout_ms)) {
-        Fail(control_.IsOpen() ? "no reply to " + packet.substr(0, 16) : "connection to the debugger lost");
+        Fail(control_.IsOpen() ? i18n::Format(i18n::kErrNoReply, {packet.substr(0, 16)}) : i18n::Get(i18n::kErrConnectionLost));
         return false;
     }
     return true;
@@ -219,7 +220,7 @@ bool DebugSession::ReadRegistersLocked() {
     for (int i = 0; i < 23; i++, pos += 8) {
         uint64_t value;
         if (!ParseRegister(reply, pos, 4, &value)) {
-            Fail("bad register reply");
+            Fail(i18n::Get(i18n::kErrBadRegisterReply));
             return false;
         }
         regs.r[i] = static_cast<uint32_t>(value);
@@ -279,7 +280,7 @@ bool DebugSession::ReadDirect(GdbClient& client, uint32_t address, uint8_t* data
         std::string raw;
         if (!client.Command("m" + Hex32(address) + "," + Hex32(n), &reply)) {
             if (error_address) *error_address = address;
-            if (&client == &control_) Fail("connection to the debugger lost");
+            if (&client == &control_) Fail(i18n::Get(i18n::kErrConnectionLost));
             return false;
         }
         // Errors ("E01") have an odd length and fail to decode
@@ -306,7 +307,7 @@ bool DebugSession::WriteDirect(GdbClient& client, uint32_t address, const uint8_
         std::string packet = "M" + Hex32(address) + "," + Hex32(n) + ":" + GdbClient::HexEncode(data, n);
         if (!client.Command(packet, &reply) || reply != "OK") {
             if (error_address) *error_address = address;
-            if (!client.IsOpen() && &client == &control_) Fail("connection to the debugger lost");
+            if (!client.IsOpen() && &client == &control_) Fail(i18n::Get(i18n::kErrConnectionLost));
             return false;
         }
         address += n;
@@ -425,7 +426,7 @@ bool DebugSession::Step(StopInfo* stop) {
         return false;
     }
     if (!ParseStopReply(reply, stop)) {
-        Fail("step failed");
+        Fail(i18n::Get(i18n::kErrStepFailed));
         return false;
     }
     return true;
@@ -438,7 +439,7 @@ bool DebugSession::Resume() {
     }
     InvalidateCaches();
     if (!control_.SendPacket("vCont;c")) {
-        Fail("connection to the debugger lost");
+        Fail(i18n::Get(i18n::kErrConnectionLost));
         return false;
     }
     running_ = true;
@@ -456,7 +457,7 @@ DebugSession::Wait DebugSession::WaitForStop(int timeout_ms, StopInfo* stop) {
         case GdbClient::Result::kError: {
             std::lock_guard<std::mutex> lock(control_mutex_);
             running_ = false;
-            Fail("connection to the debugger lost");
+            Fail(i18n::Get(i18n::kErrConnectionLost));
             return Wait::kError;
         }
         case GdbClient::Result::kPacket:
@@ -488,7 +489,7 @@ bool DebugSession::Reset(bool halt) {
               output.find("Target reset") != std::string::npos;
     InvalidateCaches();
     if (!ok) {
-        last_error_ = output.empty() ? "reset failed" : output;
+        last_error_ = output.empty() ? std::string(i18n::Get(i18n::kErrResetFailed)) : output;
     }
     return ok;
 }
@@ -520,7 +521,7 @@ bool DebugSession::SetBreakpoints(const std::set<Breakpoint>& wanted, Breakpoint
         }
         if (reply != "OK") {
             if (failed) *failed = bp;
-            last_error_ = "no free breakpoint unit";
+            last_error_ = i18n::Get(i18n::kErrNoFreeBreakpoint);
             return false;
         }
         installed_.insert(bp);
@@ -632,11 +633,11 @@ uint32_t DebugSession::Crc32(uint32_t crc, const uint8_t* data, size_t length) {
 bool DebugSession::ProgramFlash(const Image& image, bool erase_all, const Progress& progress, std::string* error) {
     std::lock_guard<std::mutex> lock(control_mutex_);
     if (running_) {
-        *error = "the target is running";
+        *error = i18n::Get(i18n::kErrTargetRunning);
         return false;
     }
     if (flash_regions_.empty()) {
-        *error = "the debugger has no flash driver for this chip: upload its FLM on the debugger's admin page";
+        *error = i18n::Get(i18n::kErrNoFlashDriver);
         return false;
     }
     InvalidateCaches();
@@ -686,7 +687,7 @@ bool DebugSession::ProgramFlash(const Image& image, bool erase_all, const Progre
         erase.swap(merged);
     }
     if (total == 0 && !erase_all) {
-        *error = "nothing in the image lies in the flash";
+        *error = i18n::Get(i18n::kErrNothingInFlash);
         return false;
     }
 
@@ -694,7 +695,7 @@ bool DebugSession::ProgramFlash(const Image& image, bool erase_all, const Progre
     for (const auto& [start, end] : erase) {
         if (!ControlCommand("vFlashErase:" + Hex32(start) + "," + Hex32(end - start), &reply, kFlashTimeoutMs) ||
             reply != "OK") {
-            *error = "erasing 0x" + Hex32(start) + " failed";
+            *error = i18n::Format(i18n::kErrEraseFailed, {"0x" + Hex32(start)});
             return false;
         }
     }
@@ -719,7 +720,7 @@ bool DebugSession::ProgramFlash(const Image& image, bool erase_all, const Progre
                 n++;
             }
             if (!ControlCommand(packet, &reply, kFlashTimeoutMs) || reply != "OK") {
-                *error = "programming 0x" + Hex32(at) + " failed";
+                *error = i18n::Format(i18n::kErrProgramFailed, {"0x" + Hex32(at)});
                 return false;
             }
             pos += n;
@@ -728,7 +729,7 @@ bool DebugSession::ProgramFlash(const Image& image, bool erase_all, const Progre
         }
     }
     if (!ControlCommand("vFlashDone", &reply, kFlashTimeoutMs) || reply != "OK") {
-        *error = "finishing the programming failed";
+        *error = i18n::Get(i18n::kErrFinishFailed);
         return false;
     }
     return true;
@@ -742,7 +743,7 @@ bool DebugSession::VerifyImage(const Image& image, const Progress& progress, boo
                                std::string* error) {
     std::lock_guard<std::mutex> lock(control_mutex_);
     if (running_) {
-        *error = "the target is running";
+        *error = i18n::Get(i18n::kErrTargetRunning);
         return false;
     }
     uint64_t total = 0;
@@ -758,7 +759,7 @@ bool DebugSession::VerifyImage(const Image& image, const Progress& progress, boo
             std::string reply;
             if (!ControlCommand("qCRC:" + Hex32(at) + "," + Hex32(n), &reply, kCrcTimeoutMs) || reply.empty() ||
                 reply[0] != 'C') {
-                *error = "reading 0x" + Hex32(at) + " back failed";
+                *error = i18n::Format(i18n::kErrReadBackFailed, {"0x" + Hex32(at)});
                 return false;
             }
             uint32_t crc = static_cast<uint32_t>(strtoul(reply.c_str() + 1, nullptr, 16));

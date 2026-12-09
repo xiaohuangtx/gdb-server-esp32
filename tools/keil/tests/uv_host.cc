@@ -507,6 +507,9 @@ void TestFlashLoad(const std::string& target) {
 
 // Settings dialog: opened through DllUv3Cap, filled in and confirmed by a
 // helper thread, as a user would
+bool language_default = false;
+bool language_switched = false;
+
 DWORD WINAPI DialogUser(LPVOID) {
     for (int i = 0; i < 100; i++) {
         HWND dialog = FindWindowA(nullptr, "ESP32 GDB Server (Wi-Fi)");
@@ -515,6 +518,15 @@ DWORD WINAPI DialogUser(LPVOID) {
             GetDlgItemTextA(dialog, 1001, host, sizeof(host));
         }
         if (strcmp(host, "1.2.3.4") == 0) {  // Initialized from the settings
+            // Language: English by default; Chinese relabels the dialog at once
+            wchar_t label[64] = {};
+            GetDlgItemTextW(dialog, 1006, label, 64);  // IDC_SCAN
+            language_default = wcscmp(label, L"Scan") == 0;
+            SendDlgItemMessageW(dialog, 1020, CB_SETCURSEL, 1, 0);  // IDC_LANGUAGE: 中文
+            SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(1020, CBN_SELCHANGE),
+                         reinterpret_cast<LPARAM>(GetDlgItem(dialog, 1020)));
+            GetDlgItemTextW(dialog, 1006, label, 64);
+            language_switched = wcscmp(label, L"\u626b\u63cf") == 0;  // 扫描
             SetDlgItemTextA(dialog, 1001, "gdb-abc123.local");  // IDC_HOST
             SetDlgItemTextA(dialog, 1002, "3344");              // IDC_PORT
             SendDlgItemMessageA(dialog, 1013, BM_SETCHECK, BST_UNCHECKED, 0);  // IDC_RESET_RUN
@@ -528,6 +540,7 @@ DWORD WINAPI DialogUser(LPVOID) {
 
 void TestSettingsDialog() {
     printf("settings dialog\n");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\GdbEsp32");  // Default language
     char value[1024] = "-H1.2.3.4 -P3333 -FR1";
     QDLL q;
     memset(&q, 0, sizeof(q));
@@ -544,6 +557,17 @@ void TestSettingsDialog() {
     CHECK(strstr(value, "-Hgdb-abc123.local") != nullptr);
     CHECK(strstr(value, "-P3344") != nullptr);
     CHECK(strstr(value, "-FR0") != nullptr);
+    CHECK(language_default);
+    CHECK(language_switched);
+    // The language is the user's, not the project's: kept in the registry
+    wchar_t language[16] = {};
+    DWORD size = sizeof(language);
+    CHECK_EQ(RegGetValueW(HKEY_CURRENT_USER, L"Software\\GdbEsp32", L"Language", RRF_RT_REG_SZ, nullptr, language,
+                          &size),
+             ERROR_SUCCESS);
+    CHECK(wcscmp(language, L"zh") == 0);
+    CHECK(strstr(value, "-L") == nullptr);
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\GdbEsp32");  // Back to English for the next run
 }
 
 // Scan: opens without an address, so it scans by itself (GDBESP32_MDNS points
@@ -616,6 +640,42 @@ void TestNoAddress() {
     dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
 }
 
+// The driver's messages in the language chosen in the settings, when µVision's
+// code page (ANSI) can show it; otherwise in English
+std::string Ansi(const wchar_t* text) {
+    BOOL lost = FALSE;
+    char out[512] = {};
+    WideCharToMultiByte(CP_ACP, 0, text, -1, out, sizeof(out), nullptr, GetACP() == CP_UTF8 ? nullptr : &lost);
+    return lost ? std::string() : std::string(out);
+}
+
+void TestLanguage(const std::string& target) {
+    std::string chinese = Ansi(L"\u5c1a\u672a\u8bbe\u7f6e ESP32 \u8c03\u8bd5\u5668\u7684\u5730\u5740");  // 尚未设置 ESP32 调试器的地址
+    printf("language (code page %u, Chinese %s)\n", GetACP(), chinese.empty() ? "not shown: English" : "shown");
+    HKEY key;
+    RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\GdbEsp32", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);
+    RegSetValueExW(key, L"Language", 0, REG_SZ, reinterpret_cast<const BYTE*>(L"zh"), 3 * sizeof(wchar_t));
+    RegCloseKey(key);
+
+    Connect("-P3333", false);
+    CHECK(dll_AG_Init(AG_INITFEATURES, nullptr) != 0);
+    if (chinese.empty()) {
+        CHECK(message_box.find("address of the ESP32 debugger is not set") != std::string::npos);
+    } else {
+        CHECK(message_box.find(chinese) != std::string::npos);
+    }
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+
+    Connect(("-H127.0.0.1 -P" + target + " -R1").c_str(), false);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    printf("%s", output.c_str());
+    std::string breakpoints = Ansi(L"6 \u4e2a\u65ad\u70b9");  // 6 个断点
+    CHECK(output.find(chinese.empty() ? "6 breakpoints" : breakpoints) != std::string::npos);
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\GdbEsp32");
+}
+
 void TestLostConnection(const std::string& target) {
     printf("lost connection\n");
     Connect(("-H127.0.0.1 -P" + target + " -R1").c_str(), false);
@@ -675,6 +735,7 @@ int main(int argc, char** argv) {
     TestNoAddress();
     TestSettingsDialog();
     TestScan();
+    TestLanguage(port);
     TestLostConnection(port);
 
     printf("%d checks, %d failed\n", checks, failures);

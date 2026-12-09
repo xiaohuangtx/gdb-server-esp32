@@ -1,4 +1,5 @@
 #include "tcp_socket.h"
+#include "i18n.h"
 #include "mdns.h"
 
 #include <cerrno>
@@ -151,11 +152,11 @@ bool TcpSocket::Connect(const std::string& host, int port, int timeout_ms, std::
     struct addrinfo* list = nullptr;
     std::string service = std::to_string(port);
     if (Resolve(host, service, &hints, &list) != 0) {
-        *error = "cannot resolve " + host;
+        *error = i18n::Format(i18n::kErrCannotResolve, {host});
         return false;
     }
 
-    *error = "cannot connect to " + host + ":" + service;
+    *error = i18n::Format(i18n::kErrCannotConnect, {host + ":" + service});
     for (struct addrinfo* ai = list; ai != nullptr; ai = ai->ai_next) {
         SocketHandle fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd == kInvalid) {

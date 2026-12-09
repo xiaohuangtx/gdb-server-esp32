@@ -49,6 +49,10 @@ Keil MDK 的调试驱动（AGDI DLL），直接连接调试器的 GDB server（T
      还没设置地址时，打开对话框就会自动扫描。也可以直接填 `gdb-xxxxxx.local` 或 IP，**Port** 一般是 3333；
    - **Test** 会显示调试器和目标的状态，不会让目标停下；
    - **Reset and halt the target when the debug session starts**：开始调试时是否先复位。
+   - 左下角 **Language** 切换语言（默认 English，可选中文），对设置对话框和驱动的提示（弹窗、
+     Build Output、进度条）都生效。语言是每个用户自己的偏好，保存在注册表 `HKCU\Software\GdbEsp32`，
+     不写进工程。µVision 的弹窗和输出窗口只能显示系统代码页（ANSI）里的字符，所以中文提示需要
+     Windows 的"非 Unicode 程序的语言"是中文；否则提示仍用英文（设置对话框不受影响）。
 2. **Options for Target → Utilities**：勾选 **Use Debug Driver**，点 **Settings** 设置下载选项（擦除、编程、校验、复位运行）。
    Flash Download 页的 Programming Algorithm 列表不起作用：编程用的是调试器管理页上传的 FLM。
 3. 之后照常用 **Load**（F8）下载、**Start Debug Session**（Ctrl+F5）调试。
@@ -92,6 +96,7 @@ python3 tests/run_tests.py
 | `src/agdi.cc` | µVision 调用的 AG_xxx 接口：连接、内存、寄存器、断点、运行控制、Flash 下载 |
 | `src/register_view.cc` | 寄存器窗口的布局和显示 |
 | `src/setup_dialog.cc`、`src/driver.rc` | Settings 对话框 |
+| `src/i18n.cc`、`src/i18n_win.cc` | 多语言词库（加语言见 `i18n.cc` 开头的说明）；保存的语言选择和代码页转换 |
 | `src/debug_session.cc` | 与 GDB server 的调试会话（控制连接 + watch 连接） |
 | `src/gdb_client.cc`、`src/tcp_socket.cc` | GDB 远程协议和 TCP |
 | `src/mdns.cc` | mDNS：扫描调试器、解析 `.local` 名字 |

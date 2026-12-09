@@ -13,5 +13,15 @@
 #define IDC_PROGRAM 1011
 #define IDC_VERIFY 1012
 #define IDC_RESET_RUN 1013
+#define IDC_LANGUAGE 1020
+
+// Labels, only to be translated
+#define IDC_DEBUGGER_GROUP 1030
+#define IDC_ADDRESS_LABEL 1031
+#define IDC_PORT_LABEL 1032
+#define IDC_SCAN_HINT 1033
+#define IDC_FLASH_GROUP 1034
+#define IDC_FLASH_NOTE 1035
+#define IDC_LANGUAGE_LABEL 1036
 
 #endif // RESOURCE_H

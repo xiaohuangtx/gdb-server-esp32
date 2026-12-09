@@ -26,7 +26,7 @@ from fake_mdns import FakeMdns  # noqa: E402
 import test_install  # noqa: E402
 
 SOURCES = ["tests/session_test.cc", "src/debug_session.cc", "src/gdb_client.cc", "src/tcp_socket.cc",
-           "src/mdns.cc", "src/driver_config.cc"]
+           "src/mdns.cc", "src/driver_config.cc", "src/i18n.cc"]
 WHISKY_WINE = os.path.expanduser(
     "~/Library/Application Support/com.isaacmarovitz.Whisky/Libraries/Wine/bin/wine64")
 # Arch: MinGW prefix

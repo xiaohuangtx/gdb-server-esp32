@@ -8,24 +8,26 @@ STYLE DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMEN
 CAPTION "ESP32 GDB Server (Wi-Fi)"
 FONT 9, "Segoe UI"
 BEGIN
-    GROUPBOX        "Debugger", -1, 7, 5, 276, 128
-    LTEXT           "Address:", -1, 15, 20, 32, 8
+    GROUPBOX        "Debugger", IDC_DEBUGGER_GROUP, 7, 5, 276, 128
+    LTEXT           "Address:", IDC_ADDRESS_LABEL, 15, 20, 32, 8
     COMBOBOX        IDC_HOST, 50, 18, 150, 120, CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
     PUSHBUTTON      "Scan", IDC_SCAN, 204, 17, 34, 14
     PUSHBUTTON      "Test", IDC_TEST, 243, 17, 34, 14
-    LTEXT           "Port:", -1, 15, 37, 32, 8
+    LTEXT           "Port:", IDC_PORT_LABEL, 15, 37, 32, 8
     EDITTEXT        IDC_PORT, 50, 35, 30, 13, ES_NUMBER
-    LTEXT           "Scan lists the debuggers on this network", -1, 88, 37, 190, 8
+    LTEXT           "Scan lists the debuggers on this network", IDC_SCAN_HINT, 88, 37, 190, 8
     EDITTEXT        IDC_INFO, 15, 52, 262, 59, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL
     AUTOCHECKBOX    "Reset and halt the target when the debug session starts", IDC_RESET, 15, 116, 262, 10
 
-    GROUPBOX        "Flash download (Load)", -1, 7, 138, 276, 87
+    GROUPBOX        "Flash download (Load)", IDC_FLASH_GROUP, 7, 138, 276, 87
     AUTOCHECKBOX    "Erase the whole flash (otherwise only the sectors the image uses)", IDC_ERASE_ALL, 15, 151, 262, 10
     AUTOCHECKBOX    "Program", IDC_PROGRAM, 15, 165, 60, 10
     AUTOCHECKBOX    "Verify", IDC_VERIFY, 80, 165, 60, 10
     AUTOCHECKBOX    "Reset and run", IDC_RESET_RUN, 145, 165, 80, 10
-    LTEXT           "The debugger programs the flash with the flash algorithm (FLM) uploaded on its admin page. Sectors that already hold the data are skipped. The Programming Algorithm list of the Flash Download page is not used.", -1, 15, 181, 262, 38
+    LTEXT           "The debugger programs the flash with the flash algorithm (FLM) uploaded on its admin page. Sectors that already hold the data are skipped. The Programming Algorithm list of the Flash Download page is not used.", IDC_FLASH_NOTE, 15, 181, 262, 38
 
+    LTEXT           "Language:", IDC_LANGUAGE_LABEL, 7, 233, 36, 8
+    COMBOBOX        IDC_LANGUAGE, 45, 231, 70, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     DEFPUSHBUTTON   "OK", IDOK, 176, 231, 50, 14
     PUSHBUTTON      "Cancel", IDCANCEL, 233, 231, 50, 14
 END

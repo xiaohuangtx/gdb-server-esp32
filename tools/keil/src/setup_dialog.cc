@@ -1,5 +1,6 @@
 #include "setup_dialog.h"
 #include "gdb_client.h"
+#include "i18n.h"
 #include "mdns.h"
 #include "resource.h"
 
@@ -12,11 +13,28 @@ namespace {
 constexpr UINT kScanDone = WM_APP + 1;      // lParam: std::vector<mdns::Device>*
 constexpr int kScanMs = 2000;
 
+// The dialog shows the language chosen in it (saved for the user, see i18n),
+// whatever µVision's code page
 struct DialogState {
     DriverConfig* config;
     std::vector<mdns::Device> devices;  // Found by the last scan, as listed
     std::thread scan;
+    size_t language = 0;        // i18n language index
+    bool info_is_hint = false;  // The info box shows the hint, retranslated on a switch
 };
+
+const char* Tr(const DialogState* state, i18n::Text text) {
+    return i18n::Get(state->language, text);
+}
+
+std::wstring Wide(const std::string& text) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    if (n > 0) {
+        MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &out[0], n);
+    }
+    return out;
+}
 
 std::string DeviceName(const mdns::Device& device) {
     return device.host.empty() ? device.address : device.host;
@@ -33,6 +51,10 @@ std::string GetText(HWND dialog, int id) {
 }
 
 void SetInfo(HWND dialog, const std::string& text) {
+    auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (state != nullptr) {
+        state->info_is_hint = false;
+    }
     // The edit control wants CR LF
     std::string out;
     for (char c : text) {
@@ -42,35 +64,72 @@ void SetInfo(HWND dialog, const std::string& text) {
             out += c;
         }
     }
-    SetDlgItemTextA(dialog, IDC_INFO, out.c_str());
+    SetDlgItemTextW(dialog, IDC_INFO, Wide(out).c_str());
+}
+
+void ShowHint(HWND dialog, DialogState* state) {
+    SetInfo(dialog, Tr(state, i18n::kTestHint));
+    state->info_is_hint = true;
+}
+
+// Labels of the dialog in the chosen language
+void ApplyLanguage(HWND dialog, DialogState* state) {
+    static const struct {
+        int control;
+        i18n::Text text;
+    } kLabels[] = {
+        {IDC_DEBUGGER_GROUP, i18n::kDebuggerGroup},
+        {IDC_ADDRESS_LABEL, i18n::kAddressLabel},
+        {IDC_SCAN, i18n::kScan},
+        {IDC_TEST, i18n::kTest},
+        {IDC_PORT_LABEL, i18n::kPortLabel},
+        {IDC_SCAN_HINT, i18n::kScanHint},
+        {IDC_RESET, i18n::kResetOnStart},
+        {IDC_FLASH_GROUP, i18n::kFlashGroup},
+        {IDC_ERASE_ALL, i18n::kEraseAll},
+        {IDC_PROGRAM, i18n::kProgram},
+        {IDC_VERIFY, i18n::kVerify},
+        {IDC_RESET_RUN, i18n::kResetRun},
+        {IDC_FLASH_NOTE, i18n::kFlashNote},
+        {IDC_LANGUAGE_LABEL, i18n::kLanguageLabel},
+        {IDOK, i18n::kOk},
+        {IDCANCEL, i18n::kCancel},
+    };
+    for (const auto& label : kLabels) {
+        SetDlgItemTextW(dialog, label.control, Wide(Tr(state, label.text)).c_str());
+    }
+    if (state->info_is_hint) {
+        ShowHint(dialog, state);
+    }
 }
 
 // Asks the debugger what it is connected to, on a watch connection: the
 // target is not halted (a debug session elsewhere is not disturbed)
-std::string TestConnection(const std::string& host, int port) {
+std::string TestConnection(const std::string& host, int port, size_t language) {
+    using i18n::Format;
     if (host.empty()) {
-        return "Enter the address of the debugger.";
+        return i18n::Get(language, i18n::kEnterAddress);
     }
+    std::string address = host + ":" + std::to_string(port);
     GdbClient client;
     std::string error;
     if (!client.Connect(host, port, 4000, &error)) {
-        return "Cannot connect to " + host + ":" + std::to_string(port) + ": " + error;
+        return Format(language, i18n::kCannotConnect, {address, error});
     }
     std::string features;
     if (!client.Handshake(true, &features)) {
-        return "Connected, but " + host + " does not answer as a GDB server.";
+        return Format(language, i18n::kNotGdbServer, {host});
     }
     if (features.find("gdbs-watch+") == std::string::npos) {
-        return "Connected to a GDB server without the ESP32 debugger's extensions "
-               "(older firmware?): memory cannot be read while the target runs.";
+        return i18n::Get(language, i18n::kNoExtensions);
     }
     std::string output;
     client.SetOutputHandler([&output](const std::string& text) { output += text; });
     std::string reply;
     if (!client.Command("qRcmd," + GdbClient::HexEncode(std::string("info")), &reply) || reply != "OK") {
-        return "Connected, but \"monitor info\" failed" + (reply.empty() ? std::string() : " (" + reply + ")") + ".";
+        return Format(language, i18n::kMonitorInfoFailed, {reply.empty() ? std::string() : " (" + reply + ")"});
     }
-    return "Connected to " + host + ":" + std::to_string(port) + "\n\n" + output;
+    return Format(language, i18n::kConnected, {address}) + "\n\n" + output;
 }
 
 // Searches in the background; the result arrives as kScanDone
@@ -79,7 +138,7 @@ void StartScan(HWND dialog, DialogState* state) {
         return;
     }
     EnableWindow(GetDlgItem(dialog, IDC_SCAN), FALSE);
-    SetInfo(dialog, "Scanning the network for debuggers ...");
+    SetInfo(dialog, Tr(state, i18n::kScanning));
     state->scan = std::thread([dialog]() {
         auto* devices = new std::vector<mdns::Device>(mdns::Browse(mdns::kGdbService, kScanMs));
         if (!PostMessageA(dialog, kScanDone, 0, reinterpret_cast<LPARAM>(devices))) {
@@ -118,14 +177,13 @@ void ShowScanResult(HWND dialog, DialogState* state, std::vector<mdns::Device>* 
     }
     SetDlgItemTextA(dialog, IDC_HOST, text.c_str());
     if (state->devices.empty()) {
-        SetInfo(dialog, "No debugger answered.\n"
-                        "The PC and the debugger must be in the same network (multicast is not routed). "
-                        "Otherwise enter the debugger's IP address.");
+        SetInfo(dialog, Tr(state, i18n::kNoDebugger));
         return;
     }
-    SetInfo(dialog, "Found " + std::to_string(state->devices.size()) +
-                        (state->devices.size() == 1 ? " debugger" : " debuggers") +
-                        " (choose one in the Address list):\n" + info);
+    std::string heading = state->devices.size() == 1
+                            ? Tr(state, i18n::kFoundOne)
+                            : i18n::Format(state->language, i18n::kFoundMany, {std::to_string(state->devices.size())});
+    SetInfo(dialog, heading + "\n" + info);
     if (text.empty() && state->devices.size() == 1) {
         SendMessageA(combo, CB_SETCURSEL, 0, 0);  // Puts its text into the field
         SetPort(dialog, state, 0);
@@ -140,7 +198,7 @@ void DrawDeviceItem(HWND dialog, const DRAWITEMSTRUCT* item) {
     if (item->itemID == static_cast<UINT>(-1)) {
         return;
     }
-    auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrA(dialog, DWLP_USER));
+    auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
     HDC dc = item->hDC;
     RECT rect = item->rcItem;
     bool selected = (item->itemState & ODS_SELECTED) != 0;
@@ -197,16 +255,30 @@ void Load(HWND dialog, const DriverConfig& config) {
     SendDlgItemMessageA(dialog, IDC_PORT, EM_LIMITTEXT, 5, 0);
 }
 
-bool Save(HWND dialog, DriverConfig* config) {
+void LoadLanguage(HWND dialog, DialogState* state) {
+    HWND combo = GetDlgItem(dialog, IDC_LANGUAGE);
+    for (size_t i = 0; i < i18n::LanguageCount(); i++) {
+        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(i18n::LanguageName(i)));
+    }
+    state->language = i18n::LoadSaved();
+    SendMessageW(combo, CB_SETCURSEL, state->language, 0);
+    ApplyLanguage(dialog, state);
+}
+
+void ShowError(HWND dialog, const char* text) {
+    MessageBoxW(dialog, Wide(text).c_str(), L"ESP32 GDB Server", MB_OK | MB_ICONHAND);
+}
+
+bool Save(HWND dialog, const DialogState* state, DriverConfig* config) {
     std::string host = GetText(dialog, IDC_HOST);
     if (host.find_first_of(" \t\"") != std::string::npos) {
-        MessageBoxA(dialog, "The address must not contain spaces or quotes.", "ESP32 GDB Server", MB_OK | MB_ICONHAND);
+        ShowError(dialog, Tr(state, i18n::kBadAddress));
         return false;
     }
     BOOL ok = FALSE;
     UINT port = GetDlgItemInt(dialog, IDC_PORT, &ok, FALSE);
     if (!ok || port == 0 || port > 65535) {
-        MessageBoxA(dialog, "The port must be between 1 and 65535.", "ESP32 GDB Server", MB_OK | MB_ICONHAND);
+        ShowError(dialog, Tr(state, i18n::kBadPort));
         return false;
     }
     config->host = host;
@@ -223,17 +295,17 @@ INT_PTR CALLBACK DialogProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
     switch (message) {
         case WM_INITDIALOG: {
             auto* state = reinterpret_cast<DialogState*>(lparam);
-            SetWindowLongPtrA(dialog, DWLP_USER, lparam);
+            SetWindowLongPtrW(dialog, DWLP_USER, lparam);
             Load(dialog, *state->config);
-            SetInfo(dialog, "Test: shows the debugger's state and the target it is connected to, "
-                            "without halting the target.");
+            LoadLanguage(dialog, state);
+            ShowHint(dialog, state);
             if (state->config->host.empty()) {
                 StartScan(dialog, state);
             }
             return TRUE;
         }
         case kScanDone: {
-            auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrA(dialog, DWLP_USER));
+            auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
             ShowScanResult(dialog, state, reinterpret_cast<std::vector<mdns::Device>*>(lparam));
             return TRUE;
         }
@@ -250,7 +322,7 @@ INT_PTR CALLBACK DialogProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
             }
             break;
         case WM_COMMAND: {
-            auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrA(dialog, DWLP_USER));
+            auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(dialog, DWLP_USER));
             switch (LOWORD(wparam)) {
                 case IDC_SCAN:
                     StartScan(dialog, state);
@@ -263,19 +335,31 @@ INT_PTR CALLBACK DialogProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
                         }
                     }
                     break;
+                case IDC_LANGUAGE:
+                    if (HIWORD(wparam) == CBN_SELCHANGE) {
+                        LRESULT index = SendDlgItemMessageW(dialog, IDC_LANGUAGE, CB_GETCURSEL, 0, 0);
+                        if (index != CB_ERR && static_cast<size_t>(index) != state->language) {
+                            state->language = static_cast<size_t>(index);
+                            i18n::Save(state->language);
+                            i18n::UseSaved();  // The driver's messages too
+                            ApplyLanguage(dialog, state);
+                        }
+                    }
+                    return TRUE;
                 case IDC_TEST: {
                     BOOL ok = FALSE;
                     UINT port = GetDlgItemInt(dialog, IDC_PORT, &ok, FALSE);
-                    SetInfo(dialog, "Connecting ...");
+                    SetInfo(dialog, Tr(state, i18n::kConnecting));
                     UpdateWindow(GetDlgItem(dialog, IDC_INFO));
                     HCURSOR cursor = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-                    std::string result = TestConnection(GetText(dialog, IDC_HOST), ok ? static_cast<int>(port) : 3333);
+                    std::string result = TestConnection(GetText(dialog, IDC_HOST), ok ? static_cast<int>(port) : 3333,
+                                                state->language);
                     SetCursor(cursor);
                     SetInfo(dialog, result);
                     return TRUE;
                 }
                 case IDOK:
-                    if (Save(dialog, state->config)) {
+                    if (Save(dialog, state, state->config)) {
                         EndDialog(dialog, IDOK);
                     }
                     return TRUE;
@@ -295,7 +379,8 @@ bool ShowSetupDialog(HINSTANCE instance, HWND parent, DriverConfig* config) {
     DriverConfig edited = *config;
     DialogState state;
     state.config = &edited;
-    INT_PTR result = DialogBoxParamA(instance, MAKEINTRESOURCEA(IDD_SETUP), parent, DialogProc,
+    // Unicode, for the Chinese labels on any system code page
+    INT_PTR result = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_SETUP), parent, DialogProc,
                                      reinterpret_cast<LPARAM>(&state));
     if (state.scan.joinable()) {
         state.scan.join();  // Closed while scanning: its result is dropped

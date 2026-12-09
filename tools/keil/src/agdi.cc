@@ -7,6 +7,7 @@
 // breakpoints and flash programming become GDB packets.
 
 #include "driver.h"
+#include "i18n.h"
 #include "register_view.h"
 #include "setup_dialog.h"
 
@@ -83,6 +84,21 @@ uint64_t cycles_total = 0;
 
 //--- Messages ---------------------------------------------------------------
 
+// Texts come from i18n (UTF-8); Flush and MessageBoxText hand them to µVision
+// in its code page
+
+// One line for the command / build window
+void PrintText(const std::string& line) {
+    std::lock_guard<std::mutex> lock(output_mutex);
+    pending_output += line + "\n";
+}
+
+std::string Hex(uint32_t value) {
+    char text[16];
+    snprintf(text, sizeof(text), "0x%08lX", static_cast<unsigned long>(value));
+    return text;
+}
+
 // Callbacks that return a pointer. AGDI.H declares the callback with a 32-bit
 // result; called with a pointer-sized one, a 64-bit µVision's pointer stays whole.
 void* CallbackPointer(U32 code, void* vp) {
@@ -110,7 +126,7 @@ void SetPlayDead(const std::string& message) {
 
 void CheckConnection() {
     if (session != nullptr && session->IsBroken()) {
-        SetPlayDead("The connection to the debugger was lost:\n" + session->LastError());
+        SetPlayDead(i18n::Format(i18n::kConnectionLost, {session->LastError()}));
     }
 }
 
@@ -302,8 +318,7 @@ bool CollectBreakpoints(std::set<DebugSession::Breakpoint>* wanted, uint32_t ski
                 wanted->insert({WatchType(bp), bp->Adr, WatchLength(bp)});
                 break;
             case AG_CBREAK:
-                *error = "Conditional breakpoints (checked after every instruction) are not supported.\n"
-                         "Please remove them and start again.";
+                *error = i18n::Get(i18n::kConditionalBreakpoints);
                 return false;
             default:  // Tracepoints and others: not supported, ignored
                 break;
@@ -328,21 +343,14 @@ bool InstallBreakpoints(uint32_t skip) {
         if (session->IsBroken()) {
             return false;
         }
-        char text[256];
-        if (failed.type == 0) {
-            snprintf(text, sizeof(text),
-                     "Cannot set the breakpoint at 0x%08lX: all %d hardware breakpoints are in use.\n"
-                     "Please reduce the number of breakpoints and start again.",
-                     static_cast<unsigned long>(failed.address), session->GetCoreInfo().breakpoints);
-        } else {
-            snprintf(text, sizeof(text),
-                     "Cannot set the watchpoint at 0x%08lX, %lu bytes.\n"
-                     "Watchpoints need a size of 2^n bytes at an address aligned to it, and there are %d.",
-                     static_cast<unsigned long>(failed.address), static_cast<unsigned long>(failed.length),
-                     session->GetCoreInfo().watchpoints);
-        }
+        const auto& core = session->GetCoreInfo();
+        std::string text =
+            failed.type == 0
+                ? i18n::Format(i18n::kNoFreeBreakpoint, {Hex(failed.address), std::to_string(core.breakpoints)})
+                : i18n::Format(i18n::kBadWatchpoint, {Hex(failed.address), std::to_string(failed.length),
+                                                      std::to_string(core.watchpoints)});
         Flush();
-        MessageBoxText(text, MB_OK | MB_ICONHAND);
+        MessageBoxText(text.c_str(), MB_OK | MB_ICONHAND);
         return false;
     }
     return true;
@@ -543,7 +551,7 @@ OIL progress_bar;
 
 void ProgressStart(const char* label) {
     static char text[64];
-    strncpy(text, label, sizeof(text) - 1);
+    strncpy(text, i18n::ToAnsi(label).c_str(), sizeof(text) - 1);
     progress_bar.Job = PROGRESS_INITTXT;
     progress_bar.pos = 0;
     progress_bar.low = 0;
@@ -573,12 +581,14 @@ void ProgressStop() {
 void PrintFlashTime() {
     time_t now = time(nullptr);
     struct tm* local = localtime(&now);
-    Print("Flash Load finished at %02d:%02d:%02d\n", local->tm_hour, local->tm_min, local->tm_sec);
+    char clock[16];
+    snprintf(clock, sizeof(clock), "%02d:%02d:%02d", local->tm_hour, local->tm_min, local->tm_sec);
+    PrintText(i18n::Format(i18n::kFlashLoadFinished, {clock}));
 }
 
 DWORD FlashLoad() {
     if (!config.erase_all && !config.program && !config.verify && !config.reset_run) {
-        MessageBoxText("No flash operation selected (Options for Target > Utilities > Settings).", MB_OK);
+        MessageBoxText(i18n::Get(i18n::kNoFlashOperation), MB_OK);
         return 0;
     }
     // The image, merged into contiguous blocks
@@ -604,45 +614,45 @@ DWORD FlashLoad() {
     }
     auto started = std::chrono::steady_clock::now();
     if (config.program) {
-        ProgressStart("Programming");
+        ProgressStart(i18n::Get(i18n::kProgressProgramming));
         bool ok = session->ProgramFlash(image, config.erase_all, ProgressSet, &error);
         ProgressStop();
         if (!ok) {
-            Print("Error: Flash Download failed - %s\n", error.c_str());
+            PrintText(i18n::Format(i18n::kFlashDownloadFailed, {error}));
             return 1;
         }
         double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-        Print("Erase Done.\nProgramming Done. (%llu bytes, %.1f s; sectors already holding the data are skipped)\n",
-              static_cast<unsigned long long>(bytes), seconds);
+        char duration[32];
+        snprintf(duration, sizeof(duration), "%.1f", seconds);
+        PrintText(i18n::Format(i18n::kProgrammingDone, {std::to_string(bytes), duration}));
     } else if (config.erase_all) {
         if (!session->EraseAllFlash(&error)) {
-            Print("Error: Flash Erase failed - %s\n", error.c_str());
+            PrintText(i18n::Format(i18n::kFlashEraseFailed, {error}));
             return 1;
         }
-        Print("Full Chip Erase Done.\n");
+        PrintText(i18n::Get(i18n::kFullEraseDone));
     }
     if (config.verify) {
-        ProgressStart("Verify");
+        ProgressStart(i18n::Get(i18n::kProgressVerify));
         bool match = false;
         uint32_t mismatch = 0;
         bool ok = session->VerifyImage(image, ProgressSet, &match, &mismatch, &error);
         ProgressStop();
         if (!ok) {
-            Print("Error: Verify failed - %s\n", error.c_str());
+            PrintText(i18n::Format(i18n::kVerifyFailed, {error}));
             return 1;
         }
         if (!match) {
-            Print("Contents mismatch in the block at 0x%08lX\nError: Flash Download failed - Verify\n",
-                  static_cast<unsigned long>(mismatch));
+            PrintText(i18n::Format(i18n::kVerifyMismatch, {Hex(mismatch)}));
             return 1;
         }
-        Print("Verify OK.\n");
+        PrintText(i18n::Get(i18n::kVerifyOk));
     }
     if (config.reset_run) {
         if (session->Reset(false)) {
-            Print("Application running ...\n");
+            PrintText(i18n::Get(i18n::kApplicationRunning));
         } else {
-            Print("Warning: reset failed - %s\n", session->LastError().c_str());
+            PrintText(i18n::Format(i18n::kResetFailedWarning, {session->LastError()}));
         }
     }
     PrintFlashTime();
@@ -653,9 +663,7 @@ DWORD FlashLoad() {
 
 U32 InitTarget() {
     if (config.host.empty()) {
-        MessageBoxText("The address of the ESP32 debugger is not set.\n"
-                       "Options for Target > Debug > Settings: enter gdb-xxxxxx.local or its IP address.",
-                       MB_OK | MB_ICONHAND);
+        MessageBoxText(i18n::Get(i18n::kAddressNotSet), MB_OK | MB_ICONHAND);
         return 1;
     }
     session = new DebugSession();
@@ -665,19 +673,23 @@ U32 InitTarget() {
     options.port = config.port;
     std::string error;
     if (!session->Open(options, &error)) {
-        std::string text = "Cannot connect to the ESP32 debugger " + config.host + ":" + std::to_string(config.port) +
-                           "\n" + error;
+        std::string text = i18n::Format(i18n::kCannotConnectDebugger,
+                                        {config.host + ":" + std::to_string(config.port), error});
         delete session;
         session = nullptr;
         MessageBoxText(text.c_str(), MB_OK | MB_ICONHAND);
         return 1;
     }
     const auto& core = session->GetCoreInfo();
-    Print("ESP32 GDB Server %s:%d: %s%s, %d breakpoints, %d watchpoints%s\n", config.host.c_str(), config.port,
-          core.name.empty() ? "unknown core" : core.name.c_str(), core.fpu ? " with FPU" : "", core.breakpoints,
-          core.watchpoints, session->HasWatch() ? "" : " (memory not readable while running)");
+    std::string name = core.name.empty() ? i18n::Get(i18n::kUnknownCore) : core.name;
+    if (core.fpu) {
+        name = i18n::Format(i18n::kCoreWithFpu, {name});
+    }
+    PrintText(i18n::Format(i18n::kConnectedTo, {config.host + ":" + std::to_string(config.port), name,
+                                                std::to_string(core.breakpoints), std::to_string(core.watchpoints)}) +
+              (session->HasWatch() ? "" : i18n::Get(i18n::kMemoryNotReadable)));
     if (session->GetFlashRegions().empty()) {
-        Print("Warning: the debugger has no flash driver for this chip; upload its FLM on the admin page\n");
+        PrintText(i18n::Get(i18n::kNoFlashDriverWarning));
     }
     return 0;
 }
@@ -745,7 +757,7 @@ void Flush() {
     size_t pos = 0;
     while (pos < text.size()) {
         size_t end = text.find('\n', pos);
-        std::string line = text.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        std::string line = i18n::ToAnsi(text.substr(pos, end == std::string::npos ? std::string::npos : end - pos));
         pos = end == std::string::npos ? text.size() : end + 1;
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
@@ -760,12 +772,13 @@ void Flush() {
 }
 
 UINT MessageBoxText(const char* text, UINT type) {
+    std::string ansi = i18n::ToAnsi(text);
     if (callback == nullptr) {
-        return static_cast<UINT>(MessageBoxA(main_window, text, kTitle, type));
+        return static_cast<UINT>(MessageBoxA(main_window, ansi.c_str(), kTitle, type));
     }
     AG_MSGBOX box;
     box.hWnd = main_window;
-    box.pMsg = text;
+    box.pMsg = ansi.c_str();
     box.pCaption = kTitle;
     box.uiType = type;
     box.uiDefAnswer = IDOK;
@@ -831,6 +844,7 @@ U32 _EXPO_ AG_Init(U16 nCode, void* vp) {
     U32 result = 0;
     switch (nCode & 0xFF00) {
         case AG_INITFEATURES:
+            i18n::UseSaved();  // The language chosen in the settings, if µVision can show it
             play_dead = false;
             play_dead_done = false;
             play_dead_message.clear();
@@ -849,7 +863,7 @@ U32 _EXPO_ AG_Init(U16 nCode, void* vp) {
             if (result == 0) {
                 if (config.reset_after_connect || pio->FlashLoad) {
                     if (!session->Reset(true)) {
-                        Print("Warning: reset failed - %s\n", session->LastError().c_str());
+                        PrintText(i18n::Format(i18n::kResetFailedWarning, {session->LastError()}));
                     }
                 }
                 supp.MemAccR = session->HasWatch() ? 1 : 0;
@@ -929,7 +943,7 @@ U32 _EXPO_ AG_Init(U16 nCode, void* vp) {
                         break;
                     }
                     if (!session->Reset(true)) {
-                        Print("Reset failed: %s\n", session->LastError().c_str());
+                        PrintText(i18n::Format(i18n::kResetFailed, {session->LastError()}));
                     }
                     ResetCycles();
                     CurrentPc();
@@ -1002,9 +1016,9 @@ U32 _EXPO_ AG_MemAcc(U16 nCode, UC8* pB, GADR* pA, UL32 nMany) {
             if (pA == nullptr) {
                 std::string text;
                 if (session->EraseAllFlash(&text)) {
-                    Print("Full Chip Erase Done.\n");
+                    PrintText(i18n::Get(i18n::kFullEraseDone));
                 } else {
-                    Print("Error: Flash Erase failed - %s\n", text.c_str());
+                    PrintText(i18n::Format(i18n::kFlashEraseFailed, {text}));
                 }
                 PrintFlashTime();
             }
@@ -1285,7 +1299,7 @@ _EXPO_ AG_BP* AG_BreakFunc(U16 nCode, U16 n1, GADR* pA, AG_BP* pBp) {
             break;
         case AG_BF_ACCEPT:
             if (pBp != nullptr && pBp->type == AG_CBREAK) {
-                Print("Conditional breakpoints (checked after every instruction) are not supported\n");
+                PrintText(i18n::Get(i18n::kConditionalBreakpointsLine));
                 if (OnGuiThread()) {
                     Flush();
                 }
