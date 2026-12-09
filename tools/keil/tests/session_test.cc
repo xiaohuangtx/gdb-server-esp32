@@ -1,0 +1,390 @@
+// Tests of the driver's protocol layer (DebugSession, GdbClient, DriverConfig),
+// natively, against tests/fake_gdb_server.py. Run by tests/run_tests.py.
+
+#include "debug_session.h"
+#include "driver_config.h"
+#include "i18n.h"
+#include "mdns.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+int checks = 0;
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        checks++;                                                            \
+        if (!(cond)) {                                                       \
+            failures++;                                                      \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                    \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                                                  \
+    do {                                                                                                \
+        checks++;                                                                                       \
+        auto va = (a);                                                                                  \
+        auto vb = (b);                                                                                  \
+        if (!(va == vb)) {                                                                              \
+            failures++;                                                                                 \
+            fprintf(stderr, "%s:%d: CHECK_EQ failed: %s == %s (0x%llx vs 0x%llx)\n", __FILE__, __LINE__, #a, #b, \
+                    static_cast<unsigned long long>(va), static_cast<unsigned long long>(vb));          \
+        }                                                                                               \
+    } while (0)
+
+constexpr uint32_t kFlash = 0x08000000;
+constexpr uint32_t kRam = 0x20000000;
+constexpr uint32_t kCounter = kRam + 0x100;
+
+void TestConfig() {
+    DriverConfig c = DriverConfig::Parse("-Hgdb-1a2b3c.local -P4444 -R0 -FE1 -FP0 -FV1 -FR0");
+    CHECK(c.host == "gdb-1a2b3c.local");
+    CHECK_EQ(c.port, 4444);
+    CHECK(!c.reset_after_connect);
+    CHECK(c.erase_all && !c.program && c.verify && !c.reset_run);
+    DriverConfig round = DriverConfig::Parse(c.Format().c_str());
+    CHECK(round.Format() == c.Format());
+
+    DriverConfig d = DriverConfig::Parse("junk -U12345 -O78 -H192.168.1.9");  // Other drivers' leftovers
+    CHECK(d.host == "192.168.1.9");
+    CHECK_EQ(d.port, 3333);
+    CHECK(d.reset_after_connect && !d.erase_all && d.program && d.verify && d.reset_run);
+    CHECK(DriverConfig::Parse(nullptr).host.empty());
+    CHECK_EQ(DriverConfig::Parse("-P99999").port, 3333);
+}
+
+// Every language has every text, English is the default
+void TestTexts() {
+    CHECK(i18n::LanguageCount() >= 2);
+    CHECK(strcmp(i18n::LanguageCode(0), "en") == 0);
+    CHECK_EQ(i18n::FindLanguage("zh"), 1u);
+    CHECK_EQ(i18n::FindLanguage("xx"), 0u);
+    for (size_t language = 0; language < i18n::LanguageCount(); language++) {
+        for (int text = 0; text < i18n::kTextCount; text++) {
+            if (!i18n::Translated(language, static_cast<i18n::Text>(text))) {
+                fprintf(stderr, "language %s: text %d missing\n", i18n::LanguageCode(language), text);
+                CHECK(false);
+            }
+        }
+    }
+    CHECK(i18n::Format(0, i18n::kCannotConnect, {"h:1", "{1} refused"}) == "Cannot connect to h:1: {1} refused");
+    CHECK(i18n::Format(1, i18n::kFoundMany, {"3"}) == "找到 3 个调试器（在地址列表中选择）：");
+    CHECK(i18n::Format(0, i18n::kMonitorInfoFailed, {""}) == "Connected, but \"monitor info\" failed.");
+}
+
+void TestParsers() {
+    const uint8_t text[] = "123456789";
+    CHECK_EQ(DebugSession::Crc32(0xFFFFFFFF, text, 9), 0x0376E6E7u);  // CRC-32/MPEG-2
+
+    auto regions = DebugSession::ParseMemoryMap(
+        "<memory-map><memory type=\"ram\" start=\"0x20000000\" length=\"0x5000\"/>"
+        "<memory type=\"flash\" start=\"0x8000000\" length=\"0x20000\">"
+        "<property name=\"blocksize\">0x800</property></memory></memory-map>");
+    CHECK_EQ(regions.size(), 1u);
+    if (regions.size() == 1) {
+        CHECK_EQ(regions[0].start, 0x08000000u);
+        CHECK_EQ(regions[0].size, 0x20000u);
+        CHECK_EQ(regions[0].sector_size, 0x800u);
+    }
+
+    DebugSession::StopInfo stop;
+    CHECK(DebugSession::ParseStopReply("T05watch:20000100;", &stop));
+    CHECK(stop.kind == DebugSession::StopKind::kWatch);
+    CHECK_EQ(stop.watch_address, 0x20000100u);
+    CHECK_EQ(stop.watch_type, 2);
+    CHECK(DebugSession::ParseStopReply("T02", &stop) && stop.kind == DebugSession::StopKind::kInterrupted);
+    CHECK(DebugSession::ParseStopReply("T0b", &stop) && stop.kind == DebugSession::StopKind::kFault);
+    CHECK(DebugSession::ParseStopReply("T05hwbreak:;", &stop) && stop.kind == DebugSession::StopKind::kBreak);
+    CHECK(!DebugSession::ParseStopReply("OK", &stop));
+
+    DebugSession::CoreInfo core;
+    DebugSession::ParseInfo("Target:      STM32\nCore:        Cortex-M0+\nBreakpoints: 4\nWatchpoints: 2\n", &core);
+    CHECK(core.name == "Cortex-M0+");
+    CHECK(!core.mainline && !core.dsp && !core.fpu);
+    CHECK_EQ(core.breakpoints, 4);
+    CHECK_EQ(core.watchpoints, 2);
+    core = DebugSession::CoreInfo();
+    DebugSession::ParseInfo("Core:        Cortex-M33 with FPU\n", &core);
+    CHECK(core.name == "Cortex-M33" && core.mainline && core.dsp && core.fpu);
+}
+
+uint32_t ReadWord(DebugSession& s, uint32_t address) {
+    uint32_t value = 0xDEADBEEF;
+    s.ReadMemory(address, reinterpret_cast<uint8_t*>(&value), 4);
+    return value;
+}
+
+uint32_t Pc(DebugSession& s) {
+    DebugSession::Registers regs;
+    return s.ReadRegisters(&regs) ? regs.r[DebugSession::kPc] : 0;
+}
+
+DebugSession::Wait WaitStop(DebugSession& s, DebugSession::StopInfo* stop, int ms = 3000) {
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+        auto w = s.WaitForStop(50, stop);
+        if (w != DebugSession::Wait::kTimeout) {
+            return w;
+        }
+    }
+    return DebugSession::Wait::kTimeout;
+}
+
+void TestSession(int port) {
+    DebugSession s;
+    std::string output;
+    s.SetOutputHandler([&output](const std::string& text) { output += text; });
+    DebugSession::Options options;
+    options.host = "127.0.0.1";
+    options.port = port;
+    std::string error;
+    CHECK(s.Open(options, &error));
+    if (!s.IsOpen()) {
+        fprintf(stderr, "open failed: %s\n", error.c_str());
+        failures++;
+        return;
+    }
+    const auto& core = s.GetCoreInfo();
+    CHECK(core.name == "Cortex-M4");
+    CHECK(core.fpu && core.mainline && core.dsp);
+    CHECK_EQ(core.breakpoints, 6);
+    CHECK_EQ(core.watchpoints, 4);
+    CHECK(s.HasWatch());
+    CHECK_EQ(s.GetFlashRegions().size(), 1u);
+    CHECK(s.InFlash(kFlash) && s.InFlash(kFlash + 0xFFFF) && !s.InFlash(kFlash + 0x10000) && !s.InFlash(kRam));
+
+    // Reset and registers
+    CHECK(s.Reset(true));
+    DebugSession::Registers regs;
+    CHECK(s.ReadRegisters(&regs));
+    CHECK_EQ(regs.r[DebugSession::kPc], kFlash);
+    CHECK_EQ(regs.r[DebugSession::kXpsr], 0x01000000u);
+    CHECK(s.WriteRegister(0, 0x12345678));
+    CHECK(s.WriteRegister(DebugSession::kD0 + 3, 0x400921FB54442D18ull));  // pi
+    CHECK(s.WriteRegister(DebugSession::kFpscr, 0x03000000));
+    s.InvalidateCaches();
+    CHECK(s.ReadRegisters(&regs));
+    CHECK_EQ(regs.r[0], 0x12345678u);
+    CHECK_EQ(regs.d[3], 0x400921FB54442D18ull);
+    CHECK_EQ(regs.fpscr, 0x03000000u);
+
+    // Memory: larger than one packet, unaligned, across cache pages
+    std::vector<uint8_t> data(5000);
+    for (size_t i = 0; i < data.size(); i++) {
+        data[i] = static_cast<uint8_t>(i * 7 + 3);
+    }
+    CHECK(s.WriteMemory(kRam + 0x1003, data.data(), static_cast<uint32_t>(data.size())));
+    std::vector<uint8_t> back(data.size());
+    CHECK(s.ReadMemory(kRam + 0x1003, back.data(), static_cast<uint32_t>(back.size())));
+    CHECK(back == data);
+    uint32_t word = 0xA5A5A5A5;
+    CHECK(s.WriteMemory(kRam + 0x1100, reinterpret_cast<uint8_t*>(&word), 4));  // Cached page updated
+    CHECK_EQ(ReadWord(s, kRam + 0x1100), 0xA5A5A5A5u);
+    uint32_t failed = 0;
+    uint8_t buffer[8];
+    CHECK(!s.ReadMemory(0x30000000, buffer, 8, &failed));  // Unmapped
+    CHECK_EQ(failed, 0x30000000u);
+
+    // Step
+    DebugSession::StopInfo stop;
+    CHECK(s.Step(&stop));
+    CHECK_EQ(Pc(s), kFlash + 2);
+
+    // Breakpoint, resume, stop there
+    std::set<DebugSession::Breakpoint> bps = {{0, kFlash + 0x40, 2}};
+    CHECK(s.SetBreakpoints(bps));
+    CHECK(s.Resume());
+    CHECK(s.IsRunning());
+    CHECK(!s.ReadRegisters(&regs));  // Not while running
+    CHECK(WaitStop(s, &stop) == DebugSession::Wait::kStopped);
+    CHECK(stop.kind == DebugSession::StopKind::kBreak);
+    CHECK_EQ(Pc(s), kFlash + 0x40);
+
+    // Breakpoint limit
+    std::set<DebugSession::Breakpoint> many;
+    for (uint32_t i = 0; i < 7; i++) {
+        many.insert({0, kFlash + 0x80 + i * 2, 2});
+    }
+    DebugSession::Breakpoint refused{};
+    CHECK(!s.SetBreakpoints(many, &refused));
+    CHECK_EQ(refused.type, 0);
+    CHECK(s.SetBreakpoints({}));  // All removed again
+
+    // Write watchpoint on the counter
+    uint32_t before = ReadWord(s, kCounter);
+    CHECK(s.SetBreakpoints({{2, kCounter, 4}}));
+    CHECK(s.Resume());
+    CHECK(WaitStop(s, &stop) == DebugSession::Wait::kStopped);
+    CHECK(stop.kind == DebugSession::StopKind::kWatch);
+    CHECK_EQ(stop.watch_address, kCounter);
+    CHECK_EQ(ReadWord(s, kCounter), before + 1);
+    CHECK(s.SetBreakpoints({}));
+
+    // Running: memory through the watch connection, then Ctrl-C
+    CHECK(s.Resume());
+    uint32_t first = ReadWord(s, kCounter);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    uint32_t second = ReadWord(s, kCounter);
+    CHECK(first != 0xDEADBEEF && second != 0xDEADBEEF);
+    CHECK(second > first);  // Live values
+    CHECK(s.WriteMemory(kRam + 0x2000, reinterpret_cast<uint8_t*>(&word), 4));
+    CHECK(s.WaitForStop(10, &stop) == DebugSession::Wait::kTimeout);
+    CHECK(s.Interrupt());
+    CHECK(WaitStop(s, &stop) == DebugSession::Wait::kStopped);
+    CHECK(stop.kind == DebugSession::StopKind::kInterrupted);
+    CHECK_EQ(ReadWord(s, kRam + 0x2000), 0xA5A5A5A5u);
+
+    // Monitor output stays out of the handler
+    std::string info;
+    output.clear();
+    CHECK(s.Monitor("info", &info));
+    CHECK(info.find("Cortex-M4") != std::string::npos);
+    CHECK(output.empty());
+
+    // Flash: program two blocks (one crossing a sector, one partly outside the flash)
+    DebugSession::Image image;
+    std::vector<uint8_t> block(3000);
+    for (size_t i = 0; i < block.size(); i++) {
+        block[i] = static_cast<uint8_t>(i ^ 0x5A);
+    }
+    block[10] = '#';  // Needs escaping
+    block[11] = '}';
+    block[12] = '$';
+    block[13] = '*';
+    image[kFlash + 0x200] = block;
+    image[kFlash + 0xFF00] = std::vector<uint8_t>(0x200, 0x11);  // The last 0x100 bytes lie outside the flash
+    uint64_t last_done = 0;
+    uint64_t last_total = 0;
+    std::string flash_error;
+    CHECK(s.ProgramFlash(image, false, [&](uint64_t done, uint64_t total) {
+        last_done = done;
+        last_total = total;
+    }, &flash_error));
+    CHECK_EQ(last_total, 3000u + 0x100u);
+    CHECK_EQ(last_done, last_total);
+    std::vector<uint8_t> flash_back(block.size());
+    CHECK(s.ReadMemory(kFlash + 0x200, flash_back.data(), static_cast<uint32_t>(flash_back.size())));
+    CHECK(flash_back == block);
+
+    DebugSession::Image in_flash;
+    in_flash[kFlash + 0x200] = block;
+    bool match = false;
+    uint32_t mismatch = 0;
+    CHECK(s.VerifyImage(in_flash, nullptr, &match, &mismatch, &flash_error));
+    CHECK(match);
+    in_flash[kFlash + 0x200][2500] ^= 1;
+    CHECK(s.VerifyImage(in_flash, nullptr, &match, &mismatch, &flash_error));
+    CHECK(!match);
+    CHECK_EQ(mismatch, kFlash + 0x200);  // Start of the differing CRC block
+
+    CHECK(s.EraseAllFlash(&flash_error));
+    CHECK_EQ(ReadWord(s, kFlash + 0x200), 0xFFFFFFFFu);
+
+    // Reset and run, halt again
+    CHECK(s.Reset(true));
+    CHECK_EQ(Pc(s), kFlash);
+
+    s.SetBreakpoints({{0, kFlash + 0x20, 2}});
+    s.Close();
+    CHECK(!s.IsOpen());
+}
+
+void TestNoTarget(int port) {
+    DebugSession s;
+    DebugSession::Options options;
+    options.host = "127.0.0.1";
+    options.port = port;
+    std::string error;
+    CHECK(!s.Open(options, &error));
+    CHECK(error.find("cannot reach the target") != std::string::npos);
+
+    // The driver's language: the errors follow it
+    i18n::SetCurrent(i18n::FindLanguage("zh"));
+    DebugSession again;
+    CHECK(!again.Open(options, &error));
+    CHECK(error == "调试器连接不到目标（请检查接线和目标供电）");
+    i18n::SetCurrent(0);
+}
+
+void TestNoServer() {
+    DebugSession s;
+    DebugSession::Options options;
+    options.host = "127.0.0.1";
+    options.port = 1;  // Nothing listens
+    options.connect_timeout_ms = 1000;
+    std::string error;
+    CHECK(!s.Open(options, &error));
+    CHECK(!error.empty());
+}
+
+void TestMdns(int mdns_port, int gdb_port) {
+    // Every mDNS query goes to the fake responder
+    std::string target = "127.0.0.1:" + std::to_string(mdns_port);
+#ifdef _WIN32
+    _putenv_s("GDBESP32_MDNS", target.c_str());
+#else
+    setenv("GDBESP32_MDNS", target.c_str(), 1);
+#endif
+    auto start = std::chrono::steady_clock::now();
+    auto devices = mdns::Browse(mdns::kGdbService, 1500);
+    auto took = std::chrono::steady_clock::now() - start;
+    CHECK(took < std::chrono::milliseconds(2000));
+    CHECK_EQ(devices.size(), 3u);
+    if (devices.size() == 3) {
+        // Sorted by host
+        CHECK(devices[0].host == "bench-probe.local");  // No A record: the responder's address
+        CHECK(devices[0].instance == "bench");
+        CHECK(devices[0].address == "127.0.0.1");
+        CHECK_EQ(devices[0].port, 3333);
+        CHECK(devices[1].host == "gdb-aaaa01.local");  // Everything in one answer
+        CHECK(devices[1].instance == "GDB-AAAA01");
+        CHECK(devices[1].address == "127.0.0.1");
+        CHECK(devices[2].host == "gdb-bbbb02.local");  // SRV and A asked for separately
+        CHECK(devices[2].address == "10.1.2.3");
+        CHECK_EQ(devices[2].port, 4444);
+    }
+    std::string address;
+    CHECK(mdns::Resolve("GDB-BBBB02.local", 1000, &address));
+    CHECK(address == "10.1.2.3");
+    CHECK(!mdns::Resolve("nobody.local", 300, &address));
+
+    // A ".local" name the system cannot resolve: the connection asks mDNS
+    GdbClient client;
+    std::string error;
+    start = std::chrono::steady_clock::now();
+    CHECK(client.Connect("gdb-aaaa01.local", gdb_port, 3000, &error));
+    printf("connect by .local name: %lld ms\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                    std::chrono::steady_clock::now() - start).count()));
+    client.Close();
+    CHECK(!client.Connect("nobody.local", gdb_port, 1000, &error));
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: session_test <port> [<port without target> [<mDNS port>]]\n");
+        return 2;
+    }
+    TestConfig();
+    TestTexts();
+    TestParsers();
+    TestSession(atoi(argv[1]));
+    if (argc > 2) {
+        TestNoTarget(atoi(argv[2]));
+    }
+    TestNoServer();
+    if (argc > 3) {
+        TestMdns(atoi(argv[3]), atoi(argv[1]));
+    }
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}

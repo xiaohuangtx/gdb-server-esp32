@@ -1,0 +1,117 @@
+# Keil µVision 调试驱动（ESP32 GDB Server）
+
+Keil MDK 的调试驱动（AGDI DLL），直接连接调试器的 GDB server（TCP 3333），**不需要 elaphureLink**。
+在 Keil 里选它当调试器后，调试和下载都通过 Wi-Fi 走调试器的 GDB server。
+
+## 功能
+
+| 功能 | 说明 |
+|---|---|
+| 连接、复位 | 连接后可选复位并停住（Settings 里设置） |
+| 运行、停止、单步 | 包括 Run to Cursor、Step Over/Out；`__breakpoint()` 指令会自动跨过 |
+| 断点 | 硬件断点（数量见连接时的输出），支持计数和断点命令 |
+| 数据断点 | Access Breakpoint（读、写、读写），大小需为 2ⁿ 且地址对齐 |
+| 运行中看内存 | Memory、Watch 窗口运行时每 500 ms 刷新（走单独的 watch 连接，不打断目标） |
+| 寄存器窗口 | Core、Banked、System、Internal（含周期数和时间），有 FPU 时含 FPU |
+| Flash 下载（LOAD） | 用调试器管理页上传的 FLM 编程，已有相同内容的扇区自动跳过；可选校验、全片擦除、下载后复位运行 |
+
+不支持：
+
+- 条件断点（每条指令都要求值的那种）。
+- Trace（ITM/ETM）。RTT 和串口日志请继续用调试器的 19021/19022 端口。
+- 运行中增删断点会让目标停顿一下再继续运行。
+
+## 安装
+
+1. 关闭 Keil µVision。
+2. 解压 `GdbEsp32-keil.zip`，双击 `install.bat`。
+   它会自动找到 Keil（注册表或 `C:\Keil_v5`），并按 µVision 是 64 位还是 32 位选用对应的 DLL：
+   - 把 DLL 复制成 `<Keil>\ARM\BIN\GdbEsp32.dll`；
+   - 在 `TOOLS.INI` 里注册驱动，并先备份原文件为 `TOOLS.INI.bak-日期`。
+   需要管理员权限时会弹窗请求。Keil 装在别处时，运行 `install.bat -KeilPath D:\Keil_v5`。
+3. 卸载：双击 `uninstall.bat`。重复运行 `install.bat` 不会重复注册，也会修复不完整的注册。
+
+<details>
+<summary>手动安装</summary>
+
+1. 把 `x64\GdbEsp32.dll` 复制到 `<Keil>\ARM\BIN\`。32 位的旧版 µVision（MDK 5.36 及以前）用 `x86\GdbEsp32.dll`。
+2. 编辑 `<Keil>\TOOLS.INI` 的 `[ARMADS]` 段：
+   - 加一行 `TDRV20=BIN\GdbEsp32.dll("ESP32 GDB Server (Wi-Fi)")`，其中 20 换成没被占用的编号；
+   - 在 `CPUDLLx=SARMCM3.DLL(...)` 和 `SARMV8M.DLL(...)` 两行的括号里、`)` 之前加上 `,TDRV20`（`)` 后面的 `# Tool Settings ...` 注释保持不动），例如：
+     `CPUDLL1=SARMCM3.DLL(TDRV17,TDRV18,TDRV20)	# Tool Settings for Cortex-M Devices`
+
+</details>
+
+## 使用
+
+1. **Options for Target → Debug**：右侧 **Use** 选 `ESP32 GDB Server (Wi-Fi)`，点 **Settings**：
+   - 点 **Scan** 扫描局域网内的调试器（mDNS，约 2 秒），在 **Address** 下拉列表里选一个，端口会一起填好；
+     还没设置地址时，打开对话框就会自动扫描。也可以直接填 `gdb-xxxxxx.local` 或 IP，**Port** 一般是 3333；
+   - **Test** 会显示调试器和目标的状态，不会让目标停下；
+   - **Reset and halt the target when the debug session starts**：开始调试时是否先复位。
+   - 左下角 **Language** 切换语言（默认 English，可选中文），对设置对话框和驱动的提示（弹窗、
+     Build Output、进度条）都生效。语言是每个用户自己的偏好，保存在注册表 `HKCU\Software\GdbEsp32`，
+     不写进工程。µVision 的弹窗和输出窗口只能显示系统代码页（ANSI）里的字符，所以中文提示需要
+     Windows 的"非 Unicode 程序的语言"是中文；否则提示仍用英文（设置对话框不受影响）。
+2. **Options for Target → Utilities**：勾选 **Use Debug Driver**，点 **Settings** 设置下载选项（擦除、编程、校验、复位运行）。
+   Flash Download 页的 Programming Algorithm 列表不起作用：编程用的是调试器管理页上传的 FLM。
+3. 之后照常用 **Load**（F8）下载、**Start Debug Session**（Ctrl+F5）调试。
+
+扫描不到时：电脑和调试器要在同一个网段（mDNS 组播不跨路由器），否则直接填 IP。
+`.local` 名字由驱动自己用 mDNS 解析，不依赖 Windows 是否支持 `.local`。
+
+连接时 Command 窗口会显示内核型号、硬件断点和数据断点的数量。
+没上传 FLM 时也会提示，此时 Flash 下载会失败，但调试不受影响。
+
+调试期间，其他 GDB 客户端只能以只读的 watch 方式连接（例如 skill 的内存读取和 `monitor info`），不会抢走 Keil 的会话。
+调试器断开（Wi-Fi 掉线、重启）时，驱动会弹出提示并结束调试会话。
+
+## 构建（macOS / Linux）
+
+```sh
+brew install mingw-w64        # Linux: apt install mingw-w64
+./build.sh                    # → dist/GdbEsp32-keil.zip（x64、x86 两个 DLL 和安装脚本）
+```
+
+驱动用到 `std::thread`，MinGW 要用 posix 线程模型。Homebrew 的默认就是；Debian / Ubuntu 默认是 win32，要切换：
+`sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix`
+（`gcc` 和 `i686-w64-mingw32-*` 同样处理）。
+
+DLL 静态链接 C++ 运行库，只依赖 Windows 自带的 DLL（Windows 10 起自带 UCRT）。
+
+## 测试
+
+```sh
+python3 tests/run_tests.py
+```
+
+- `tests/fake_gdb_server.py`：模拟调试器的 GDB server 和一个 Cortex-M4F 目标（运行、断点、数据断点、Flash、qCRC、断线）。
+- `tests/fake_mdns.py`：模拟几台以不同方式应答 mDNS 的调试器。
+- `tests/session_test.cc`：本机编译，测试协议层（`DebugSession`、`GdbClient`、mDNS 扫描和解析、设置字符串）。
+- `tests/uv_host.cc`：模拟 µVision 加载 `GdbEsp32.dll` 并按 µVision 的方式调用它，覆盖调试会话、Flash 下载、断线处理和设置对话框（含扫描）。
+  需要 Wine（找不到时跳过）；可用环境变量 `WINE` 指定 wine 程序。
+- `tests/test_install.py`：在模拟的 Keil 目录上运行 `install.ps1`（安装、重复安装、修复、卸载后逐字节还原）。
+  需要 PowerShell（`pwsh`，或用环境变量 `PWSH` 指定；找不到时跳过）。
+
+CI：`tools/keil/` 有改动时，`.github/workflows/keil.yml` 在 Ubuntu 上用 Wine 和 Xvfb 跑全部测试并打包，
+zip 在该次运行的 Artifacts 里。打版本 tag 时，`build.yml` 会把 `GdbEsp32-keil.zip` 和固件一起放进 Release。
+
+## 代码结构
+
+| 文件 | 内容 |
+|---|---|
+| `src/agdi.cc` | µVision 调用的 AG_xxx 接口：连接、内存、寄存器、断点、运行控制、Flash 下载 |
+| `src/register_view.cc` | 寄存器窗口的布局和显示 |
+| `src/setup_dialog.cc`、`src/driver.rc` | Settings 对话框 |
+| `src/i18n.cc`、`src/i18n_win.cc` | 多语言词库（加语言见 `i18n.cc` 开头的说明）；保存的语言选择和代码页转换 |
+| `src/debug_session.cc` | 与 GDB server 的调试会话（控制连接 + watch 连接） |
+| `src/gdb_client.cc`、`src/tcp_socket.cc` | GDB 远程协议和 TCP |
+| `src/mdns.cc` | mDNS：扫描调试器、解析 `.local` 名字 |
+| `src/driver_config.cc` | 保存在工程里的驱动设置 |
+| `vendor/arm_agdi/` | Arm 的 AGDI 头文件（来源见其中的 README） |
+
+## 许可证
+
+驱动的代码（`src/`、`tests/`、安装脚本）和仓库一样使用 GPLv3。
+`vendor/arm_agdi/` 里的头文件版权属于 Arm（Keil），不在 GPLv3 之内，按各文件开头的 Arm 原条款使用，
+仅用于编译与 Keil µVision 配合使用的驱动。

@@ -1,0 +1,27 @@
+#ifndef RESOURCE_H
+#define RESOURCE_H
+
+#define IDD_SETUP 100
+
+#define IDC_HOST 1001
+#define IDC_PORT 1002
+#define IDC_TEST 1003
+#define IDC_INFO 1004
+#define IDC_RESET 1005
+#define IDC_SCAN 1006
+#define IDC_ERASE_ALL 1010
+#define IDC_PROGRAM 1011
+#define IDC_VERIFY 1012
+#define IDC_RESET_RUN 1013
+#define IDC_LANGUAGE 1020
+
+// Labels, only to be translated
+#define IDC_DEBUGGER_GROUP 1030
+#define IDC_ADDRESS_LABEL 1031
+#define IDC_PORT_LABEL 1032
+#define IDC_SCAN_HINT 1033
+#define IDC_FLASH_GROUP 1034
+#define IDC_FLASH_NOTE 1035
+#define IDC_LANGUAGE_LABEL 1036
+
+#endif // RESOURCE_H

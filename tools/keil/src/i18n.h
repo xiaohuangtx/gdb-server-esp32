@@ -1,0 +1,135 @@
+#ifndef I18N_H
+#define I18N_H
+
+#include <cstddef>
+#include <initializer_list>
+#include <string>
+
+/**
+ * The driver's texts (settings dialog, messages) in several languages. The
+ * texts themselves are in i18n.cc (UTF-8); a language is added there, see the
+ * note at the top.
+ */
+namespace i18n {
+
+enum Text {
+    // Dialog labels
+    kDebuggerGroup,
+    kAddressLabel,
+    kScan,
+    kTest,
+    kPortLabel,
+    kScanHint,
+    kResetOnStart,
+    kFlashGroup,
+    kEraseAll,
+    kProgram,
+    kVerify,
+    kResetRun,
+    kFlashNote,
+    kLanguageLabel,
+    kOk,
+    kCancel,
+
+    // Messages; {0}, {1}: arguments of Format
+    kTestHint,
+    kEnterAddress,
+    kCannotConnect,      // {0} host:port, {1} error
+    kNotGdbServer,       // {0} host
+    kNoExtensions,
+    kMonitorInfoFailed,  // {0} " (reply)" or nothing
+    kConnected,          // {0} host:port
+    kConnecting,
+    kScanning,
+    kNoDebugger,
+    kFoundOne,
+    kFoundMany,  // {0} count
+    kBadAddress,
+    kBadPort,
+
+    // Driver messages (message boxes, Build Output, progress bar)
+    kConnectionLost,  // {0} error
+    kConditionalBreakpoints,
+    kConditionalBreakpointsLine,
+    kNoFreeBreakpoint,   // {0} address, {1} count
+    kBadWatchpoint,      // {0} address, {1} size, {2} count
+    kNoFlashOperation,
+    kProgressProgramming,
+    kProgressVerify,
+    kFlashDownloadFailed,  // {0} error
+    kProgrammingDone,      // {0} bytes, {1} seconds
+    kFlashEraseFailed,     // {0} error
+    kFullEraseDone,
+    kVerifyFailed,    // {0} error
+    kVerifyMismatch,  // {0} address
+    kVerifyOk,
+    kApplicationRunning,
+    kResetFailedWarning,  // {0} error
+    kResetFailed,         // {0} error
+    kFlashLoadFinished,   // {0} time
+    kAddressNotSet,
+    kCannotConnectDebugger,  // {0} host:port, {1} error
+    kConnectedTo,            // {0} host:port, {1} core, {2} breakpoints, {3} watchpoints
+    kUnknownCore,
+    kCoreWithFpu,  // {0} core
+    kMemoryNotReadable,
+    kNoFlashDriverWarning,
+
+    // Error details (debug session, network)
+    kErrNoAnswer,  // {0} host
+    kErrNoTarget,
+    kErrNoReply,  // {0} packet
+    kErrConnectionLost,
+    kErrBadRegisterReply,
+    kErrStepFailed,
+    kErrResetFailed,
+    kErrNoFreeBreakpoint,
+    kErrTargetRunning,
+    kErrNoFlashDriver,
+    kErrNothingInFlash,
+    kErrEraseFailed,     // {0} address
+    kErrProgramFailed,   // {0} address
+    kErrFinishFailed,
+    kErrReadBackFailed,  // {0} address
+    kErrCannotResolve,   // {0} host
+    kErrCannotConnect,   // {0} host:port
+
+    kTextCount
+};
+
+// Languages in the order of the dialog's list; 0 is English, the default
+size_t LanguageCount();
+const char* LanguageCode(size_t language);     // "en", "zh", ...
+const wchar_t* LanguageName(size_t language);  // As shown in the list, in the language itself
+// The language with this code; English if there is none
+size_t FindLanguage(const std::string& code);
+
+// The text in the language (UTF-8), English where it has no translation
+const char* Get(size_t language, Text text);
+// Get with {0}, {1}, ... replaced by the arguments
+std::string Format(size_t language, Text text, std::initializer_list<std::string> args);
+// Whether the language has its own text for it (tests: nothing forgotten)
+bool Translated(size_t language, Text text);
+
+// The language of the driver's messages; texts without a language use it
+size_t Current();
+void SetCurrent(size_t language);
+const char* Get(Text text);
+std::string Format(Text text, std::initializer_list<std::string> args);
+
+#ifdef _WIN32
+// The user's choice, kept in the registry (HKCU\Software\GdbEsp32): English
+// unless another language was chosen
+size_t LoadSaved();
+void Save(size_t language);
+// Makes the saved language current, if µVision can show it: its message boxes
+// and output windows take text in the system code page (ANSI). Otherwise the
+// messages stay in English. (The settings dialog is Unicode, it shows any.)
+void UseSaved();
+// UTF-8 -> system code page, for µVision
+std::string ToAnsi(const std::string& text);
+#endif
+
+} // namespace i18n
+
+#endif // I18N_H
