@@ -1,0 +1,62 @@
+name: Keil driver
+
+# The µVision driver in tools/keil is not part of the firmware, so its changes
+# only run its tests and build here, not the firmware builds of ci.yml. The
+# release (build.yml) builds it again for the tag.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/keil/**"
+      - ".github/workflows/keil.yml"
+  pull_request:
+    paths:
+      - "tools/keil/**"
+      - ".github/workflows/keil.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keil-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test and build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # MinGW-w64 builds the DLL (the posix thread model: the driver uses
+      # std::thread), Wine runs it in tests/uv_host.cc (wine32 for the x86
+      # DLL), Xvfb gives the settings dialog test a display. PowerShell for
+      # test_install.py is on the runner.
+      - name: Install MinGW-w64 and Wine
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y -qq --no-install-recommends mingw-w64 wine64 wine32:i386 xvfb xauth zip
+          for prefix in x86_64-w64-mingw32 i686-w64-mingw32; do
+            sudo update-alternatives --set $prefix-gcc /usr/bin/$prefix-gcc-posix
+            sudo update-alternatives --set $prefix-g++ /usr/bin/$prefix-g++-posix
+          done
+
+      - name: Run tests
+        env:
+          # No Mono / Gecko install prompts when Wine creates its prefix
+          WINEDLLOVERRIDES: "mscoree,mshtml="
+        run: xvfb-run -a python3 tools/keil/tests/run_tests.py
+
+      - name: Build package
+        run: tools/keil/build.sh
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: keil-driver
+          retention-days: 7
+          path: tools/keil/dist/GdbEsp32-keil.zip
+          if-no-files-found: error

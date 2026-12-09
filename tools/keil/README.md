@@ -73,6 +73,10 @@ brew install mingw-w64        # Linux: apt install mingw-w64
 ./build.sh                    # → dist/GdbEsp32-keil.zip（x64、x86 两个 DLL 和安装脚本）
 ```
 
+驱动用到 `std::thread`，MinGW 要用 posix 线程模型。Homebrew 的默认就是；Debian / Ubuntu 默认是 win32，要切换：
+`sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix`
+（`gcc` 和 `i686-w64-mingw32-*` 同样处理）。
+
 DLL 静态链接 C++ 运行库，只依赖 Windows 自带的 DLL（Windows 10 起自带 UCRT）。
 
 ## 测试
@@ -88,6 +92,9 @@ python3 tests/run_tests.py
   需要 Wine（找不到时跳过）；可用环境变量 `WINE` 指定 wine 程序。
 - `tests/test_install.py`：在模拟的 Keil 目录上运行 `install.ps1`（安装、重复安装、修复、卸载后逐字节还原）。
   需要 PowerShell（`pwsh`，或用环境变量 `PWSH` 指定；找不到时跳过）。
+
+CI：`tools/keil/` 有改动时，`.github/workflows/keil.yml` 在 Ubuntu 上用 Wine 和 Xvfb 跑全部测试并打包，
+zip 在该次运行的 Artifacts 里。打版本 tag 时，`build.yml` 会把 `GdbEsp32-keil.zip` 和固件一起放进 Release。
 
 ## 代码结构
 
