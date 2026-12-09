@@ -4,7 +4,8 @@
 File names come from tools/ci/package.sh:
   gdb-server-esp32-<version>-<target>-<full|ota>-<size>[-quad|-octal].bin
 Whether a firmware has the flm partition and OTA partitions is read from
-partitions/<size>.csv. With --download-url the file names link to
+partitions/<size>.csv. With the Keil driver (GdbEsp32-keil.zip) in <dist>
+there is a section for it too. With --download-url the file names link to
 <url>/<file name>, e.g. the release assets
 https://github.com/<owner>/<repo>/releases/download/<tag>.
 """
@@ -16,6 +17,9 @@ from pathlib import Path
 
 NAME_RE = re.compile(r"^gdb-server-esp32-(?P<ver>.+)-(?P<target>esp32[a-z0-9]*)-(?P<kind>full|ota)"
                      r"-(?P<size>\d+m)(?:-(?P<psram>quad|octal))?\.bin$")
+
+# Keil µVision driver from tools/keil/build.sh, in the notes when it is in <dist>
+KEIL_ZIP = "GdbEsp32-keil.zip"
 
 TARGETS = {
     "esp32s3": "ESP32-S3",
@@ -164,6 +168,11 @@ def main() -> int:
     print("- 有 PSRAM 时串口透传的缓存更大；没有 PSRAM 的模组也能运行")
     print("- **ESP32-S31** 在 ESP-IDF v6.1 中还是预览支持，固件未经实测")
     print()
+
+    if (dist / KEIL_ZIP).exists():
+        print("## Keil 调试驱动\n")
+        print(f"{file_cell(KEIL_ZIP)}：Keil µVision 的调试驱动，直接连调试器的 GDB server 调试和下载，"
+              "不需要 elaphureLink。解压后双击 `install.bat` 安装，用法见压缩包里的 README.md。\n")
     return 0
 
 

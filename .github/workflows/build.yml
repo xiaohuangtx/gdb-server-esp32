@@ -96,9 +96,38 @@ jobs:
           path: dist/*.bin
           if-no-files-found: error
 
+  # The Keil µVision driver of tools/keil (its tests run in keil.yml)
+  keil:
+    name: Build Keil driver
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # The posix thread model: the driver uses std::thread
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y -qq --no-install-recommends mingw-w64 zip
+          for prefix in x86_64-w64-mingw32 i686-w64-mingw32; do
+            sudo update-alternatives --set $prefix-gcc /usr/bin/$prefix-gcc-posix
+            sudo update-alternatives --set $prefix-g++ /usr/bin/$prefix-g++-posix
+          done
+
+      - name: Build
+        run: tools/keil/build.sh
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: keil-driver
+          retention-days: 3
+          path: tools/keil/dist/GdbEsp32-keil.zip
+          if-no-files-found: error
+
   release:
     name: Draft release
-    needs: build
+    needs: [build, keil]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -115,6 +144,12 @@ jobs:
           pattern: firmware-*
           path: dist
           merge-multiple: true
+
+      - name: Download Keil driver
+        uses: actions/download-artifact@v8
+        with:
+          name: keil-driver
+          path: dist
 
       - name: Setup Node
         uses: actions/setup-node@v7
@@ -142,7 +177,9 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           body_path: CHANGELOG.md
-          files: dist/*.bin
+          files: |
+            dist/*.bin
+            dist/GdbEsp32-keil.zip
           fail_on_unmatched_files: true
           draft: true
           token: ${{ secrets.GITHUB_TOKEN }}
