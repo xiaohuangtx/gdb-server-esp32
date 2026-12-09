@@ -82,7 +82,7 @@ def driver_tests(tmp):
         print("== driver DLL under Wine (%s)" % arch, flush=True)
         host = os.path.join(tmp, "uv_host_%s.exe" % arch)
         subprocess.run([prefix + "-g++", "-std=c++17", "-O1", "-Wall", "-Wno-multichar", "-DWIN32_LEAN_AND_MEAN",
-                        "-DNOMINMAX", "-isystem", "vendor/arm_agdi", "tests/uv_host.cc", "-static", "-o", host],
+                        "-DNOMINMAX", "-isystem", "vendor/arm_agdi", "-isystem", "vendor/compat", "tests/uv_host.cc", "-static", "-o", host],
                        cwd=ROOT, check=True)
         dll = os.path.join(ROOT, "build", arch, "GdbEsp32.dll")
         server = FakeGdbServer()
