@@ -12,3 +12,6 @@ Keil µVision 调试驱动接口（AGDI）的头文件，原样取自 Arm 发布
 | `UVSOCK.h` | `BOM.H` 引用 |
 
 Copyright (C) 1999-2009 KEIL, 2009-2020 ARM Limited，版权声明见各文件开头。除 `COMTYP.H` 改名外未作修改。
+
+这些文件**不适用**本仓库的 GPLv3 许可证，以各文件开头 Arm 的版权声明和条款为准
+（"ARM Limited (ARM) is supplying this software for use with Keil uVision"）。

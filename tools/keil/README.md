@@ -109,3 +109,9 @@ zip 在该次运行的 Artifacts 里。打版本 tag 时，`build.yml` 会把 `G
 | `src/mdns.cc` | mDNS：扫描调试器、解析 `.local` 名字 |
 | `src/driver_config.cc` | 保存在工程里的驱动设置 |
 | `vendor/arm_agdi/` | Arm 的 AGDI 头文件（来源见其中的 README） |
+
+## 许可证
+
+驱动的代码（`src/`、`tests/`、安装脚本）和仓库一样使用 GPLv3。
+`vendor/arm_agdi/` 里的头文件版权属于 Arm（Keil），不在 GPLv3 之内，按各文件开头的 Arm 原条款使用，
+仅用于编译与 Keil µVision 配合使用的驱动。
