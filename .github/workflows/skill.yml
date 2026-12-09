@@ -1,0 +1,41 @@
+name: Skill
+
+# The mcu-debug skill in tools/skill is not part of the firmware, so its
+# changes only run its offline tests here, not the firmware builds of ci.yml
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/skill/scripts/**"
+      - "tools/skill/tests/**"
+      # test_flm compares the FLM parser with the JS of the admin page
+      - "main/web/admin.html"
+      - ".github/workflows/skill.yml"
+  pull_request:
+    paths:
+      - "tools/skill/scripts/**"
+      - "tools/skill/tests/**"
+      # test_flm compares the FLM parser with the JS of the admin page
+      - "main/web/admin.html"
+      - ".github/workflows/skill.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skill-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Offline tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # No debug probe, target board or ARM toolchain needed; node (on the
+      # runner) is used to run the JS of the admin page in test_flm
+      - name: Run offline tests
+        run: python3 tools/skill/tests/run_all.py

@@ -1,13 +1,25 @@
 name: CI
 
+# Only commits that change the firmware run this (docs, images, the license
+# and the skill in tools/skill do not; the skill has its own skill.yml)
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "**.md"
+    paths:
+      - "main/**"
+      - "partitions/**"
+      - "CMakeLists.txt"
+      - "sdkconfig.defaults*"
+      - "tools/ci/**"
+      - ".github/workflows/ci.yml"
   pull_request:
-    paths-ignore:
-      - "**.md"
+    paths:
+      - "main/**"
+      - "partitions/**"
+      - "CMakeLists.txt"
+      - "sdkconfig.defaults*"
+      - "tools/ci/**"
+      - ".github/workflows/ci.yml"
   workflow_dispatch:
 
 permissions:
@@ -30,7 +42,7 @@ jobs:
         run: python3 tools/ci/check_inline_js.py main/web/admin.html main/network/config_portal.html
 
       - name: Check Python scripts
-        run: python3 -m py_compile tools/ci/*.py tools/skill/scripts/*.py
+        run: python3 -m py_compile tools/ci/*.py
 
   build:
     name: Build (${{ matrix.name }})
