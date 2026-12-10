@@ -1341,9 +1341,13 @@ void GdbServer::HandleMonitor(const std::string& command) {
             rtt.SetSearchRange(start, size);
         }
         auto status = rtt.GetStatus();
+        // Searched only while someone reads RTT: "not found" otherwise would
+        // send people looking for a problem that is not there
         snprintf(text, sizeof(text), "RTT search range: 0x%08lx, 0x%lx bytes\nControl block: %s",
                  (unsigned long)status.search_start, (unsigned long)status.search_size,
-                 status.found ? "" : "not found\n");
+                 status.found    ? ""
+                 : status.active ? "not found\n"
+                                 : "not searched (only while an RTT client or the admin RTT page is open)\n");
         Output(text);
         if (status.found) {
             snprintf(text, sizeof(text), "0x%08lx\n", (unsigned long)status.address);
