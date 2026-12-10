@@ -15,6 +15,8 @@
 #define IDC_VERIFY 1012
 #define IDC_RESET_RUN 1013
 #define IDC_UPLOAD_FLM 1014
+#define IDC_RTT_PRINTF 1015
+#define IDC_RTT_PORT 1016
 #define IDC_LANGUAGE 1020
 
 // Password dialog
@@ -29,5 +31,6 @@
 #define IDC_FLASH_GROUP 1034
 #define IDC_FLASH_NOTE 1035
 #define IDC_LANGUAGE_LABEL 1036
+#define IDC_RTT_PORT_LABEL 1037
 
 #endif // RESOURCE_H

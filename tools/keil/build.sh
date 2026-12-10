@@ -4,7 +4,7 @@
 set -e
 cd "$(dirname "$0")"
 
-SOURCES="src/agdi.cc src/register_view.cc src/setup_dialog.cc src/debug_session.cc src/gdb_client.cc src/tcp_socket.cc src/mdns.cc src/driver_config.cc src/i18n.cc src/i18n_win.cc src/flm.cc src/flm_upload.cc src/http_client.cc src/json.cc src/keil_project.cc src/upload_algorithm.cc"
+SOURCES="src/agdi.cc src/register_view.cc src/setup_dialog.cc src/debug_session.cc src/gdb_client.cc src/tcp_socket.cc src/mdns.cc src/driver_config.cc src/i18n.cc src/i18n_win.cc src/flm.cc src/flm_upload.cc src/http_client.cc src/json.cc src/keil_project.cc src/upload_algorithm.cc src/rtt_printf.cc"
 CXXFLAGS="-std=c++17 -O2 -Wall -Wno-unknown-pragmas -Wno-multichar -Wno-write-strings -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0601 -Isrc -isystem vendor/arm_agdi -isystem vendor/compat"
 LDFLAGS="-shared -static -static-libgcc -static-libstdc++ -s -Wl,--enable-stdcall-fixup"
 LIBS="-lws2_32 -liphlpapi -luser32 -lgdi32 -ladvapi32 -lcomdlg32"

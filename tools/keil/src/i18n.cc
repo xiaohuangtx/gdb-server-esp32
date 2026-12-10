@@ -27,6 +27,7 @@ const Entry kEnglish[] = {
     {kPortLabel, "Port:"},
     {kScanHint, "Scan lists the debuggers on this network"},
     {kResetOnStart, "Reset and halt the target when the debug session starts"},
+    {kRttPrintf, "Show RTT output in the Debug (printf) Viewer"},
     {kFlashGroup, "Flash download (Load)"},
     {kEraseAll, "Erase the whole flash (otherwise only the sectors the image uses)"},
     {kProgram, "Program"},
@@ -140,6 +141,11 @@ const Entry kEnglish[] = {
     {kMemoryNotReadable, " (memory not readable while running)"},
     {kNoFlashDriverWarning,
      "Warning: the debugger has no flash driver for this chip; upload its FLM with Settings > Upload algorithm"},
+    {kRttStarted, "RTT {0}: channel 0 goes to the Debug (printf) Viewer (View > Serial Windows)"},
+    {kRttCannotConnect, "RTT: {0}; the Debug (printf) Viewer gets no RTT output"},
+    {kRttClosed,
+     "RTT: the debugger closed the connection (another RTT client connected?); "
+     "the Debug (printf) Viewer gets no more RTT output"},
 
     {kErrNoAnswer, "no answer from the GDB server at {0}"},
     {kErrNoTarget, "the debugger cannot reach the target (check the wiring and the target's power)"},
@@ -173,6 +179,7 @@ const Entry kChinese[] = {
     {kPortLabel, "端口:"},
     {kScanHint, "扫描可列出本网络中的调试器"},
     {kResetOnStart, "调试会话开始时复位并停住目标"},
+    {kRttPrintf, "RTT 输出到 Debug (printf) Viewer 窗口"},
     {kFlashGroup, "Flash 下载 (Load)"},
     {kEraseAll, "擦除整片 Flash（否则只擦除镜像用到的扇区）"},
     {kProgram, "编程"},
@@ -270,6 +277,9 @@ const Entry kChinese[] = {
     {kCoreWithFpu, "{0}（带 FPU）"},
     {kMemoryNotReadable, "（运行时无法读取内存）"},
     {kNoFlashDriverWarning, "警告：调试器没有此芯片的 Flash 驱动，请用 Settings 里的“上传算法”上传它的 FLM"},
+    {kRttStarted, "RTT {0}：通道 0 输出到 Debug (printf) Viewer 窗口（View > Serial Windows）"},
+    {kRttCannotConnect, "RTT：{0}，Debug (printf) Viewer 不会有 RTT 输出"},
+    {kRttClosed, "RTT：调试器关闭了连接（有别的 RTT 客户端连上了？），Debug (printf) Viewer 不再有 RTT 输出"},
 
     {kErrNoAnswer, "{0} 上的 GDB server 没有应答"},
     {kErrNoTarget, "调试器连接不到目标（请检查接线和目标供电）"},

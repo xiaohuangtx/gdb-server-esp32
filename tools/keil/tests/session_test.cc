@@ -1,15 +1,18 @@
-// Tests of the driver's protocol layer (DebugSession, GdbClient, DriverConfig),
+// Tests of the driver's protocol layer (DebugSession, GdbClient, DriverConfig, RttPrintf),
 // natively, against tests/fake_gdb_server.py. Run by tests/run_tests.py.
 
 #include "debug_session.h"
 #include "driver_config.h"
 #include "i18n.h"
 #include "mdns.h"
+#include "rtt_printf.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -59,6 +62,75 @@ void TestConfig() {
     CHECK(d.reset_after_connect && !d.erase_all && d.program && d.verify && d.reset_run);
     CHECK(DriverConfig::Parse(nullptr).host.empty());
     CHECK_EQ(DriverConfig::Parse("-P99999").port, 3333);
+
+    // RTT to the printf viewer: off by default, on the debugger's RTT port
+    CHECK(!d.rtt_printf);
+    CHECK_EQ(d.rtt_port, 19021);
+    DriverConfig r = DriverConfig::Parse("-Hx -P4444 -R1 -T1 -TP19555");
+    CHECK(r.rtt_printf);
+    CHECK_EQ(r.rtt_port, 19555);
+    CHECK_EQ(r.port, 4444);
+    CHECK(r.reset_after_connect);
+    CHECK(r.Format().find(" -T1 -TP19555") != std::string::npos);
+    CHECK(DriverConfig::Parse(r.Format().c_str()).Format() == r.Format());
+    CHECK_EQ(DriverConfig::Parse("-T1 -TP0").rtt_port, 19021);
+    CHECK(!DriverConfig::Parse("-T0 -TP19555").rtt_printf);
+}
+
+// What the printf viewer cannot show is dropped, also when split across pieces
+void TestRttFilter() {
+    auto filter = [](RttFilter& f, const std::string& text) { return f.Filter(text.data(), text.size()); };
+    RttFilter f;
+    CHECK(filter(f, "a\x1b[1;31mred\x1b[0m b") == "ared b");
+    CHECK(filter(f, "\xff" "1one\xff" "0zero\r\n") == "onezero\r\n");
+    std::string all = "x\x1b[2Jy\xff" "Fz";
+    for (size_t split = 0; split <= all.size(); split++) {
+        RttFilter g;
+        std::string out = filter(g, all.substr(0, split));  // In order: the filter keeps state
+        out += filter(g, all.substr(split));
+        CHECK(out == "xyz");
+    }
+    RttFilter esc;
+    CHECK(filter(esc, "\x1b" "7k") == "k");  // ESC 7: two bytes
+    RttFilter broken;
+    CHECK(filter(broken, "\x1b[1\nok") == "\nok");  // Broken off: the rest is text
+    RttFilter other;
+    CHECK(filter(other, "\xd6\xd0\xce\xc4") == "\xd6\xd0\xce\xc4");  // Other code pages pass as they are
+}
+
+// The fake RTT port sends the payload, then closes (as for another client)
+void TestRtt(int port) {
+    RttPrintf rtt;
+    std::mutex mutex;
+    std::string received;
+    std::atomic<bool> closed{false};
+    std::string error;
+    CHECK(rtt.Start(
+        "127.0.0.1", port,
+        [&](const std::string& text) {
+            std::lock_guard<std::mutex> lock(mutex);
+            received += text;
+        },
+        [&]() { closed = true; }, &error));
+    for (int i = 0; i < 300 && !closed; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(closed);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        CHECK(received == "boot OK\r\nterm 1\r\nback\r\n");
+    }
+    int waits = 0;
+    rtt.Stop([&]() { waits++; });
+    CHECK(!rtt.IsRunning());
+    rtt.Stop();  // Twice is fine
+
+    // Nothing listening: Start says why
+    RttPrintf none;
+    error.clear();
+    CHECK(!none.Start("127.0.0.1", 1, nullptr, nullptr, &error));
+    CHECK(!error.empty());
+    CHECK(!none.IsRunning());
 }
 
 // Every language has every text, English is the default
@@ -371,10 +443,11 @@ void TestMdns(int mdns_port, int gdb_port) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: session_test <port> [<port without target> [<mDNS port>]]\n");
+        fprintf(stderr, "usage: session_test <port> [<port without target> [<mDNS port> [<RTT port>]]]\n");
         return 2;
     }
     TestConfig();
+    TestRttFilter();
     TestTexts();
     TestParsers();
     TestSession(atoi(argv[1]));
@@ -384,6 +457,9 @@ int main(int argc, char** argv) {
     TestNoServer();
     if (argc > 3) {
         TestMdns(atoi(argv[3]), atoi(argv[1]));
+    }
+    if (argc > 4) {
+        TestRtt(atoi(argv[4]));
     }
     printf("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

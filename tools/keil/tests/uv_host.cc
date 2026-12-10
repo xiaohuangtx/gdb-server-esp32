@@ -75,6 +75,8 @@ UL32 cur_pc = 0;
 HWND window;
 UINT uv_message;
 std::string output;       // Command / build window
+std::string printf_view;  // Debug (printf) Viewer (serial window #4)
+int other_serial = 0;     // Output to the other serial windows
 std::string message_box;  // Last message box
 bool terminated = false;  // MSG_UV2_TERMINATE received
 REGDSC register_copy;  // µVision copies it (the driver's is on its stack)
@@ -100,6 +102,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
             }
         } else if (wparam == MSG_UV2_TERMINATE) {
             terminated = true;
+        } else if (wparam == MSG_UV2_SERBOUT) {
+            const auto* out = reinterpret_cast<const SerAS*>(lparam);
+            if (out->n1 == 3) {
+                printf_view.append(reinterpret_cast<const char*>(out->v.pS), out->n2);
+            } else {
+                other_serial++;
+            }
         }
         return 0;
     }
@@ -254,6 +263,8 @@ void Connect(const char* args, bool flash_load) {
     ioc.FlashLoad = flash_load ? 1 : 0;
     strcpy(dbg.TargArgs, args);
     output.clear();
+    printf_view.clear();
+    other_serial = 0;
     message_box.clear();
     terminated = false;
     registers = nullptr;
@@ -510,6 +521,8 @@ void TestFlashLoad(const std::string& target) {
 // helper thread, as a user would
 bool language_default = false;
 bool language_switched = false;
+bool rtt_port_disabled = false;
+bool rtt_port_enabled = false;
 
 DWORD WINAPI DialogUser(LPVOID) {
     for (int i = 0; i < 100; i++) {
@@ -531,6 +544,11 @@ DWORD WINAPI DialogUser(LPVOID) {
             SetDlgItemTextA(dialog, 1001, "gdb-abc123.local");  // IDC_HOST
             SetDlgItemTextA(dialog, 1002, "3344");              // IDC_PORT
             SendDlgItemMessageA(dialog, 1013, BM_SETCHECK, BST_UNCHECKED, 0);  // IDC_RESET_RUN
+            // RTT to the printf viewer: its port can be edited once it is ticked
+            rtt_port_disabled = !IsWindowEnabled(GetDlgItem(dialog, 1016));       // IDC_RTT_PORT
+            SendDlgItemMessageA(dialog, 1015, BM_CLICK, 0, 0);                    // IDC_RTT_PRINTF
+            rtt_port_enabled = IsWindowEnabled(GetDlgItem(dialog, 1016)) != FALSE;
+            SetDlgItemTextA(dialog, 1016, "19555");
             SendMessageA(dialog, WM_COMMAND, IDOK, 0);
             return 1;
         }
@@ -558,6 +576,8 @@ void TestSettingsDialog() {
     CHECK(strstr(value, "-Hgdb-abc123.local") != nullptr);
     CHECK(strstr(value, "-P3344") != nullptr);
     CHECK(strstr(value, "-FR0") != nullptr);
+    CHECK(strstr(value, "-T1 -TP19555") != nullptr);
+    CHECK(rtt_port_disabled && rtt_port_enabled);
     CHECK(language_default);
     CHECK(language_switched);
     // The language is the user's, not the project's: kept in the registry
@@ -802,11 +822,78 @@ void TestLostConnection(const std::string& target) {
     dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
 }
 
+template <typename F>
+bool PumpUntil(F done, DWORD ms) {
+    DWORD end = GetTickCount() + ms;
+    while (!done()) {
+        if (static_cast<int>(end - GetTickCount()) < 0) {
+            return false;
+        }
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
+        Pump();
+    }
+    return true;
+}
+
+// RTT channel 0 in the Debug (printf) Viewer. 'streaming': the fake RTT port
+// keeps sending (the session ends while it does); 'closing': it closes the
+// connection, as the debugger does when another RTT client connects.
+void TestRtt(const std::string& target, const std::string& streaming, const std::string& closing) {
+    const std::string expected = "boot OK\r\nterm 1\r\nback\r\n";
+    printf("rtt to the printf viewer\n");
+    Connect(("-H127.0.0.1 -P" + target + " -R1 -T1 -TP" + streaming).c_str(), false);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    CHECK(output.find("RTT 127.0.0.1:" + streaming) != std::string::npos);
+    CHECK(PumpUntil([&] { return printf_view.find("tick\r\ntick\r\n") != std::string::npos; }, 5000));
+    CHECK(printf_view.rfind(expected, 0) == 0);
+    // Also while the target runs (the reader sends while µVision's GUI thread waits for Go)
+    size_t before = printf_view.size();
+    CHECK(Go(AG_GOFORBRK, 0, 0, [] {
+        PumpFor(300);
+        dll_AG_GoStep(AG_STOPRUN, 0, nullptr);
+    }));
+    CHECK(printf_view.size() > before);
+    CHECK_EQ(other_serial, 0);
+    DWORD start = GetTickCount();
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);  // Ends the reader while it sends
+    CHECK(GetTickCount() - start < 2000);
+    size_t after = printf_view.size();
+    PumpFor(200);
+    CHECK_EQ(printf_view.size(), after);  // Nothing once the session is over
+
+    Connect(("-H127.0.0.1 -P" + target + " -R1 -T1 -TP" + closing).c_str(), false);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    CHECK(PumpUntil([&] { return output.find("closed the connection") != std::string::npos; }, 5000));
+    CHECK(printf_view == expected);
+    CHECK(message_box.empty());
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+
+    // Nothing listening: said in the command window, debugging goes on
+    Connect(("-H127.0.0.1 -P" + target + " -R1 -T1 -TP1").c_str(), false);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    printf("%s", output.c_str());
+    CHECK(output.find("RTT: cannot connect to 127.0.0.1:1") != std::string::npos);
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+
+    // Not ticked, or a flash download: no RTT
+    Connect(("-H127.0.0.1 -P" + target + " -R1 -T0 -TP" + streaming).c_str(), false);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    PumpFor(200);
+    CHECK(printf_view.empty());
+    CHECK(output.find("RTT") == std::string::npos);
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+    Connect(("-H127.0.0.1 -P" + target + " -T1 -TP" + streaming).c_str(), true);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    PumpFor(200);
+    CHECK(printf_view.empty());
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        printf("usage: uv_host <GdbEsp32.dll> <port>\n");
+        printf("usage: uv_host <GdbEsp32.dll> <port> [<project> <http port> [<RTT port> <closing RTT port>]]\n");
         return 2;
     }
     HMODULE dll = LoadLibraryA(argv[1]);
@@ -848,6 +935,9 @@ int main(int argc, char** argv) {
     TestScan();
     if (argc > 4) {
         TestUploadAlgorithm(argv[3], argv[4]);
+    }
+    if (argc > 6) {
+        TestRtt(port, argv[5], argv[6]);
     }
     TestLanguage(port);
     TestLostConnection(port);

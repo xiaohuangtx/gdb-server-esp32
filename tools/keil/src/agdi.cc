@@ -9,6 +9,7 @@
 #include "driver.h"
 #include "i18n.h"
 #include "register_view.h"
+#include "rtt_printf.h"
 #include "setup_dialog.h"
 
 #include <chrono>
@@ -78,6 +79,8 @@ std::string play_dead_message;
 std::mutex output_mutex;
 std::string pending_output;
 
+RttPrintf rtt;  // RTT to the Debug (printf) Viewer
+
 bool cycles_available = false;
 uint32_t cycles_last = 0;
 uint64_t cycles_total = 0;
@@ -130,7 +133,51 @@ void CheckConnection() {
     }
 }
 
+// Serial window #4 of µVision (n1 = 3) is the Debug (printf) Viewer
+void PrintfViewerOut(const std::string& text) {
+    if (main_window == nullptr) {
+        return;
+    }
+    struct SerAS out;
+    memset(&out, 0, sizeof(out));
+    out.n1 = 3;
+    out.n2 = static_cast<DWORD>(text.size());
+    out.v.pS = const_cast<SC8*>(reinterpret_cast<const SC8*>(text.data()));
+    SendMessage(main_window, uv_message, MSG_UV2_SERBOUT, reinterpret_cast<LPARAM>(&out));
+}
+
+// RTT channel 0 to the Debug (printf) Viewer, if chosen in the settings
+void StartRtt() {
+    if (!config.rtt_printf) {
+        return;
+    }
+    std::string address = config.host + ":" + std::to_string(config.rtt_port);
+    std::string error;
+    bool ok = rtt.Start(
+        config.host, config.rtt_port, PrintfViewerOut,
+        []() {
+            if (!play_dead) {  // Lost with the GDB connection: that message says it
+                PrintText(i18n::Get(i18n::kRttClosed));
+                Flush();
+            }
+        },
+        &error);
+    PrintText(ok ? i18n::Format(i18n::kRttStarted, {address}) : i18n::Format(i18n::kRttCannotConnect, {error}));
+}
+
+// The reader may be sending to µVision's window: on its thread, take those
+// messages while waiting, or both would wait for each other
+void StopRtt() {
+    rtt.Stop([]() {
+        if (OnGuiThread()) {
+            MSG msg;
+            PeekMessage(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        }
+    });
+}
+
 void CloseSession() {
+    StopRtt();
     if (session != nullptr) {
         session->Close();
         delete session;
@@ -890,6 +937,7 @@ U32 _EXPO_ AG_Init(U16 nCode, void* vp) {
                     register_view::Install(session->GetCoreInfo());
                     EnableCycles();
                     CurrentPc();
+                    StartRtt();
                 }
             }
             Flush();

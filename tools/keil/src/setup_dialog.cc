@@ -87,6 +87,8 @@ void ApplyLanguage(HWND dialog, DialogState* state) {
         {IDC_PORT_LABEL, i18n::kPortLabel},
         {IDC_SCAN_HINT, i18n::kScanHint},
         {IDC_RESET, i18n::kResetOnStart},
+        {IDC_RTT_PRINTF, i18n::kRttPrintf},
+        {IDC_RTT_PORT_LABEL, i18n::kPortLabel},
         {IDC_FLASH_GROUP, i18n::kFlashGroup},
         {IDC_ERASE_ALL, i18n::kEraseAll},
         {IDC_PROGRAM, i18n::kProgram},
@@ -246,16 +248,27 @@ void MeasureDeviceItem(HWND dialog, MEASUREITEMSTRUCT* item) {
     item->itemHeight = static_cast<UINT>(metrics.tmHeight + 4);
 }
 
+// The RTT port only matters with the RTT output on
+void UpdateRttPort(HWND dialog) {
+    bool on = IsDlgButtonChecked(dialog, IDC_RTT_PRINTF) == BST_CHECKED;
+    EnableWindow(GetDlgItem(dialog, IDC_RTT_PORT_LABEL), on);
+    EnableWindow(GetDlgItem(dialog, IDC_RTT_PORT), on);
+}
+
 void Load(HWND dialog, const DriverConfig& config) {
     SetDlgItemTextA(dialog, IDC_HOST, config.host.c_str());
     SetDlgItemInt(dialog, IDC_PORT, static_cast<UINT>(config.port), FALSE);
     CheckDlgButton(dialog, IDC_RESET, config.reset_after_connect ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dialog, IDC_RTT_PRINTF, config.rtt_printf ? BST_CHECKED : BST_UNCHECKED);
+    SetDlgItemInt(dialog, IDC_RTT_PORT, static_cast<UINT>(config.rtt_port), FALSE);
+    UpdateRttPort(dialog);
     CheckDlgButton(dialog, IDC_ERASE_ALL, config.erase_all ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_PROGRAM, config.program ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_VERIFY, config.verify ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_RESET_RUN, config.reset_run ? BST_CHECKED : BST_UNCHECKED);
     SendDlgItemMessageA(dialog, IDC_HOST, CB_LIMITTEXT, 200, 0);
     SendDlgItemMessageA(dialog, IDC_PORT, EM_LIMITTEXT, 5, 0);
+    SendDlgItemMessageA(dialog, IDC_RTT_PORT, EM_LIMITTEXT, 5, 0);
 }
 
 void LoadLanguage(HWND dialog, DialogState* state) {
@@ -284,9 +297,21 @@ bool Save(HWND dialog, const DialogState* state, DriverConfig* config) {
         ShowError(dialog, Tr(state, i18n::kBadPort));
         return false;
     }
+    bool rtt_printf = IsDlgButtonChecked(dialog, IDC_RTT_PRINTF) == BST_CHECKED;
+    UINT rtt_port = GetDlgItemInt(dialog, IDC_RTT_PORT, &ok, FALSE);
+    if (!ok || rtt_port == 0 || rtt_port > 65535) {
+        if (rtt_printf) {
+            ShowError(dialog, Tr(state, i18n::kBadPort));
+            SetFocus(GetDlgItem(dialog, IDC_RTT_PORT));
+            return false;
+        }
+        rtt_port = static_cast<UINT>(config->rtt_port);  // Not used: keep what it was
+    }
     config->host = host;
     config->port = static_cast<int>(port);
     config->reset_after_connect = IsDlgButtonChecked(dialog, IDC_RESET) == BST_CHECKED;
+    config->rtt_printf = rtt_printf;
+    config->rtt_port = static_cast<int>(rtt_port);
     config->erase_all = IsDlgButtonChecked(dialog, IDC_ERASE_ALL) == BST_CHECKED;
     config->program = IsDlgButtonChecked(dialog, IDC_PROGRAM) == BST_CHECKED;
     config->verify = IsDlgButtonChecked(dialog, IDC_VERIFY) == BST_CHECKED;
@@ -329,6 +354,9 @@ INT_PTR CALLBACK DialogProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
             switch (LOWORD(wparam)) {
                 case IDC_SCAN:
                     StartScan(dialog, state);
+                    return TRUE;
+                case IDC_RTT_PRINTF:
+                    UpdateRttPort(dialog);
                     return TRUE;
                 case IDC_HOST:
                     if (HIWORD(wparam) == CBN_SELCHANGE) {

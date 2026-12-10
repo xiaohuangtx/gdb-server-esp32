@@ -26,13 +26,14 @@ sys.path.insert(0, HERE)
 from fake_gdb_server import FLASH, SECTOR, FakeGdbServer  # noqa: E402
 from fake_admin import FakeAdmin  # noqa: E402
 from fake_mdns import FakeMdns  # noqa: E402
+from fake_rtt import FakeRtt  # noqa: E402
 import test_install  # noqa: E402
 
 FLM_FIXTURE = os.path.join(ROOT, "..", "skill", "tests", "fixtures", "flm", "test.FLM")
 UPLOAD_SOURCES = ["tests/upload_test.cc", "src/flm.cc", "src/flm_upload.cc", "src/http_client.cc", "src/json.cc",
                   "src/keil_project.cc", "src/tcp_socket.cc", "src/mdns.cc", "src/i18n.cc"]
 SOURCES = ["tests/session_test.cc", "src/debug_session.cc", "src/gdb_client.cc", "src/tcp_socket.cc",
-           "src/mdns.cc", "src/driver_config.cc", "src/i18n.cc"]
+           "src/mdns.cc", "src/driver_config.cc", "src/i18n.cc", "src/rtt_printf.cc"]
 WHISKY_WINE = os.path.expanduser(
     "~/Library/Application Support/com.isaacmarovitz.Whisky/Libraries/Wine/bin/wine64")
 # Arch: MinGW prefix
@@ -52,9 +53,11 @@ def native_tests(tmp):
     no_target = FakeGdbServer()
     no_target.no_target = True
     responder = FakeMdns()
-    ok = subprocess.run([exe, str(server.port), str(no_target.port), str(responder.port)],
+    rtt = FakeRtt(close_after=0.2)
+    ok = subprocess.run([exe, str(server.port), str(no_target.port), str(responder.port), str(rtt.port)],
                         timeout=120).returncode == 0
     responder.close()
+    rtt.close()
 
     # Sector erase: only the sectors the image touches (0x200..0xDB8 and 0xFF00..)
     expected = [(FLASH, 4 * SECTOR), (FLASH + 0xFC00, SECTOR)]
@@ -152,8 +155,11 @@ def driver_tests(tmp):
         server = FakeGdbServer()
         responder = FakeMdns()
         admin = FakeAdmin(password="s3cret")  # "Upload algorithm" stores the algorithm in it
+        rtt = FakeRtt()  # Keeps sending
+        rtt_closing = FakeRtt(close_after=0.2)
         env["GDBESP32_MDNS"] = "127.0.0.1:%d" % responder.port  # The dialog's Scan asks it
-        result = subprocess.run([wine, host, dll, str(server.port), windows_path(project), str(admin.port)],
+        result = subprocess.run([wine, host, dll, str(server.port), windows_path(project), str(admin.port),
+                                 str(rtt.port), str(rtt_closing.port)],
                                 env=env, timeout=300,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         lines = [line for line in result.stdout.splitlines() if not line.startswith("wineserver:")]
@@ -167,6 +173,8 @@ def driver_tests(tmp):
         server.close()
         responder.close()
         admin.close()
+        rtt.close()
+        rtt_closing.close()
     return ok
 
 
