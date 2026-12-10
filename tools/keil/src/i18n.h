@@ -115,6 +115,7 @@ enum Text {
     kCoreWithFpu,  // {0} core
     kMemoryNotReadable,
     kNoFlashDriverWarning,
+    kFlashDiffersWarning,  // {0} address
     kRttStarted,        // {0} host:port
     kRttCannotConnect,  // {0} error
     kRttClosed,

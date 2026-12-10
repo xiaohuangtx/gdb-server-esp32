@@ -141,6 +141,9 @@ const Entry kEnglish[] = {
     {kMemoryNotReadable, " (memory not readable while running)"},
     {kNoFlashDriverWarning,
      "Warning: the debugger has no flash driver for this chip; upload its FLM with Settings > Upload algorithm"},
+    {kFlashDiffersWarning,
+     "Warning: the flash at {0} does not hold the program being debugged; download it first "
+     "(Load / F8, or tick Update Target before Debugging under Options for Target > Utilities)"},
     {kRttStarted, "RTT {0}: channel 0 goes to the Debug (printf) Viewer (View > Serial Windows)"},
     {kRttCannotConnect, "RTT: {0}; the Debug (printf) Viewer gets no RTT output"},
     {kRttClosed,
@@ -277,6 +280,9 @@ const Entry kChinese[] = {
     {kCoreWithFpu, "{0}（带 FPU）"},
     {kMemoryNotReadable, "（运行时无法读取内存）"},
     {kNoFlashDriverWarning, "警告：调试器没有此芯片的 Flash 驱动，请用 Settings 里的“上传算法”上传它的 FLM"},
+    {kFlashDiffersWarning,
+     "警告：{0} 处的 Flash 与正在调试的程序不一致，请先下载程序（Load / F8，或在 Options for Target > Utilities "
+     "勾选 Update Target before Debugging）"},
     {kRttStarted, "RTT {0}：通道 0 输出到 Debug (printf) Viewer 窗口（View > Serial Windows）"},
     {kRttCannotConnect, "RTT：{0}，Debug (printf) Viewer 不会有 RTT 输出"},
     {kRttClosed, "RTT：调试器关闭了连接（有别的 RTT 客户端连上了？），Debug (printf) Viewer 不再有 RTT 输出"},

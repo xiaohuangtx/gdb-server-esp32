@@ -155,6 +155,8 @@ public:
     // Compares the target with the image by CRC; *mismatch: start of a differing block
     bool VerifyImage(const Image& image, const Progress& progress, bool* match, uint32_t* mismatch,
                      std::string* error);
+    // Whether the target holds these bytes, by CRC (target halted)
+    bool Holds(uint32_t address, const uint8_t* data, uint32_t length, bool* match);
 
     // CRC as GDB computes it for qCRC
     static uint32_t Crc32(uint32_t crc, const uint8_t* data, size_t length);
@@ -175,6 +177,7 @@ private:
                      uint32_t* error_address);
     bool ReadCached(uint32_t address, uint8_t* data, uint32_t length, uint32_t* error_address);
     bool MonitorLocked(const std::string& command, std::string* output);
+    bool CrcLocked(uint32_t address, uint32_t length, uint32_t* crc);
     void Fail(const std::string& error);
 
     GdbClient control_;

@@ -71,6 +71,7 @@ volatile bool bp_changed = false;   // Breakpoints changed while running
 bool skip_bkpt = false;             // Step over a BKPT instruction at the PC
 bool multiple_step = false;         // HLL step in progress (µVision steps repeatedly)
 uint32_t go_until = 0xFFFFFFFF;     // Temporary breakpoint of the current Go
+bool flash_differs_warned = false;  // Loaded program not in the flash: said once per session
 
 bool play_dead = false;  // The connection is gone: the driver stops
 bool play_dead_done = false;
@@ -917,6 +918,7 @@ U32 _EXPO_ AG_Init(U16 nCode, void* vp) {
             stop_run = false;
             bp_changed = false;
             go_until = 0xFFFFFFFF;
+            flash_differs_warned = false;
             memset(&supp, 0, sizeof(supp));
             supp.MemAccR = 1;     // Memory while running: through the watch connection
             supp.RegAccR = 0;     // Registers only while halted
@@ -1058,19 +1060,34 @@ U32 _EXPO_ AG_MemAcc(U16 nCode, UC8* pB, GADR* pA, UL32 nMany) {
             break;
         case AG_WRITE:
         case AG_WROPC: {
-            // Loading the application for debugging: the flash was programmed
-            // by the flash download, only RAM parts are written
-            bool skip_flash = nCode == AG_WROPC && pio->Loading;
+            // Memory writes cannot program flash (the flash download does):
+            // writing to it succeeds when it already holds the data. Loading
+            // the application for debugging writes code (AG_WROPC) and
+            // read-only data such as the vector table (AG_WRITE).
             uint32_t address = pA->Adr;
             UL32 done = 0;
             pA->ErrAdr = 0;
             while (done < nMany) {
                 UL32 n = 0;
-                bool flash = skip_flash && session->InFlash(address + done);
-                while (done + n < nMany && (skip_flash && session->InFlash(address + done + n)) == flash) {
+                bool flash = session->InFlash(address + done);
+                while (done + n < nMany && session->InFlash(address + done + n) == flash) {
                     n++;
                 }
-                if (!flash && !session->WriteMemory(address + done, pB + done, n, &failed)) {
+                if (flash) {
+                    bool match = false;
+                    bool checked = session->Holds(address + done, pB + done, n, &match);
+                    if (pio->Loading) {
+                        // Only a warning: debugging goes on with what the flash holds
+                        if (checked && !match && !flash_differs_warned) {
+                            flash_differs_warned = true;
+                            PrintText(i18n::Format(i18n::kFlashDiffersWarning, {Hex(address + done)}));
+                        }
+                    } else if (!checked || !match) {
+                        pA->ErrAdr = address + done;
+                        error = AG_WRFAILED;
+                        break;
+                    }
+                } else if (!session->WriteMemory(address + done, pB + done, n, &failed)) {
                     pA->ErrAdr = failed;
                     error = AG_WRFAILED;
                     break;

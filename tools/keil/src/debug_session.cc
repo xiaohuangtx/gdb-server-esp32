@@ -756,13 +756,11 @@ bool DebugSession::VerifyImage(const Image& image, const Progress& progress, boo
         for (size_t pos = 0; pos < data.size(); pos += kCrcBlock) {
             uint32_t n = static_cast<uint32_t>(std::min<size_t>(kCrcBlock, data.size() - pos));
             uint32_t at = address + static_cast<uint32_t>(pos);
-            std::string reply;
-            if (!ControlCommand("qCRC:" + Hex32(at) + "," + Hex32(n), &reply, kCrcTimeoutMs) || reply.empty() ||
-                reply[0] != 'C') {
+            uint32_t crc = 0;
+            if (!CrcLocked(at, n, &crc)) {
                 *error = i18n::Format(i18n::kErrReadBackFailed, {"0x" + Hex32(at)});
                 return false;
             }
-            uint32_t crc = static_cast<uint32_t>(strtoul(reply.c_str() + 1, nullptr, 16));
             if (crc != Crc32(0xFFFFFFFF, &data[pos], n)) {
                 *match = false;
                 *mismatch = at;
@@ -772,5 +770,25 @@ bool DebugSession::VerifyImage(const Image& image, const Progress& progress, boo
             if (progress) progress(done, total);
         }
     }
+    return true;
+}
+
+bool DebugSession::CrcLocked(uint32_t address, uint32_t length, uint32_t* crc) {
+    std::string reply;
+    if (!ControlCommand("qCRC:" + Hex32(address) + "," + Hex32(length), &reply, kCrcTimeoutMs) || reply.empty() ||
+        reply[0] != 'C') {
+        return false;
+    }
+    *crc = static_cast<uint32_t>(strtoul(reply.c_str() + 1, nullptr, 16));
+    return true;
+}
+
+bool DebugSession::Holds(uint32_t address, const uint8_t* data, uint32_t length, bool* match) {
+    std::lock_guard<std::mutex> lock(control_mutex_);
+    uint32_t crc = 0;
+    if (running_ || !CrcLocked(address, length, &crc)) {
+        return false;
+    }
+    *match = crc == Crc32(0xFFFFFFFF, data, length);
     return true;
 }

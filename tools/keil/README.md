@@ -62,6 +62,7 @@ Keil MDK 的调试驱动（AGDI DLL），直接连接调试器的 GDB server（T
 2. **Options for Target → Utilities**：勾选 **Use Debug Driver**，点 **Settings** 设置下载选项（擦除、编程、校验、复位运行）。
    Flash Download 页的 Programming Algorithm 列表不起作用：编程用的是存在调试器里的 FLM。
 3. 之后照常用 **Load**（F8）下载、**Start Debug Session**（Ctrl+F5）调试。
+   开始调试时 µVision 会加载程序：Flash 部分不写，只核对调试器上的内容（CRC）；Flash 里不是这个程序时，Command 窗口会提示先下载。
 
 扫描不到时：电脑和调试器要在同一个网段（mDNS 组播不跨路由器），否则直接填 IP。
 `.local` 名字由驱动自己用 mDNS 解析，不依赖 Windows 是否支持 `.local`。

@@ -56,6 +56,7 @@ using AllRegFn = U32 (*)(U16, void*);
 using RegAccFn = U32 (*)(U16, U32, GVAL*);
 using BreakFuncFn = AG_BP* (*)(U16, U16, GADR*, AG_BP*);
 using GoStepFn = U32 (*)(U16, U32, GADR*);
+using MemAccXFn = U32 (*)(ACCMEMX*);
 
 EnumFn dll_EnumUvARM7;
 CapFn dll_DllUv3Cap;
@@ -65,6 +66,7 @@ AllRegFn dll_AG_AllReg;
 RegAccFn dll_AG_RegAcc;
 BreakFuncFn dll_AG_BreakFunc;
 GoStepFn dll_AG_GoStep;
+MemAccXFn dll_AG_MemAccX;
 
 // µVision's side
 struct bom ioc;
@@ -243,6 +245,19 @@ U32 ReadWord(UL32 address, U32* error = nullptr) {
     U32 e = dll_AG_MemAcc(AG_READ, reinterpret_cast<UC8*>(&value), &a, 4);
     if (error) *error = e;
     return value;
+}
+
+// Straight to the target's memory, as AG_MemAccX does
+bool RawWrite(UL32 address, UC8* data, DWORD length) {
+    ACCMEMX x;
+    memset(&x, 0, sizeof(x));
+    x.accCmd = ACCMX_WRITE;
+    x.accSize = ACCMX_ANYSZ;
+    x.accType = ACCMX_TYPE_MEM;
+    x.nAddr = address;
+    x.nMany = length;
+    x.pB8 = data;
+    return dll_AG_MemAccX(&x) == ACCMX_DONE;
 }
 
 U32 Reg(U32 number) {
@@ -455,9 +470,10 @@ void TestDebugSession(const std::string& target) {
     CHECK(dll_AG_BreakFunc(AG_BF_ACCEPT, 0, &ca, &cond) == reinterpret_cast<AG_BP*>(static_cast<uintptr_t>(0xFFFFFFFF)));
 
     // BKPT instruction: stops there, the next Go steps over it
+    // planted with a raw write: the fake target's flash takes it, a real one would not
     a.Adr = kFlash + 0x80;
     UC8 bkpt[2] = {0x00, 0xBE};
-    CHECK_EQ(dll_AG_MemAcc(AG_WRITE, bkpt, &a, 2), 0);
+    CHECK(RawWrite(kFlash + 0x80, bkpt, 2));
     CHECK(Go(AG_GOFORBRK));
     CHECK_EQ(cur_pc, kFlash + 0x80);
     counter = ReadWord(kCounter);
@@ -465,23 +481,43 @@ void TestDebugSession(const std::string& target) {
     CHECK_EQ(cur_pc, kFlash + 0x80);
     CHECK(ReadWord(kCounter) > counter);
     UC8 erased[2] = {0xFF, 0xFF};
-    dll_AG_MemAcc(AG_WRITE, erased, &a, 2);
+    CHECK(RawWrite(kFlash + 0x80, erased, 2));
 
     // Reset
     dll_AG_Init(AG_EXECITEM | AG_RESET, nullptr);
     CHECK_EQ(cur_pc, kFlash);
 
-    // Loading the application for debugging: flash parts are left alone
+    // Loading the application for debugging: flash parts are left alone,
+    // code (AG_WROPC) and read-only data such as the vector table (AG_WRITE)
     ioc.Loading = 1;
     UC8 code[16];
     memset(code, 0x42, sizeof(code));
+    UC8 blank[16];
+    memset(blank, 0xFF, sizeof(blank));
+    output.clear();
     a.Adr = kFlash + 0x1000;
+    CHECK_EQ(dll_AG_MemAcc(AG_WRITE, blank, &a, sizeof(blank)), 0);  // What the flash holds
+    CHECK(output.find("does not hold") == std::string::npos);
     CHECK_EQ(dll_AG_MemAcc(AG_WROPC, code, &a, sizeof(code)), 0);
+    a.Adr = kFlash + 0x1100;
+    CHECK_EQ(dll_AG_MemAcc(AG_WRITE, code, &a, sizeof(code)), 0);
     a.Adr = kRam + 0x800;
     CHECK_EQ(dll_AG_MemAcc(AG_WROPC, code, &a, sizeof(code)), 0);
     ioc.Loading = 0;
     CHECK_EQ(ReadWord(kFlash + 0x1000), 0xFFFFFFFFu);
+    CHECK_EQ(ReadWord(kFlash + 0x1100), 0xFFFFFFFFu);
     CHECK_EQ(ReadWord(kRam + 0x800), 0x42424242u);
+    // The flash does not hold the program: said once
+    size_t warning = output.find("Warning: the flash at 0x08001000 does not hold");
+    CHECK(warning != std::string::npos);
+    CHECK(output.find("Warning: the flash", warning + 1) == std::string::npos);
+
+    // Writing to flash otherwise: fine when it already holds the data
+    a.Adr = kFlash + 0x1000;
+    CHECK_EQ(dll_AG_MemAcc(AG_WRITE, blank, &a, sizeof(blank)), 0);
+    CHECK_EQ(dll_AG_MemAcc(AG_WRITE, code, &a, sizeof(code)), AG_WRFAILED);
+    CHECK_EQ(a.ErrAdr, kFlash + 0x1000);
+    CHECK_EQ(ReadWord(kFlash + 0x1000), 0xFFFFFFFFu);
 
     // End: settings go back to the project
     memset(dbg.TargArgs, 0, sizeof(dbg.TargArgs));
@@ -910,8 +946,9 @@ int main(int argc, char** argv) {
     LOAD(AG_RegAcc);
     LOAD(AG_BreakFunc);
     LOAD(AG_GoStep);
+    LOAD(AG_MemAccX);
     if (!dll_EnumUvARM7 || !dll_DllUv3Cap || !dll_AG_Init || !dll_AG_MemAcc || !dll_AG_AllReg || !dll_AG_RegAcc || !dll_AG_BreakFunc ||
-        !dll_AG_GoStep) {
+        !dll_AG_GoStep || !dll_AG_MemAccX) {
         printf("missing exports\n");
         return 2;
     }
