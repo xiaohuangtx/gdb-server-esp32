@@ -1000,6 +1000,28 @@ void TestRunControl(const std::string& target) {
     CHECK(!terminated);
 }
 
+// The connection lost during a Go, noticed on the GUI thread too: the driver
+// shuts down once the Go is over, not under it
+void TestLostWhileRunning(const std::string& target) {
+    printf("lost connection while running\n");
+    Connect(("-H127.0.0.1 -P" + target + " -R1").c_str(), false);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    U32 error = 0;
+    CHECK(Go(AG_GOFORBRK, 0, 0, [&] {
+        PumpFor(200);
+        ReadWord(kDrop, &error);
+        for (int i = 0; i < 20; i++) {
+            ReadWord(kRam, &error);
+            PumpFor(10);
+        }
+    }));
+    ReadWord(kRam, &error);  // As µVision after a Go
+    PumpFor(100);
+    CHECK(message_box.find("connection to the debugger was lost") != std::string::npos);
+    CHECK(terminated);
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+}
+
 // RTT channel 0 in the Debug (printf) Viewer. 'streaming': the fake RTT port
 // keeps sending (the session ends while it does); 'closing': it closes the
 // connection, as the debugger does when another RTT client connects.
@@ -1108,6 +1130,7 @@ int main(int argc, char** argv) {
     }
     TestLanguage(port);
     TestLostConnection(port);
+    TestLostWhileRunning(port);
 
     printf("%d checks, %d failed\n", checks, failures);
     fflush(stdout);

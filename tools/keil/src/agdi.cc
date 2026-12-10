@@ -75,6 +75,10 @@ bool multiple_step = false;         // HLL step in progress (µVision steps repe
 uint32_t go_until = 0xFFFFFFFF;     // Temporary breakpoint of the current Go
 bool flash_differs_warned = false;  // Loaded program not in the flash: said once per session
 
+// AG_GoStep in progress (on µVision's execution thread): the session must not
+// be closed under it
+volatile bool in_go = false;
+
 bool play_dead = false;  // The connection is gone: the driver stops
 bool play_dead_done = false;
 std::string play_dead_message;
@@ -191,7 +195,8 @@ void CloseSession() {
 // Shuts the driver down once the connection is gone; only on µVision's GUI
 // thread, as the Arm template does
 void ExecPlayDead() {
-    if (!play_dead || play_dead_done || !OnGuiThread()) {
+    // During a Go: the next call on the GUI thread after it does it
+    if (!play_dead || play_dead_done || !OnGuiThread() || in_go) {
         return;
     }
     play_dead_done = true;
@@ -1447,6 +1452,7 @@ _EXPO_ U32 AG_GoStep(U16 nCode, U32 nSteps, GADR* pA) {
         }
         return 0;
     }
+    in_go = true;
     pio->hitbp.nAcc = HIT_NOREASON;
     switch (nCode) {
         case AG_NSTEP: {
@@ -1493,6 +1499,7 @@ _EXPO_ U32 AG_GoStep(U16 nCode, U32 nSteps, GADR* pA) {
     }
     CheckConnection();
     Flush();
+    in_go = false;
     ExecPlayDead();
     return 0;
 }
