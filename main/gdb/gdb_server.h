@@ -77,8 +77,8 @@ private:
         Session(int fd, std::string client) : client(std::move(client)), connection(fd) {}
         std::string client;  // IP address
         bool primary = false;
-        // Connected while no primary session was open: its first packet
-        // decides between primary and watch session
+        // Before its first packet, which decides between watch session and
+        // primary (or read-only) session
         bool pending = false;
         bool watch = false;  // Asked to watch ("gdbs-watch+")
         GdbConnection connection;

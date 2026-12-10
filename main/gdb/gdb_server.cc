@@ -179,10 +179,11 @@ void GdbServer::AcceptClients() {
 
         sessions_.push_back(std::make_unique<Session>(fd, client));
         Session& session = *sessions_.back();
+        // Its first packet decides (ServeSession): a watch request makes it a
+        // watch session, anything else halts the target and takes control if
+        // nobody has it, else leaves it read-only
+        session.pending = true;
         if (primary_ == nullptr) {
-            // Its first packet decides (ServeSession): a watch request leaves
-            // the target running, anything else halts it
-            session.pending = true;
             ESP_LOGI(TAG, "GDB connected from %s", client.c_str());
         } else {
             ESP_LOGI(TAG, "GDB connected from %s, read-only while %s has control", client.c_str(),
