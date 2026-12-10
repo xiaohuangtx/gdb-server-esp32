@@ -54,7 +54,10 @@ Stm32Protection::Info Stm32Protection::Read(Dap& dap, uint32_t cpuid, uint32_t r
     info.genuine_st = (rom_id >> 24) == 0 && ((rom_id >> 16) & 0x7F) == kJep106St;
     // Stm32Flash knows the F1 only as Cortex-M3
     info.f1 = ((cpuid >> 4) & 0xFFF) == 0xC23;
-    info.unlock_value = info.f1 && !info.genuine_st ? 0xA5 : 0xAA;
+    // "No protection": 0xA5 on every F1 (ST's own as well as GD32F10x,
+    // APM32F1 ...), 0xAA on the F0 / F3. An F1 cannot reload its option
+    // bytes, so there is no trying the other value there: it must be right.
+    info.unlock_value = info.f1 ? 0xA5 : 0xAA;
     uint8_t uid[12];
     if (dap.ReadMemory(info.f1 ? kUidF1 : kUidF0F3, uid, sizeof(uid))) {
         bool blank = true;

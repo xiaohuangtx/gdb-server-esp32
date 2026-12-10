@@ -550,7 +550,7 @@ a.tile:hover { border-color:var(--accent); }
       </details>
       <details class="notes"><summary><svg class="i"><use href="#i-info"/></svg>读保护</summary>
         <p>只支持 STM32F0 / F1 / F3 及兼容芯片（APM32、GD32 等）；其他芯片勾选「开启读保护」会报错，不会写入任何东西。</p>
-        <p>解除时芯片自己擦除整片 Flash；「无保护」的值 ST 原厂和 F0 兼容芯片是 0xAA，F1 兼容芯片（GD32F10x、APM32F1）多数是 0xA5，设备先试最可能的，不行再试另一个。</p>
+        <p>解除时芯片自己擦除整片 Flash；「无保护」的值 F0 / F3 是 0xAA（不行再试 0xA5），F1（含 GD32F10x、APM32F1 等兼容芯片）是 0xA5。</p>
         <p>开启时写入 0xBB（Level 1），保留 USER、DATA、写保护选项字节。设备从不写 0xCC（Level 2，永久锁死），写到一半断电也不会变成 0xCC。F1 系列的读保护变化要给目标重新上电才生效。</p>
       </details>
       <details class="notes"><summary><svg class="i"><use href="#i-info"/></svg>烧录过程</summary>
