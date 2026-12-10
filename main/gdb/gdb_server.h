@@ -104,6 +104,15 @@ private:
     bool HandleV(std::string& packet);
     void HandleMonitor(const std::string& command);
     void HandleBreakpoint(const std::string& packet);
+    // Software breakpoints are kept in memory while the target is halted: GDB
+    // clients that leave them in (Keil) read and write the code around them
+    // Reads show the original instructions instead of the BKPTs
+    void HideSwBreakpoints(uint32_t addr, uint8_t* data, size_t length) const;
+    // A write over a BKPT changes the original instruction, the BKPT stays
+    void KeepSwBreakpoints(uint32_t addr, uint8_t* data, size_t length);
+    // Puts the original back, unless the target overwrote the BKPT meanwhile
+    // (e.g. startup code copying functions to RAM). Probe locked and attached.
+    bool RestoreSwBreakpoint(uint32_t addr, uint16_t original);
 
     std::string ReadAllRegisters();
     bool WriteAllRegisters(const std::string& hex);

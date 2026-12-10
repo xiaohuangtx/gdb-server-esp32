@@ -235,7 +235,7 @@ void GdbServer::EndPrimary() {
         std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
         if (probe.Attach()) {
             for (auto& [addr, original] : sw_breakpoints_) {
-                probe.GetDap().WriteMemory(addr, reinterpret_cast<const uint8_t*>(&original), 2);
+                RestoreSwBreakpoint(addr, original);
             }
             FlashAbort();
         }
@@ -509,6 +509,7 @@ bool GdbServer::HandlePacket(std::string& packet) {
             if (!probe.Attach() || !probe.GetDap().ReadMemory(addr, data.data(), length)) {
                 Fail();
             } else {
+                HideSwBreakpoints(addr, data.data(), length);
                 connection_->Send(HexEncode(data.data(), length));
             }
             return true;
@@ -541,6 +542,7 @@ bool GdbServer::HandlePacket(std::string& packet) {
                 return true;
             }
             std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
+            KeepSwBreakpoints(addr, data.data(), length);
             if (!probe.Attach() || !probe.GetDap().WriteMemory(addr, data.data(), length)) {
                 Fail();
             } else {
@@ -710,11 +712,16 @@ void GdbServer::HandleBreakpoint(const std::string& packet) {
             auto sw = sw_breakpoints_.find(addr);
             if (!insert) {
                 if (sw != sw_breakpoints_.end()) {
-                    ok = probe.GetDap().WriteMemory(addr, reinterpret_cast<const uint8_t*>(&sw->second), 2);
+                    ok = RestoreSwBreakpoint(addr, sw->second);
                     sw_breakpoints_.erase(sw);
                 } else {
                     ok = core.ClearBreakpoint(addr);
                 }
+                break;
+            }
+            if (sw != sw_breakpoints_.end()) {
+                // Inserted again: reading the original now would read the BKPT
+                ok = true;
                 break;
             }
             if (core.SetBreakpoint(addr)) {
@@ -763,6 +770,43 @@ void GdbServer::HandleBreakpoint(const std::string& packet) {
     } else {
         Fail();
     }
+}
+
+void GdbServer::HideSwBreakpoints(uint32_t addr, uint8_t* data, size_t length) const {
+    uint64_t end = (uint64_t)addr + length;
+    for (const auto& [bp, original] : sw_breakpoints_) {
+        for (int i = 0; i < 2; i++) {
+            if (bp + i >= addr && bp + i < end) {
+                data[bp + i - addr] = static_cast<uint8_t>(original >> (8 * i));
+            }
+        }
+    }
+}
+
+void GdbServer::KeepSwBreakpoints(uint32_t addr, uint8_t* data, size_t length) {
+    uint64_t end = (uint64_t)addr + length;
+    for (auto& [bp, original] : sw_breakpoints_) {
+        for (int i = 0; i < 2; i++) {
+            if (bp + i >= addr && bp + i < end) {
+                uint8_t& byte = data[bp + i - addr];
+                original = (original & ~(0xFF << (8 * i))) | (byte << (8 * i));
+                byte = static_cast<uint8_t>(kBkptInstruction >> (8 * i));
+            }
+        }
+    }
+}
+
+bool GdbServer::RestoreSwBreakpoint(uint32_t addr, uint16_t original) {
+    auto& dap = Probe::GetInstance().GetDap();
+    uint16_t now = 0;
+    if (!dap.ReadMemory(addr, reinterpret_cast<uint8_t*>(&now), 2)) {
+        return false;
+    }
+    if (now != kBkptInstruction) {
+        ESP_LOGI(TAG, "Breakpoint at 0x%08lx was overwritten by the target, left as it is", (unsigned long)addr);
+        return true;
+    }
+    return dap.WriteMemory(addr, reinterpret_cast<const uint8_t*>(&original), 2);
 }
 
 int GdbServer::GetRegisterCount() const {
@@ -1120,6 +1164,7 @@ bool GdbServer::ReadMemoryCrc(uint32_t addr, uint32_t length, uint32_t* crc) {
         if (!probe.Attach() || !probe.GetDap().ReadMemory(addr, chunk.data(), n)) {
             return false;
         }
+        HideSwBreakpoints(addr, chunk.data(), n);
         *crc = GdbCrc32(*crc, chunk.data(), n);
         addr += n;
         length -= n;
