@@ -7,6 +7,7 @@ import base64
 import json
 import struct
 import threading
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -22,6 +23,7 @@ class FakeAdmin:
         self.add_error = ""             # POST /api/flm answers 400 with it
         self.bind_error = ""            # Binding fails with it
         self.forced = -1                # Algorithm used for every chip
+        self.with_crc = True            # Items tell image_crc (older firmware does not)
         self.items = []                 # Stored algorithms (dicts), id = index
         self.records = []               # Bodies of POST /api/flm
         self.bound = -1                 # Algorithm the chip is bound to
@@ -101,7 +103,8 @@ class FakeAdmin:
                         "forced": admin.forced, "default": -1, "active": admin.active(),
                         "chip": {"cpuid": 0x410FC241, "rom_id": 0, "addr": 0, "mask": 0, "value": 0}
                         if admin.chip else None,
-                        "items": [dict(item, id=i) for i, item in enumerate(admin.items)]})
+                        "items": [dict({k: v for k, v in item.items() if k != "image_crc" or admin.with_crc}, id=i)
+                                  for i, item in enumerate(admin.items)]})
                 if path == "/api/status":
                     return self.reply(200, {"target": {
                         "attached": admin.chip, "flash": admin.builtin or (
@@ -133,7 +136,8 @@ class FakeAdmin:
                         "name": body[8:72].split(b"\0")[0].decode("utf-8"),
                         "device": body[72:136].split(b"\0")[0].decode("utf-8"),
                         "ram_start": f[0], "ram_size": f[1], "flash_start": f[5], "flash_size": f[6],
-                        "page_size": f[7], "image_size": f[11]})
+                        "page_size": f[7], "image_size": f[11],
+                        "image_crc": zlib.crc32(body[len(body) - f[11]:]) if f[11] else 0})
                     fid = len(admin.items) - 1
                     bind = parse_qs(url.query).get("bind") == ["1"]
                     error, moved = admin._bind(fid) if bind else ("", [])

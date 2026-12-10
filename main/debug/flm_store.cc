@@ -328,6 +328,7 @@ void FlmStore::LoadCache() {
         info.flash_size = header.flash_size;
         info.page_size = header.page_size;
         info.image_size = header.image_size;
+        info.image_crc = esp_rom_crc32_le(0, view.image, header.image_size);
         info.required_ram = GetRequiredRam(header);
         info.regions = GetRegions(header, view.sectors);
         cache_.push_back(std::move(info));

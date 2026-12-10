@@ -342,6 +342,35 @@ void TestUpload(const std::vector<uint8_t>& data, int port) {
     CHECK(Contains(result.text, "the chip uses #0 now"));
     Set(port, R"({"forced": -1, "password": ""})");
 
+    // Another build of the same algorithm (same size, other code): stored
+    result = flm_upload::Upload(request, 0, callbacks, &password);
+    CHECK(result.ok);
+    CHECK(Contains(result.text, "already holds this algorithm as #4"));
+    request.algorithm.image[0] ^= 0xFF;
+    result = flm_upload::Upload(request, 0, callbacks, &password);
+    CHECK(result.ok);
+    CHECK_EQ(result.id, 5);
+    // Older firmware tells no CRC: told apart by the rest only
+    Set(port, R"({"with_crc": false})");
+    request.algorithm.image[1] ^= 0xFF;
+    result = flm_upload::Upload(request, 0, callbacks, &password);
+    CHECK(result.ok);
+    CHECK(Contains(result.text, "already holds this algorithm"));
+    Set(port, R"({"with_crc": true})");
+    request.algorithm.image[1] ^= 0xFF;
+
+    // Name and device longer than the record keeps (63 bytes): the stored
+    // one is still recognized
+    request.name = std::string(70, 'N');
+    request.algorithm.device = std::string(70, 'D');
+    result = flm_upload::Upload(request, 0, callbacks, &password);
+    CHECK(result.ok);
+    CHECK_EQ(result.id, 6);
+    result = flm_upload::Upload(request, 0, callbacks, &password);
+    CHECK(result.ok);
+    CHECK(Contains(result.text, "already holds this algorithm as #6"));
+    CHECK_EQ(State(port)["items"].items.size(), 7u);
+
     // No debugger there
     request.port = 1;
     result = flm_upload::Upload(request, 0, callbacks, &password);

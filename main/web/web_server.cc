@@ -2268,6 +2268,7 @@ esp_err_t WebServer::HandleGetFlm(httpd_req_t* req) {
         cJSON_AddNumberToObject(item, "page_size", info.page_size);
         cJSON_AddStringToObject(item, "sectors", DescribeSectors(info.regions).c_str());
         cJSON_AddNumberToObject(item, "image_size", info.image_size);
+        cJSON_AddNumberToObject(item, "image_crc", info.image_crc);
         cJSON_AddNumberToObject(item, "required_ram", info.required_ram);
         cJSON_AddNumberToObject(item, "ram_start", s.ram_start);
         cJSON_AddNumberToObject(item, "ram_size", s.ram_size);

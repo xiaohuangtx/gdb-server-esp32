@@ -83,12 +83,32 @@ std::string Join(const json::Value& names) {
     return out;
 }
 
+// CRC-32 as zlib computes it (the debugger's esp_rom_crc32_le(0, ...))
+uint32_t Crc32(const std::vector<uint8_t>& data) {
+    uint32_t crc = 0xFFFFFFFF;
+    for (uint8_t byte : data) {
+        crc ^= byte;
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc >> 1) ^ (0xEDB88320 & (0 - (crc & 1)));
+        }
+    }
+    return ~crc;
+}
+
 bool Same(const json::Value& item, const Request& request) {
     const flm::Algorithm& f = request.algorithm;
-    return item["name"].String() == request.name && item["device"].String() == f.device &&
-           item["flash_start"].Number(-1) == f.start && item["flash_size"].Number(-1) == f.size &&
-           item["page_size"].Number(-1) == f.page && item["image_size"].Number(-1) == f.image.size() &&
-           item["ram_start"].Number(-1) == request.ram_start && item["ram_size"].Number(-1) == request.ram_size;
+    // Name and device as the record keeps them (cut to 63 bytes)
+    if (item["name"].String() != flm::CutUtf8(request.name, 63) ||
+        item["device"].String() != flm::CutUtf8(f.device, 63) || item["flash_start"].Number(-1) != f.start ||
+        item["flash_size"].Number(-1) != f.size || item["page_size"].Number(-1) != f.page ||
+        item["image_size"].Number(-1) != f.image.size() || item["ram_start"].Number(-1) != request.ram_start ||
+        item["ram_size"].Number(-1) != request.ram_size) {
+        return false;
+    }
+    // Another build of the same algorithm: same size, other code. Older
+    // firmware does not tell the CRC.
+    double crc = item["image_crc"].Number(-1);
+    return crc < 0 || crc == Crc32(f.image);
 }
 
 } // namespace

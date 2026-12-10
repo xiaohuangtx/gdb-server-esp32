@@ -127,6 +127,7 @@ struct FlmInfo {
     uint32_t flash_size = 0;
     uint32_t page_size = 0;
     uint32_t image_size = 0;
+    uint32_t image_crc = 0;     // CRC-32 of the image (as zlib), to tell builds apart
     uint32_t required_ram = 0;  // For ram_start as it is
     std::vector<FlashRegion> regions;
 };
