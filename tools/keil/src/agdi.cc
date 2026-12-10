@@ -1100,12 +1100,17 @@ U32 _EXPO_ AG_MemAcc(U16 nCode, UC8* pB, GADR* pA, UL32 nMany) {
             break;
         }
         case AG_F_ERASE:
-            if (pA == nullptr) {
+            if (pA != nullptr) {
+                error = AG_INVALOP;  // Erasing a range: not supported
+                break;
+            }
+            {
                 std::string text;
                 if (session->EraseAllFlash(&text)) {
                     PrintText(i18n::Get(i18n::kFullEraseDone));
                 } else {
                     PrintText(i18n::Format(i18n::kFlashEraseFailed, {text}));
+                    error = AG_WRFAILED;
                 }
                 PrintFlashTime();
             }

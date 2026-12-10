@@ -552,6 +552,18 @@ void TestFlashLoad(const std::string& target) {
     CHECK(progress_calls > 4);
     CHECK(!terminated);
 
+    // Flash > Erase, a session of its own: the whole flash; a range is not supported
+    Connect(("-H127.0.0.1 -P" + target + " -FE0 -FP1 -FV1 -FR0").c_str(), true);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    CHECK_EQ(dll_AG_MemAcc(AG_F_ERASE, nullptr, nullptr, 0), 0);
+    GADR range;
+    memset(&range, 0, sizeof(range));
+    range.Adr = kFlash;
+    range.nLen = 0x400;
+    CHECK_EQ(dll_AG_MemAcc(AG_F_ERASE, nullptr, &range, 0), AG_INVALOP);
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+    CHECK(output.find("Full Chip Erase Done.") != std::string::npos);
+
     // Part of the image outside the flash: fails, nothing programmed
     Block outside{kFlash + 0xFFF0, std::vector<UC8>(32, 0x44)};
     flash_blocks = {b3, outside};
