@@ -922,9 +922,7 @@ static ProjectContext GetProjectContext(const QDLL* q) {
         project.project = q->prjname;
     }
     if (extended != nullptr) {
-        if (project.project.empty()) {
-            project.project.assign(extended->szPrjPath, strnlen(extended->szPrjPath, sizeof(extended->szPrjPath)));
-        }
+        project.project_path.assign(extended->szPrjPath, strnlen(extended->szPrjPath, sizeof(extended->szPrjPath)));
         if (extended->pTargName != nullptr) {
             project.target = extended->pTargName;
         }

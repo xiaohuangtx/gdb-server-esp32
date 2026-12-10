@@ -75,15 +75,18 @@ Keil MDK 的调试驱动（AGDI DLL），直接连接调试器的 GDB server（T
 调试器用存在它里面的 FLM 烧写 Flash。每种芯片上传一次即可，之后每次下载都不用再管算法：
 
 1. 接好目标芯片，在 Settings 里填好调试器地址，点 **Upload algorithm...**。
-2. 文件选择框打开在当前器件所在的 pack 目录。如果能从工程里找到器件默认的算法，就会预先选中它，直接点"打开"即可。
-   也可以选别的 `.FLM`。
+2. 驱动从工程里找到器件默认的算法，解析后在确认框里显示它的文件、Flash 范围、扇区和 RAM，点 **Store**（存入）即可。
+   要用别的 `.FLM`（外部 Flash、自己编译的算法、器件的第二个算法等），点 **Other file...**（其他文件），
+   文件选择框打开在器件所在的 pack 目录；在文件框里取消会回到确认框。
+   工程里找不到算法时（没保存工程、没指定算法、pack 没装），直接打开文件选择框，Settings 的信息框里会说明原因。
 3. 驱动在本地解析 FLM，然后调用调试器的 `POST /api/flm?bind=1`（和管理页上传是同一个接口）把算法存进调试器，并绑定到当前连接的芯片。
    调试器里已经有完全相同的算法时不会重复存，只会重新绑定。
 4. 调试器设了管理密码时会弹窗要密码。密码只在这次 µVision 运行期间记在内存里，不写进工程或注册表。
 
 细节：
 
-- 驱动从工程文件（`.uvprojx`）里读器件的 `PackID` 和 `FlashDriverDll`。pack 目录按 `TOOLS.INI` 的 `RTEPATH`、`CMSIS_PACK_ROOT`、
+- 驱动从工程文件（`.uvprojx`）里读器件的 `PackID` 和 `FlashDriverDll`。`FlashDriverDll` 为空时（有些工程如此），
+  改读旁边 `.uvoptx` 里各调试器 Flash Download 页的算法（优先 `UL2CM3`，即器件默认的那份）。pack 目录按 `TOOLS.INI` 的 `RTEPATH`、`CMSIS_PACK_ROOT`、
   `%LOCALAPPDATA%\Arm\Packs`、`<Keil>\ARM\PACK` 的顺序找。工程用的 pack 版本不在时，用已装的最新版本。
   读的是已保存的工程文件，刚在 Options 里改过器件的话，要先保存工程。
 - 算法用的 RAM 依次取：工程的 RAM for Algorithm（`-FD`、`-FC`），器件的 IRAM（只取够用的大小），都没有时才用 `0x20000000`。
@@ -151,7 +154,7 @@ zip 在该次运行的 Artifacts 里。打版本 tag 时，`build.yml` 会把 `G
 | `src/agdi.cc` | µVision 调用的 AG_xxx 接口：连接、内存、寄存器、断点、运行控制、Flash 下载 |
 | `src/register_view.cc` | 寄存器窗口的布局和显示 |
 | `src/setup_dialog.cc`、`src/driver.rc` | Settings 对话框 |
-| `src/upload_algorithm.cc` | "上传算法"按钮：找 pack 和默认算法、文件选择框、密码框 |
+| `src/upload_algorithm.cc` | "上传算法"按钮：找 pack 和默认算法、确认框、文件选择框、密码框 |
 | `src/flm.cc` | 解析 `.FLM`，组装调试器保存的记录（从 `tools/skill/scripts/flm.py` 移植） |
 | `src/flm_upload.cc`、`src/http_client.cc`、`src/json.cc` | 调用调试器的管理接口上传、绑定算法 |
 | `src/keil_project.cc` | 从工程文件读器件、pack 和默认算法 |

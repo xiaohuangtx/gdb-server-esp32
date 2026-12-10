@@ -35,6 +35,18 @@ struct Device {
 // found by name; with no name (or none that matches), the first target.
 bool ReadDevice(const std::string& xml, const std::string& target, Device* out);
 
+// When the project file names no algorithm (an empty <FlashDriverDll>): the
+// one the project's options file (.uvoptx, .uvopt; text in UTF-8) gives the
+// target's debug drivers (their Flash Download page), UL2CM3's first. Sets
+// the algorithm and its RAM of device; false if none names one.
+bool ReadOptionsAlgorithm(const std::string& xml, const std::string& target, Device* device);
+
+// The project files that what µVision gives may mean, best first: a project
+// file (.uvprojx, .uvproj), the path without extension, or another of the
+// project's files (.uvoptx, .uvguix.<user>, ...) that the project file is
+// beside. Empty for "".
+std::vector<std::string> ProjectFiles(const std::string& given);
+
 // "Keil.STM32F1xx_DFP.2.4.1" -> "Keil", "STM32F1xx_DFP", "2.4.1"
 bool SplitPackId(const std::string& id, std::string* vendor, std::string* name, std::string* version);
 

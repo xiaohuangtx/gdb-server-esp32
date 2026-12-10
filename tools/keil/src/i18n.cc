@@ -17,6 +17,10 @@ struct Entry {
  *   2. add it to kLanguages with its code and its name in the language itself.
  * A text left out shows in English. New texts: add an id to the Text enum in
  * i18n.h and the text to every table (the tests check that none is missing).
+ * Every text must fit the language's ANSI code page (Chinese: 936/GBK, so no
+ * "µ", "…", "✓"): µVision shows messages in it, and one text that does not
+ * fit makes the driver show all of them in English (tests/run_tests.py
+ * checks the code pages it knows).
  */
 
 const Entry kEnglish[] = {
@@ -63,6 +67,14 @@ const Entry kEnglish[] = {
     {kBadPort, "The port must be between 1 and 65535."},
 
     {kChooseAlgorithm, "Flash algorithm to store in the debugger"},
+    {kStoreProjectAlgorithm, "Store the project's flash algorithm in the debugger at {0}?"},
+    {kProjectAlgorithmUnusable, "The project's flash algorithm cannot be used. Choose another file:"},
+    {kStore, "Store"},
+    {kOtherFile, "Other file..."},
+    {kNoProjectFile, "The project file is not found (µVision gives: {0}), choose the algorithm's file."},
+    {kNoProjectDevice, "The project file {0} names no device, choose the algorithm's file."},
+    {kNoProjectAlgorithm, "The project names no flash algorithm, choose the algorithm's file."},
+    {kProjectAlgorithmMissing, "The project's flash algorithm {0} is not found, choose the algorithm's file."},
     {kAlgorithmFiles, "Flash algorithms (*.FLM)"},
     {kAllFiles, "All files"},
     {kCannotReadFile, "Cannot read {0}."},
@@ -221,6 +233,14 @@ const Entry kChinese[] = {
     {kBadPort, "端口必须在 1 到 65535 之间。"},
 
     {kChooseAlgorithm, "选择要存进调试器的 Flash 算法"},
+    {kStoreProjectAlgorithm, "把工程的 Flash 算法存进调试器 {0}？"},
+    {kProjectAlgorithmUnusable, "工程的 Flash 算法不能用，请选择其他文件："},
+    {kStore, "存入"},
+    {kOtherFile, "其他文件..."},
+    {kNoProjectFile, "找不到工程文件（Keil 给的是：{0}），请选择算法文件。"},
+    {kNoProjectDevice, "工程文件 {0} 里没有器件信息，请选择算法文件。"},
+    {kNoProjectAlgorithm, "工程里没有指定 Flash 算法，请选择算法文件。"},
+    {kProjectAlgorithmMissing, "找不到工程的 Flash 算法 {0}，请选择算法文件。"},
     {kAlgorithmFiles, "Flash 算法 (*.FLM)"},
     {kAllFiles, "所有文件"},
     {kCannotReadFile, "无法读取 {0}。"},

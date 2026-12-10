@@ -3,6 +3,7 @@
 
 #define IDD_SETUP 100
 #define IDD_PASSWORD 101
+#define IDD_ALGORITHM 102
 
 #define IDC_HOST 1001
 #define IDC_PORT 1002
@@ -22,6 +23,10 @@
 // Password dialog
 #define IDC_PASSWORD 1040
 #define IDC_PASSWORD_PROMPT 1041
+
+// Project algorithm confirmation
+#define IDC_ALGORITHM_TEXT 1045
+#define IDC_OTHER_FILE 1046
 
 // Labels, only to be translated
 #define IDC_DEBUGGER_GROUP 1030

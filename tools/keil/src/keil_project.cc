@@ -106,27 +106,51 @@ bool IsAbsolute(const std::string& path) {
            (path.size() > 1 && IsSeparator(path[0]) && IsSeparator(path[1]));
 }
 
-} // namespace
-
-bool ReadDevice(const std::string& xml, const std::string& target, Device* out) {
-    // The <Target> blocks; the named one, else the first
+// The <Target> block for the target: the named one, else the first
+bool FindTarget(const std::string& xml, const std::string& target, size_t* begin, size_t* end) {
     size_t chosen = std::string::npos;
     size_t chosen_end = std::string::npos;
     for (size_t at = xml.find("<Target>"); at != std::string::npos; at = xml.find("<Target>", at + 1)) {
-        size_t end = xml.find("</Target>", at);
-        if (end == std::string::npos) {
+        size_t stop = xml.find("</Target>", at);
+        if (stop == std::string::npos) {
             break;
         }
-        bool named = !target.empty() && Element(xml, "TargetName", at, end) == target;
+        bool named = !target.empty() && Element(xml, "TargetName", at, stop) == target;
         if (chosen == std::string::npos || named) {
             chosen = at;
-            chosen_end = end;
+            chosen_end = stop;
         }
         if (named) {
             break;
         }
     }
-    if (chosen == std::string::npos) {
+    *begin = chosen;
+    *end = chosen_end;
+    return chosen != std::string::npos;
+}
+
+// The algorithm (-FP0, else -FF0) and its RAM (-FD, -FC) in a debug driver's
+// arguments; false if they name no algorithm
+bool FlashOptions(const std::string& args, Device* d) {
+    std::string value;
+    if (!(Option(args, "FP0", &value) && !value.empty()) && !(Option(args, "FF0", &value) && !value.empty())) {
+        return false;
+    }
+    d->algorithm = value;
+    std::string start;
+    std::string size;
+    d->has_algorithm_ram = Option(args, "FD", &start) && Option(args, "FC", &size) &&
+                           ParseHex(start, &d->algorithm_ram_start) && ParseHex(size, &d->algorithm_ram_size) &&
+                           d->algorithm_ram_size != 0;
+    return true;
+}
+
+} // namespace
+
+bool ReadDevice(const std::string& xml, const std::string& target, Device* out) {
+    size_t chosen;
+    size_t chosen_end;
+    if (!FindTarget(xml, target, &chosen, &chosen_end)) {
         return false;
     }
     Device d;
@@ -134,21 +158,7 @@ bool ReadDevice(const std::string& xml, const std::string& target, Device* out) 
     d.name = Element(xml, "Device", chosen, chosen_end);
     d.vendor = Element(xml, "Vendor", chosen, chosen_end);
     d.pack_id = Element(xml, "PackID", chosen, chosen_end);
-
-    std::string driver = Element(xml, "FlashDriverDll", chosen, chosen_end);
-    std::string value;
-    if (Option(driver, "FP0", &value) && !value.empty()) {
-        d.algorithm = value;
-    } else if (Option(driver, "FF0", &value) && !value.empty()) {
-        d.algorithm = value;
-    }
-    std::string start;
-    std::string size;
-    if (Option(driver, "FD", &start) && Option(driver, "FC", &size) &&
-        ParseHex(start, &d.algorithm_ram_start) && ParseHex(size, &d.algorithm_ram_size) &&
-        d.algorithm_ram_size != 0) {
-        d.has_algorithm_ram = true;
-    }
+    FlashOptions(Element(xml, "FlashDriverDll", chosen, chosen_end), &d);
 
     // "IRAM(0x20000000,0x00010000) IROM(0x08000000,0x00080000) CPUTYPE(...)"
     std::string cpu = Element(xml, "Cpu", chosen, chosen_end);
@@ -181,6 +191,72 @@ bool SplitPackId(const std::string& id, std::string* vendor, std::string* name, 
         *version = id.substr(second + 1);
     }
     return !name->empty();
+}
+
+bool ReadOptionsAlgorithm(const std::string& xml, const std::string& target, Device* device) {
+    size_t begin;
+    size_t end;
+    if (!FindTarget(xml, target, &begin, &end)) {
+        return false;
+    }
+    // The debug drivers' settings (<SetRegEntry><Key>UL2CM3</Key><Name>...</Name>):
+    // UL2CM3's (the device's default), else the first that names an algorithm
+    Device found = *device;
+    bool any = false;
+    for (size_t at = xml.find("<SetRegEntry>", begin); at != std::string::npos && at < end;
+         at = xml.find("<SetRegEntry>", at + 1)) {
+        size_t stop = xml.find("</SetRegEntry>", at);
+        if (stop == std::string::npos || stop > end) {
+            break;
+        }
+        Device d = *device;
+        if (!FlashOptions(Element(xml, "Name", at, stop), &d)) {
+            continue;
+        }
+        if (Element(xml, "Key", at, stop) == "UL2CM3") {
+            *device = d;
+            return true;
+        }
+        if (!any) {
+            found = d;
+            any = true;
+        }
+    }
+    if (any) {
+        *device = found;
+    }
+    return any;
+}
+
+std::vector<std::string> ProjectFiles(const std::string& given) {
+    std::vector<std::string> out;
+    auto add = [&out](const std::string& path) {
+        for (const auto& known : out) {
+            if (known == path) {
+                return;
+            }
+        }
+        out.push_back(path);
+    };
+    if (given.empty()) {
+        return out;
+    }
+    size_t slash = given.find_last_of("\\/");
+    size_t name = slash == std::string::npos ? 0 : slash + 1;
+    // The extension of µVision's files: from ".uv" on (".uvguix.rios")
+    std::string lower = given;
+    for (char& c : lower) {
+        c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    }
+    size_t dot = lower.find(".uv", name);
+    std::string extension = dot == std::string::npos ? "" : lower.substr(dot);
+    if (extension == ".uvprojx" || extension == ".uvproj") {
+        add(given);
+    }
+    std::string stem = dot == std::string::npos ? given : given.substr(0, dot);
+    add(stem + ".uvprojx");
+    add(stem + ".uvproj");
+    return out;
 }
 
 std::vector<std::string> Candidates(const std::string& algorithm, const std::string& pack_dir,

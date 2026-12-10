@@ -138,6 +138,7 @@ void TestProject() {
     CHECK(keil_project::ReadDevice(xml, "R&D", &d));
     CHECK(d.name == "GD32F303CC");
     CHECK(d.algorithm == "$$Device:GD32F303CC$Flash\\My Algos\\GD32F30x_CL.FLM");  // Spaces in the path
+
     CHECK_EQ(d.algorithm_ram_size, 0x800u);
     CHECK(keil_project::ReadDevice(xml, "nothing like it", &d));
     CHECK(d.target == "Debug");
@@ -172,6 +173,57 @@ void TestProject() {
     CHECK(keil_project::VersionLess("2.9.1", "2.10.0"));
     CHECK(!keil_project::VersionLess("2.10.0", "2.9.1"));
     CHECK(!keil_project::VersionLess("1.2.3", "1.2.3"));
+
+    // An empty <FlashDriverDll>: the debug drivers' in the .uvoptx (UL2CM3's first)
+    const std::string options = R"(<ProjectOpt>
+  <Target>
+    <TargetName>project</TargetName>
+    <TargetOption>
+      <TargetDriverDllRegistry>
+        <SetRegEntry><Number>0</Number><Key>DLGUARM</Key><Name></Name></SetRegEntry>
+        <SetRegEntry>
+          <Number>0</Number>
+          <Key>JL2CM3</Key>
+          <Name>-U602713339 -O78 -S6 -A0 -C0 -TIP8 -TB1 -TFE0 -FO15 -FD20000000 -FC8000 -FN1 -FF0STM32L4xx_256.FLM -FS08000000 -FL040000 -FP0($$Device:STM32L431CCTx$CMSIS\Flash\STM32L4xx_256.FLM)</Name>
+        </SetRegEntry>
+        <SetRegEntry>
+          <Number>0</Number>
+          <Key>UL2CM3</Key>
+          <Name>UL2CM3(-S0 -C0 -P0 -FD20000000 -FC4000 -FN1 -FF0STM32L4xx_256 -FS08000000 -FL040000 -FP0($$Device:STM32L431CCTx$CMSIS\Flash\STM32L4xx_256.FLM))</Name>
+        </SetRegEntry>
+      </TargetDriverDllRegistry>
+    </TargetOption>
+  </Target>
+  <Target>
+    <TargetName>other</TargetName>
+    <TargetOption><TargetDriverDllRegistry>
+        <SetRegEntry><Number>0</Number><Key>JL2CM3</Key><Name>-FD20000000 -FC1000 -FN1 -FF0Other.FLM</Name></SetRegEntry>
+    </TargetDriverDllRegistry></TargetOption>
+  </Target>
+</ProjectOpt>)";
+    keil_project::Device o;
+    CHECK(keil_project::ReadOptionsAlgorithm(options, "project", &o));
+    CHECK(o.algorithm == "$$Device:STM32L431CCTx$CMSIS\\Flash\\STM32L4xx_256.FLM");
+    CHECK(o.has_algorithm_ram);
+    CHECK_EQ(o.algorithm_ram_size, 0x4000u);  // UL2CM3's
+    o = keil_project::Device();
+    CHECK(keil_project::ReadOptionsAlgorithm(options, "other", &o));
+    CHECK(o.algorithm == "Other.FLM");
+    CHECK_EQ(o.algorithm_ram_size, 0x1000u);
+    o = keil_project::Device();
+    CHECK(!keil_project::ReadOptionsAlgorithm("<ProjectOpt><Target><TargetName>x</TargetName></Target></ProjectOpt>",
+                                              "x", &o));
+    CHECK(o.algorithm.empty());
+
+    // What µVision gives for the project
+    using Files = std::vector<std::string>;
+    CHECK(keil_project::ProjectFiles("").empty());
+    CHECK(keil_project::ProjectFiles("C:\\p\\a.uvprojx") == Files({"C:\\p\\a.uvprojx", "C:\\p\\a.uvproj"}));
+    CHECK(keil_project::ProjectFiles("C:\\p\\a.UVPROJ")[0] == "C:\\p\\a.UVPROJ");
+    CHECK(keil_project::ProjectFiles("C:\\p\\a.UVPROJ")[1] == "C:\\p\\a.uvprojx");
+    CHECK(keil_project::ProjectFiles("C:\\p\\a") == Files({"C:\\p\\a.uvprojx", "C:\\p\\a.uvproj"}));
+    CHECK(keil_project::ProjectFiles("C:\\p.uv\\a.uvguix.rios")[0] == "C:\\p.uv\\a.uvprojx");  // Not the folder's
+    CHECK(keil_project::ProjectFiles("C:\\p\\a.uvoptx")[1] == "C:\\p\\a.uvproj");
 }
 
 void TestJson() {

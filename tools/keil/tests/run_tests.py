@@ -14,6 +14,7 @@
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -43,6 +44,28 @@ ARCHES = {"x64": "x86_64-w64-mingw32", "x86": "i686-w64-mingw32"}
 def native_compiler():
     return [os.environ.get("CXX", "c++"), "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
             "-Wno-unused-parameter", "-pthread", "-fsanitize=address,undefined", "-Isrc"]
+
+
+# The ANSI code page each language needs in µVision (i18n.cc: a text that does
+# not fit puts all of the driver's messages in English)
+CODE_PAGES = {"kChinese": "gbk"}
+
+
+def code_page_tests():
+    print("== texts fit their code pages", flush=True)
+    source = open(os.path.join(ROOT, "src", "i18n.cc"), encoding="utf-8").read()
+    ok = True
+    for table, encoding in CODE_PAGES.items():
+        start = source.index("const Entry %s[] = {" % table)
+        body = source[start:source.index("\n};", start)]
+        for entry in re.finditer(r'\{(k\w+),\s*((?:"(?:[^"\\]|\\.)*"\s*)+)\}', body):
+            text = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', entry.group(2)))
+            try:
+                text.encode(encoding)
+            except UnicodeEncodeError as e:
+                print("%s %s: %r is not in %s" % (table, entry.group(1), text[e.start:e.end], encoding))
+                ok = False
+    return ok
 
 
 def native_tests(tmp):
@@ -185,7 +208,8 @@ def driver_tests(tmp):
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:
-        ok = native_tests(tmp)
+        ok = code_page_tests()
+        ok = native_tests(tmp) and ok
         ok = driver_tests(tmp) and ok
     ok = test_install.run() and ok
     print("OK" if ok else "FAILED")

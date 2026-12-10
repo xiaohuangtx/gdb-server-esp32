@@ -1,5 +1,6 @@
 // The settings dialog's "Upload algorithm": finds the device's pack and the
-// project's default algorithm, asks for the .FLM, stores it in the debugger
+// project's default algorithm, stores it in the debugger once the user agrees
+// (or the .FLM the user picks instead)
 
 #include "upload_algorithm.h"
 
@@ -13,6 +14,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cwctype>
 #include <vector>
 
 namespace {
@@ -179,28 +181,123 @@ std::wstring PackFolder(const std::string& pack_id, const std::vector<std::wstri
 }
 
 struct Located {
+    std::string given;          // What µVision gave for the project (UTF-8)
+    std::wstring project_file;  // "" if not found
     keil_project::Device device;
     bool has_device = false;
     std::wstring folder;     // Where the file dialog opens
     std::wstring algorithm;  // The project's default algorithm, "" if not found
 };
 
-Located Locate(HINSTANCE instance, const ProjectContext& project) {
-    Located out;
-    std::wstring keil = KeilFolder(instance, project);
-    std::wstring file = Wide(project.project, CP_ACP);
-    if (!file.empty() && !IsFile(file)) {
-        for (const wchar_t* extension : {L".uvprojx", L".uvproj"}) {
-            if (IsFile(file + extension)) {
-                file += extension;
-                break;
+// Why the project's algorithm is not offered
+std::string Missing(const Located& located, size_t language) {
+    if (located.project_file.empty()) {
+        return i18n::Format(language, i18n::kNoProjectFile, {located.given.empty() ? "-" : located.given});
+    }
+    if (!located.has_device) {
+        return i18n::Format(language, i18n::kNoProjectDevice, {Utf8(located.project_file)});
+    }
+    if (located.device.algorithm.empty()) {
+        return i18n::Get(language, i18n::kNoProjectAlgorithm);
+    }
+    return i18n::Format(language, i18n::kProjectAlgorithmMissing, {located.device.algorithm});
+}
+
+// The only project file in a folder (.uvprojx before .uvproj); "" if none or several
+std::wstring OnlyProjectIn(const std::wstring& folder) {
+    std::vector<std::wstring> found[2];  // .uvprojx, .uvproj
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW((folder + L"\\*.uvproj*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) {
+        return L"";
+    }
+    do {
+        std::wstring name = data.cFileName;
+        for (auto& c : name) {
+            c = towlower(c);
+        }
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            continue;
+        }
+        if (name.size() > 8 && name.compare(name.size() - 8, 8, L".uvprojx") == 0) {
+            found[0].push_back(folder + L"\\" + data.cFileName);
+        } else if (name.size() > 7 && name.compare(name.size() - 7, 7, L".uvproj") == 0) {
+            found[1].push_back(folder + L"\\" + data.cFileName);
+        }
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    for (const auto& files : found) {
+        if (!files.empty()) {
+            return files.size() == 1 ? files[0] : L"";
+        }
+    }
+    return L"";
+}
+
+// The project file from what µVision gives (the project's path in some form)
+std::wstring ProjectFile(const ProjectContext& project, std::string* given) {
+    std::vector<std::string> names;
+    for (const std::string* name : {&project.project, &project.project_path}) {
+        std::string utf8 = Utf8(Wide(*name, CP_ACP));
+        if (!utf8.empty() && (names.empty() || names[0] != utf8)) {
+            names.push_back(utf8);
+        }
+    }
+    for (const auto& name : names) {
+        *given += (given->empty() ? "" : " | ") + name;
+    }
+    for (const auto& name : names) {
+        for (const auto& candidate : keil_project::ProjectFiles(name)) {
+            if (IsFile(Wide(candidate))) {
+                return Wide(candidate);
             }
         }
     }
+    // Its folder (or µVision's current one, the project's) with one project in it
+    std::vector<std::wstring> folders;
+    for (const auto& name : names) {
+        std::wstring folder = IsFolder(Wide(name)) ? Wide(name) : Parent(Wide(name));
+        if (!folder.empty()) {
+            folders.push_back(folder);
+        }
+    }
+    wchar_t current[MAX_PATH] = {};
+    DWORD n = GetCurrentDirectoryW(MAX_PATH, current);
+    if (n > 0 && n < MAX_PATH) {
+        folders.push_back(current);
+    }
+    for (const auto& folder : folders) {
+        std::wstring file = IsFolder(folder) ? OnlyProjectIn(folder) : L"";
+        if (!file.empty()) {
+            return file;
+        }
+    }
+    return L"";
+}
+
+Located Locate(HINSTANCE instance, const ProjectContext& project) {
+    Located out;
+    std::wstring keil = KeilFolder(instance, project);
+    std::wstring file = ProjectFile(project, &out.given);
+    out.project_file = file;
     std::vector<uint8_t> data;
-    if (!file.empty() && IsFile(file) && ReadFile(file, &data)) {
+    if (!file.empty() && ReadFile(file, &data)) {
         std::string xml(data.begin(), data.end());
         out.has_device = keil_project::ReadDevice(xml, Utf8(Wide(project.target, CP_ACP)), &out.device);
+    }
+    // No algorithm in the project file: the debug drivers' in the options file beside it
+    size_t dot = file.find_last_of(L'.');
+    size_t slash = file.find_last_of(L"\\/");
+    if (out.has_device && out.device.algorithm.empty() && dot != std::wstring::npos &&
+        (slash == std::wstring::npos || dot > slash)) {
+        for (const wchar_t* extension : {L".uvoptx", L".uvopt"}) {
+            if (ReadFile(file.substr(0, dot) + extension, &data)) {
+                std::string xml(data.begin(), data.end());
+                if (keil_project::ReadOptionsAlgorithm(xml, out.device.target, &out.device)) {
+                    break;
+                }
+            }
+        }
     }
     std::wstring project_folder = Parent(file);
     std::wstring pack = out.has_device ? PackFolder(out.device.pack_id, PackRoots(keil)) : L"";
@@ -337,32 +434,32 @@ INT_PTR CALLBACK PasswordProc(HWND dialog, UINT message, WPARAM wparam, LPARAM l
     return FALSE;
 }
 
-} // namespace
+// An algorithm file read, checked and given its RAM
+struct Prepared {
+    std::wstring path;
+    flm_upload::Request request;
+    std::string summary;  // What it is, the RAM it runs in
+    std::string error;    // Why it cannot be stored; "" if it can
+};
 
-std::string UploadAlgorithm(HINSTANCE instance, HWND parent, size_t language, const std::string& host,
-                            const ProjectContext& project, const std::function<void(const std::string&)>& show) {
+Prepared Prepare(const std::wstring& path, const Located& located, size_t language) {
     using i18n::Format;
-    if (host.empty()) {
-        return i18n::Get(language, i18n::kEnterAddress);
-    }
-    Located located = Locate(instance, project);
-    std::wstring path = ChooseFile(parent, language, located);
-    if (path.empty()) {
-        return "";
-    }
+    Prepared out;
+    out.path = path;
     std::string name_utf8 = Utf8(FileName(path));
     std::vector<uint8_t> data;
     if (!ReadFile(path, &data)) {
-        return Format(language, i18n::kCannotReadFile, {Utf8(path)});
+        out.error = Format(language, i18n::kCannotReadFile, {Utf8(path)});
+        return out;
     }
     flm::Algorithm algorithm;
     std::string error;
     if (!flm::Parse(data, language, &algorithm, &error)) {
-        return Format(language, i18n::kNotAnAlgorithm, {name_utf8, error});
+        out.error = Format(language, i18n::kNotAnAlgorithm, {name_utf8, error});
+        return out;
     }
 
-    flm_upload::Request request;
-    request.host = host;
+    flm_upload::Request& request = out.request;
     std::wstring port = Environment(L"GDBESP32_HTTP_PORT");  // Tests: a fake web server
     if (!port.empty()) {
         request.port = _wtoi(port.c_str());
@@ -379,16 +476,119 @@ std::string UploadAlgorithm(HINSTANCE instance, HWND parent, size_t language, co
     }
     request.name = flm::CutUtf8(name, 63);
 
-    std::string summary = Format(language, i18n::kAlgorithmSummary,
-                                 {Utf8(path), algorithm.device, Hex(algorithm.start), flm::SizeText(algorithm.size),
-                                  flm::DescribeSectors(algorithm), std::to_string(algorithm.page)});
+    out.summary = Format(language, i18n::kAlgorithmSummary,
+                         {Utf8(path), algorithm.device, Hex(algorithm.start), flm::SizeText(algorithm.size),
+                          flm::DescribeSectors(algorithm), std::to_string(algorithm.page)});
     std::string source;
     if (!ChooseRam(located, algorithm, language, &request.ram_start, &request.ram_size, &source)) {
-        return summary + "\n\n" + Format(language, i18n::kRamTooSmall, {std::to_string(algorithm.required_ram)});
+        out.error = out.summary + "\n\n" +
+                    Format(language, i18n::kRamTooSmall, {std::to_string(algorithm.required_ram)});
+        return out;
     }
-    summary += "\n" + Format(language, i18n::kAlgorithmRam,
-                             {Hex(request.ram_start), flm::SizeText(request.ram_size), source});
-    show(summary + "\n\n" + Format(language, i18n::kStoringAlgorithm, {host}));
+    out.summary += "\n" + Format(language, i18n::kAlgorithmRam,
+                                 {Hex(request.ram_start), flm::SizeText(request.ram_size), source});
+    return out;
+}
+
+struct ConfirmState {
+    size_t language;
+    std::string text;
+    bool usable;
+};
+
+// Edit controls want CRLF
+std::wstring WindowsLines(const std::string& text) {
+    std::wstring out;
+    for (wchar_t c : Wide(text)) {
+        if (c == L'\n') {
+            out += L'\r';
+        }
+        out += c;
+    }
+    return out;
+}
+
+INT_PTR CALLBACK ConfirmProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam) {
+    switch (message) {
+        case WM_INITDIALOG: {
+            auto* state = reinterpret_cast<ConfirmState*>(lparam);
+            SetDlgItemTextW(dialog, IDC_ALGORITHM_TEXT, WindowsLines(state->text).c_str());
+            SetDlgItemTextW(dialog, IDC_OTHER_FILE, Wide(i18n::Get(state->language, i18n::kOtherFile)).c_str());
+            SetDlgItemTextW(dialog, IDOK, Wide(i18n::Get(state->language, i18n::kStore)).c_str());
+            SetDlgItemTextW(dialog, IDCANCEL, Wide(i18n::Get(state->language, i18n::kCancel)).c_str());
+            HWND focus = GetDlgItem(dialog, state->usable ? IDOK : IDC_OTHER_FILE);
+            if (!state->usable) {  // Only another file, or nothing
+                EnableWindow(GetDlgItem(dialog, IDOK), FALSE);
+                SendMessageW(dialog, DM_SETDEFID, IDC_OTHER_FILE, 0);
+                SendMessageW(GetDlgItem(dialog, IDOK), BM_SETSTYLE, BS_PUSHBUTTON, TRUE);
+                SendMessageW(GetDlgItem(dialog, IDC_OTHER_FILE), BM_SETSTYLE, BS_DEFPUSHBUTTON, TRUE);
+            }
+            SetFocus(focus);
+            return FALSE;  // Focus set
+        }
+        case WM_COMMAND:
+            switch (LOWORD(wparam)) {
+                case IDOK:
+                case IDC_OTHER_FILE:
+                case IDCANCEL:
+                    EndDialog(dialog, LOWORD(wparam));
+                    return TRUE;
+            }
+            break;
+    }
+    return FALSE;
+}
+
+} // namespace
+
+std::string UploadAlgorithm(HINSTANCE instance, HWND parent, size_t language, const std::string& host,
+                            const ProjectContext& project, const std::function<void(const std::string&)>& show) {
+    using i18n::Format;
+    if (host.empty()) {
+        return i18n::Get(language, i18n::kEnterAddress);
+    }
+    Located located = Locate(instance, project);
+    Prepared prepared;
+    bool chosen = false;  // The user agreed to the project's algorithm or picked a file
+    if (!located.algorithm.empty()) {
+        // The project's algorithm: stored once the user agrees; another file
+        // picked instead (cancelling the file dialog comes back here)
+        Prepared offered = Prepare(located.algorithm, located, language);
+        ConfirmState state{language, "", offered.error.empty()};
+        state.text = state.usable ? Format(language, i18n::kStoreProjectAlgorithm, {host}) + "\n\n" + offered.summary
+                                  : std::string(i18n::Get(language, i18n::kProjectAlgorithmUnusable)) + "\n\n" +
+                                        offered.error;
+        while (!chosen) {
+            INT_PTR answer = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_ALGORITHM), parent, ConfirmProc,
+                                             reinterpret_cast<LPARAM>(&state));
+            if (answer == IDOK && state.usable) {
+                prepared = offered;
+                chosen = true;
+            } else if (answer == IDC_OTHER_FILE) {
+                std::wstring path = ChooseFile(parent, language, located);
+                if (!path.empty()) {
+                    prepared = Prepare(path, located, language);
+                    chosen = true;
+                }
+            } else {
+                return "";
+            }
+        }
+    } else {
+        show(Missing(located, language));  // Stays when the file dialog is cancelled
+        std::wstring path = ChooseFile(parent, language, located);
+        if (path.empty()) {
+            return "";
+        }
+        prepared = Prepare(path, located, language);
+    }
+    if (!prepared.error.empty()) {
+        return prepared.error;
+    }
+
+    flm_upload::Request& request = prepared.request;
+    request.host = host;
+    show(prepared.summary + "\n\n" + Format(language, i18n::kStoringAlgorithm, {host}));
 
     flm_upload::Callbacks callbacks;
     callbacks.ask_password = [&](bool wrong, std::string* password) {
@@ -404,5 +604,5 @@ std::string UploadAlgorithm(HINSTANCE instance, HWND parent, size_t language, co
     HCURSOR cursor = SetCursor(LoadCursor(nullptr, IDC_WAIT));
     flm_upload::Result result = flm_upload::Upload(request, language, callbacks, &saved_password);
     SetCursor(cursor);
-    return summary + "\n\n" + result.text;
+    return prepared.summary + "\n\n" + result.text;
 }

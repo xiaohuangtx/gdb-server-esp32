@@ -751,9 +751,11 @@ void TestScan() {
     CHECK(strstr(value, "-P4444") != nullptr);
 }
 
-// Upload algorithm: the file dialog opens in the device's pack with the
-// project's default algorithm chosen; the debugger (tests/fake_admin.py)
-// asks for its password, a wrong one is asked again
+// Upload algorithm: the project's default algorithm is offered; "Other
+// file..." opens the file dialog in the device's pack with it chosen, and
+// cancelling it comes back; Store stores it. The debugger
+// (tests/fake_admin.py) asks for its password, a wrong one is asked again
+std::wstring upload_offer;
 std::wstring upload_spec;
 std::wstring upload_folder;
 std::wstring upload_second_prompt;
@@ -762,6 +764,11 @@ std::wstring upload_info;
 HWND FindPasswordDialog() {
     HWND window = FindWindowA(nullptr, "ESP32 GDB Server");
     return window != nullptr && GetDlgItem(window, 1040) != nullptr ? window : nullptr;  // IDC_PASSWORD
+}
+
+HWND FindAlgorithmDialog() {
+    HWND window = FindWindowA(nullptr, "ESP32 GDB Server");
+    return window != nullptr && GetDlgItem(window, 1045) != nullptr ? window : nullptr;  // IDC_ALGORITHM_TEXT
 }
 
 template <typename F>
@@ -783,6 +790,16 @@ DWORD WINAPI UploadUser(LPVOID) {
     Sleep(200);
     PostMessageA(dialog, WM_COMMAND, MAKEWPARAM(1014, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(dialog, 1014)));
 
+    HWND offer = nullptr;
+    if (!WaitFor([&] { return (offer = FindAlgorithmDialog()) != nullptr; }, 10000)) {
+        return 6;
+    }
+    Sleep(200);
+    wchar_t offered[4096] = {};
+    GetDlgItemTextW(offer, 1045, offered, 4096);
+    upload_offer = offered;
+    PostMessageA(offer, WM_COMMAND, MAKEWPARAM(1046, BN_CLICKED), 0);  // IDC_OTHER_FILE
+
     HWND files = nullptr;
     if (!WaitFor([&] { return (files = FindWindowW(nullptr, L"Flash algorithm to store in the debugger")) != nullptr; },
                  10000)) {
@@ -794,7 +811,13 @@ DWORD WINAPI UploadUser(LPVOID) {
     upload_spec = text;
     SendMessageW(files, CDM_GETFOLDERPATH, MAX_PATH, reinterpret_cast<LPARAM>(text));
     upload_folder = text;
-    PostMessageW(files, WM_COMMAND, IDOK, 0);
+    PostMessageW(files, WM_COMMAND, IDCANCEL, 0);  // Back to the offer
+
+    if (!WaitFor([&] { return (offer = FindAlgorithmDialog()) != nullptr; }, 10000)) {
+        return 7;
+    }
+    Sleep(200);
+    PostMessageA(offer, WM_COMMAND, IDOK, 0);  // Store
 
     for (const char* password : {"guess", "s3cret"}) {
         HWND ask = nullptr;
@@ -830,8 +853,13 @@ void TestUploadAlgorithm(const char* project, const char* http_port) {
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\GdbEsp32");  // English
     SetEnvironmentVariableA("GDBESP32_HTTP_PORT", http_port);
     char value[1024] = "-H127.0.0.1 -P3333";
+    // Another of the project's files, as µVision may give: the project file is beside it
     char project_name[MAX_PATH] = {};
     strncpy(project_name, project, sizeof(project_name) - 1);
+    char* extension = strrchr(project_name, '.');
+    if (extension != nullptr) {
+        strcpy(extension, ".uvoptx");
+    }
     QDLL q;
     memset(&q, 0, sizeof(q));
     q.value = value;
@@ -844,9 +872,13 @@ void TestUploadAlgorithm(const char* project, const char* http_port) {
     GetExitCodeThread(user, &result);
     CloseHandle(user);
     CHECK_EQ(result, 1);
+    printf("  offered: %ls\n", upload_offer.c_str());
     printf("  file %ls in %ls\n", upload_spec.c_str(), upload_folder.c_str());
     printf("  second prompt: %ls\n", upload_second_prompt.c_str());
     printf("  %ls\n", upload_info.c_str());
+    CHECK(upload_offer.find(L"Store the project's flash algorithm in the debugger at 127.0.0.1?") == 0);
+    CHECK(upload_offer.find(L"\\TestChip_DFP\\1.2.0\\Flash\\test.FLM") != std::wstring::npos);
+    CHECK(upload_offer.find(L"RAM 0x20000000, 4 KB (RAM for Algorithm of the project)") != std::wstring::npos);
     CHECK(upload_spec == L"test.FLM");
     // The project's pack version, not the newer one beside it
     const std::wstring pack = L"\\TestChip_DFP\\1.2.0\\Flash";

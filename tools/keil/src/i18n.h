@@ -51,6 +51,14 @@ enum Text {
 
     // Upload algorithm (settings dialog)
     kChooseAlgorithm,
+    kStoreProjectAlgorithm,   // {0} host
+    kProjectAlgorithmUnusable,
+    kStore,
+    kOtherFile,
+    kNoProjectFile,    // {0} what µVision gave
+    kNoProjectDevice,  // {0} project file
+    kNoProjectAlgorithm,
+    kProjectAlgorithmMissing,  // {0} the algorithm as the project names it
     kAlgorithmFiles,
     kAllFiles,
     kCannotReadFile,        // {0} file
