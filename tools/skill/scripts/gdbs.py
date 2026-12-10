@@ -66,6 +66,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I 不会自动加脚本目录
 import flm  # noqa: E402
@@ -1484,6 +1485,19 @@ def flm_check(a, f, ram_start, ram_size, chip_size):
         f["start"], "-0x%08X" % (f["start"] + chip_size - 1) if chip_size else "", ram_start, ram_start + ram_size - 1))
 
 
+def same_algorithm(item, f, name, ram_start, ram_size):
+    """调试器里的 item 是不是这个算法：代码(CRC)、Flash 布局、RAM 都一样。名称不算(管理后台可以改名)；
+    旧固件不报 image_crc 时只能连名称一起比"""
+    device = flm.utf8(f["device"], 63).decode("utf-8")  # 记录里最多存 63 字节
+    if (item.get("device"), item["flash_start"], item["flash_size"], item["page_size"], item["image_size"],
+            item["ram_start"], item["ram_size"]) != (
+            device, f["start"], f["size"], f["page"], len(f["image"]), ram_start, ram_size):
+        return False
+    if "image_crc" in item:
+        return item["image_crc"] == zlib.crc32(f["image"]) & 0xFFFFFFFF
+    return item["name"] == flm.utf8(name, 63).decode("utf-8")
+
+
 def flm_add(a):
     f, name, ram_start, ram_size, chip_size = flm_pick(a)
     record = flm.build_record(f, name, ram_start, ram_size)
@@ -1504,13 +1518,14 @@ def flm_add(a):
         raise Fail("这颗芯片已经在用内置驱动 %s，绑定 FLM 会代替它。用户要求改用 FLM 时才加 --force" % target["flash"])
     if not a.no_check:
         flm_check(a, f, ram_start, ram_size, chip_size)
-    same = [x for x in data.get("items", []) if (x["name"], x.get("device"), x["flash_start"], x["flash_size"],
-            x["page_size"], x["image_size"], x["ram_start"], x["ram_size"]) == (
-            name, f["device"], f["start"], f["size"], f["page"], len(f["image"]), ram_start, ram_size)]
+    same = [x for x in data.get("items", []) if same_algorithm(x, f, name, ram_start, ram_size)]
     moved = []
     if same:
         fid = same[0]["id"]
-        print("调试器里已有相同的算法 #%d %s，不重复上传" % (fid, name))
+        if same[0]["name"] == name:
+            print("调试器里已有相同的算法 #%d %s，不重复上传" % (fid, name))
+        else:
+            print("调试器里已有相同的算法 #%d %s(代码一样，名称不同)，不重复上传，名称保持不变" % (fid, same[0]["name"]))
         if bind:
             moved = api.call("POST", "/api/flm/bind", {"id": fid}).get("moved_from", [])
     else:

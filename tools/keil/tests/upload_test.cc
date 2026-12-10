@@ -323,13 +323,21 @@ void TestUpload(const std::vector<uint8_t>& data, int port) {
     CHECK(asked.empty());
     CHECK(Contains(result.text, "调试器里已有这个算法：#0"));
     CHECK_EQ(State(port)["items"].items.size(), 1u);
+    // Renamed in the admin page: still the same algorithm (same code), kept
+    // under its new name
+    Set(port, R"({"rename": [0, "改过的名字"]})");
+    result = flm_upload::Upload(request, 1, callbacks, &password);
+    CHECK(result.ok);
+    CHECK(Contains(result.text, "调试器里已有这个算法：#0 改过的名字"));
+    CHECK_EQ(State(port)["items"].items.size(), 1u);
+    CHECK(State(port)["items"].items[0]["name"].String() == "改过的名字");
 
     // Another one (other RAM): bound instead of the first
     request.ram_size = 0x2000;
     result = flm_upload::Upload(request, 0, callbacks, &password);
     CHECK(result.ok);
     CHECK_EQ(result.id, 1);
-    CHECK(Contains(result.text, "The chip was bound to Test 128KB Flash before."));
+    CHECK(Contains(result.text, "The chip was bound to 改过的名字 before."));
 
     // Cancelled at the password
     password = "old";
@@ -402,12 +410,20 @@ void TestUpload(const std::vector<uint8_t>& data, int port) {
     result = flm_upload::Upload(request, 0, callbacks, &password);
     CHECK(result.ok);
     CHECK_EQ(result.id, 5);
-    // Older firmware tells no CRC: told apart by the rest only
+    // Older firmware tells no CRC: told apart by the rest and the name
     Set(port, R"({"with_crc": false})");
     request.algorithm.image[1] ^= 0xFF;
     result = flm_upload::Upload(request, 0, callbacks, &password);
     CHECK(result.ok);
     CHECK(Contains(result.text, "already holds this algorithm"));
+    size_t stored = State(port)["items"].items.size();
+    for (size_t i = 0; i < stored; i++) {
+        Set(port, "{\"rename\": [" + std::to_string(i) + ", \"Renamed\"]}");
+    }
+    result = flm_upload::Upload(request, 0, callbacks, &password);
+    CHECK(result.ok);
+    CHECK(!Contains(result.text, "already holds this algorithm"));
+    CHECK_EQ(State(port)["items"].items.size(), stored + 1);
     Set(port, R"({"with_crc": true})");
     request.algorithm.image[1] ^= 0xFF;
 
@@ -417,11 +433,11 @@ void TestUpload(const std::vector<uint8_t>& data, int port) {
     request.algorithm.device = std::string(70, 'D');
     result = flm_upload::Upload(request, 0, callbacks, &password);
     CHECK(result.ok);
-    CHECK_EQ(result.id, 6);
+    CHECK_EQ(result.id, 7);
     result = flm_upload::Upload(request, 0, callbacks, &password);
     CHECK(result.ok);
-    CHECK(Contains(result.text, "already holds this algorithm as #6"));
-    CHECK_EQ(State(port)["items"].items.size(), 7u);
+    CHECK(Contains(result.text, "already holds this algorithm as #7"));
+    CHECK_EQ(State(port)["items"].items.size(), 8u);
 
     // No debugger there
     request.port = 1;

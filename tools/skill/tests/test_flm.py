@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
+import zlib
 
 from support import FIXTURES, FakeGdb, run, script_env
 
@@ -378,6 +379,7 @@ class FakeDevice:
     def __init__(self, chip=CHIP, builtin=""):
         self.chip, self.builtin = chip, builtin
         self.items, self.uploads, self.capacity = [], [], 32
+        self.with_crc = True  # 列表带 image_crc(旧固件不带)
         dev = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -407,6 +409,7 @@ class FakeDevice:
                 rec = self.body()
                 dev.uploads.append(rec)
                 item = dict(decode_record(rec), id=len(dev.items) + 10, rules=[], sectors="?", required_ram=0)
+                item["image_crc"] = zlib.crc32(rec[len(rec) - item["image_size"]:])
                 dev.items.append(item)
                 bound = self.path.endswith("?bind=1") and dev.chip is not None
                 moved = dev.bind(item["id"]) if bound else []
@@ -434,8 +437,9 @@ class FakeDevice:
         return next((x["id"] for x in self.items if self.chip and self.chip in x["rules"]), -1)
 
     def flm_json(self):
+        items = [x if self.with_crc else {k: v for k, v in x.items() if k != "image_crc"} for x in self.items]
         return {"available": True, "capacity": self.capacity, "max_size": 65520, "max_rules": 16, "forced": -1,
-                "default": -1, "active": self.active(), "chip": self.chip, "items": self.items}
+                "default": -1, "active": self.active(), "chip": self.chip, "items": items}
 
     def target(self):
         if not self.chip:
@@ -494,6 +498,46 @@ class Cli(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertIn("已有相同的算法 #10", out)
         self.assertEqual(len(self.dev.uploads), 1)
+
+    def test_same_algorithm_by_code(self):
+        self.dev = FakeDevice()
+        rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB")
+        self.assertEqual(rc, 0, out)
+        # 在管理后台改了名：还是同一个算法(按代码的 CRC 认)，不重复上传，名称不动
+        self.dev.items[0]["name"] = "改过的名字"
+        rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("已有相同的算法 #10 改过的名字(代码一样，名称不同)", out)
+        rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB", "--name", "又一个名字")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("已有相同的算法 #10 改过的名字", out)
+        self.assertEqual(len(self.dev.uploads), 1)
+        self.assertEqual(self.dev.items[0]["name"], "改过的名字")
+        # RAM 不一样：另一份记录
+        rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB", "--ram", "0x20000000", "0x2000")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.dev.uploads), 2)
+        # 大小、名称都一样但代码不同(算法的另一个版本)：要上传
+        self.dev.items = self.dev.items[:1]
+        self.dev.items[0].update(name="Test 128KB Flash", image_crc=self.dev.items[0]["image_crc"] ^ 1)
+        rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("已有相同的算法", out)
+        self.assertEqual(len(self.dev.uploads), 3)
+
+    def test_same_algorithm_old_firmware(self):
+        # 旧固件不报 image_crc：只能连名称一起比
+        self.dev = FakeDevice()
+        self.dev.with_crc = False
+        rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB")
+        self.assertIn("已有相同的算法 #10", out)
+        self.dev.items[0]["name"] = "改过的名字"
+        rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("已有相同的算法", out)
+        self.assertEqual(len(self.dev.uploads), 2)
 
     def test_check_fails_without_upload(self):
         self.dev = FakeDevice()

@@ -1,7 +1,8 @@
 """A fake of the debugger's admin API for the algorithm upload (GET /api/flm,
 GET /api/status, POST /api/flm[?bind=1], POST /api/flm/bind), with an
 optional admin password (Basic auth, as web_server.cc). Test-only endpoints:
-POST /test/set (JSON: what to change), GET /test/state."""
+POST /test/set (JSON: what to change; "rename": [id, name] renames an
+item, as the admin page does), GET /test/state."""
 
 import base64
 import json
@@ -121,7 +122,10 @@ class FakeAdmin:
                 url = urlparse(self.path)
                 if url.path == "/test/set":
                     for key, value in json.loads(body).items():
-                        setattr(admin, key, value)
+                        if key == "rename":
+                            admin.items[value[0]]["name"] = value[1]
+                        else:
+                            setattr(admin, key, value)
                     return self.reply(200, {"success": True})
                 if url.path == "/api/flm":
                     if self.headers.get("Content-Type") != "application/octet-stream":
