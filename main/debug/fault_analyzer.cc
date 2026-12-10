@@ -312,6 +312,140 @@ static std::string DecodeThumb16(uint16_t op, const Registers& regs, Access* acc
     return text;
 }
 
+// Text of a 32-bit Thumb-2 load / store, and the memory it accesses if its
+// registers are known; "" for other instructions. Compiled code for a
+// mainline core uses these for most of its memory accesses, and an unaligned
+// trap has no address register: decoding is the only way to tell where.
+static std::string DecodeThumb32(uint16_t hw1, uint16_t hw2, const Registers& regs, Access* access) {
+    char text[64];
+    int rn = hw1 & 0xF;
+    // The base of PC-relative addressing: the instruction + 4, word aligned
+    auto base = [&](uint32_t* value) {
+        if (!regs.Has(rn)) {
+            return false;
+        }
+        *value = rn == 15 ? (regs.value[15] + 4) & ~3u : regs.value[rn];
+        return true;
+    };
+    auto set_access = [&](uint32_t address, uint32_t size, uint32_t length, bool write) {
+        *access = {true, address, size, length, write};
+    };
+    uint32_t value = 0;
+
+    if ((hw1 & 0xFE50) == 0xE810 || (hw1 & 0xFE50) == 0xE800) {
+        // LDM / STM (increment after: E88x / E89x, decrement before: E90x / E91x)
+        bool db = (hw1 & 0x0180) == 0x0100;
+        if ((hw1 & 0x0180) != 0x0080 && !db) {
+            return "";
+        }
+        bool load = hw1 & 0x0010, writeback = hw1 & 0x0020;
+        uint32_t list = hw2 & (load ? 0xDFFF : 0x5FFF);
+        uint32_t length = 4 * __builtin_popcount(list);
+        if (rn == 13 && writeback && (load ? !db : db)) {
+            snprintf(text, sizeof(text), "%s.w %s", load ? "pop" : "push", RegisterList(list).c_str());
+        } else {
+            snprintf(text, sizeof(text), "%s%s.w %s%s, %s", load ? "ldm" : "stm", db ? "db" : "", kRegNames[rn],
+                     writeback ? "!" : "", RegisterList(list).c_str());
+        }
+        if (rn != 15 && base(&value)) {
+            set_access(db ? value - length : value, 4, length, !load);
+        }
+        return text;
+    }
+    if ((hw1 & 0xFFE0) == 0xE840) {
+        // LDREX / STREX
+        bool load = hw1 & 0x0010;
+        uint32_t offset = (hw2 & 0xFF) * 4;
+        if (load) {
+            snprintf(text, sizeof(text), "ldrex %s, [%s, #%lu]", kRegNames[hw2 >> 12], kRegNames[rn],
+                     (unsigned long)offset);
+        } else {
+            snprintf(text, sizeof(text), "strex %s, %s, [%s, #%lu]", kRegNames[(hw2 >> 8) & 0xF], kRegNames[hw2 >> 12],
+                     kRegNames[rn], (unsigned long)offset);
+        }
+        if (rn != 15 && base(&value)) {
+            set_access(value + offset, 4, 4, !load);
+        }
+        return text;
+    }
+    if ((hw1 & 0xFE40) == 0xE840 && (hw1 & 0x0120)) {
+        // LDRD / STRD (immediate; PC-relative LDRD)
+        bool index = hw1 & 0x0100, add = hw1 & 0x0080, writeback = hw1 & 0x0020, load = hw1 & 0x0010;
+        uint32_t offset = (hw2 & 0xFF) * 4;
+        const char* sign = add ? "" : "-";
+        if (index) {
+            snprintf(text, sizeof(text), "%s %s, %s, [%s, #%s%lu]%s", load ? "ldrd" : "strd", kRegNames[hw2 >> 12],
+                     kRegNames[(hw2 >> 8) & 0xF], kRegNames[rn], sign, (unsigned long)offset, writeback ? "!" : "");
+        } else {
+            snprintf(text, sizeof(text), "%s %s, %s, [%s], #%s%lu", load ? "ldrd" : "strd", kRegNames[hw2 >> 12],
+                     kRegNames[(hw2 >> 8) & 0xF], kRegNames[rn], sign, (unsigned long)offset);
+        }
+        if (base(&value)) {
+            set_access(index ? (add ? value + offset : value - offset) : value, 4, 8, !load);
+        }
+        return text;
+    }
+    if ((hw1 & 0xFE00) == 0xF800) {
+        // LDR / STR / LDRB / STRB / LDRH / STRH / LDRSB / LDRSH (.w)
+        bool sign_extend = hw1 & 0x0100, load = hw1 & 0x0010;
+        int size_bits = (hw1 >> 5) & 3, rt = hw2 >> 12;
+        if (size_bits == 3 || (sign_extend && (!load || size_bits == 2)) || (load && rt == 15 && size_bits != 2)) {
+            return "";  // Not a load / store, or a preload hint (PLD / PLI), which does not fault
+        }
+        uint32_t size = 1u << size_bits;
+        static const char* const kSuffixes[] = {"b", "h", ""};
+        char name[8];
+        snprintf(name, sizeof(name), "%s%s%s", load ? "ldr" : "str", sign_extend ? "s" : "", kSuffixes[size_bits]);
+        bool has_base = base(&value);
+        if (rn == 15 || (hw1 & 0x0080)) {
+            // 12-bit immediate; PC-relative (literal) with U in hw1
+            uint32_t offset = hw2 & 0xFFF;
+            bool add = rn != 15 || (hw1 & 0x0080);
+            if (rn == 15 && !load) {
+                return "";
+            }
+            snprintf(text, sizeof(text), "%s.w %s, [%s, #%s%lu]", name, kRegNames[rt], kRegNames[rn], add ? "" : "-",
+                     (unsigned long)offset);
+            if (has_base) {
+                set_access(add ? value + offset : value - offset, size, size, !load);
+            }
+            return text;
+        }
+        if (hw2 & 0x0800) {
+            // 8-bit immediate, with pre / post index and writeback
+            bool index = hw2 & 0x0400, add = hw2 & 0x0200, writeback = hw2 & 0x0100;
+            uint32_t offset = hw2 & 0xFF;
+            const char* sign = add ? "" : "-";
+            if (index) {
+                snprintf(text, sizeof(text), "%s %s, [%s, #%s%lu]%s", name, kRegNames[rt], kRegNames[rn], sign,
+                         (unsigned long)offset, writeback ? "!" : "");
+            } else {
+                snprintf(text, sizeof(text), "%s %s, [%s], #%s%lu", name, kRegNames[rt], kRegNames[rn], sign,
+                         (unsigned long)offset);
+            }
+            if (has_base) {
+                set_access(index ? (add ? value + offset : value - offset) : value, size, size, !load);
+            }
+            return text;
+        }
+        if ((hw2 & 0x0FC0) == 0) {
+            // Register offset, optionally shifted left
+            int rm = hw2 & 0xF, shift = (hw2 >> 4) & 3;
+            if (shift) {
+                snprintf(text, sizeof(text), "%s.w %s, [%s, %s, lsl #%d]", name, kRegNames[rt], kRegNames[rn],
+                         kRegNames[rm], shift);
+            } else {
+                snprintf(text, sizeof(text), "%s.w %s, [%s, %s]", name, kRegNames[rt], kRegNames[rn], kRegNames[rm]);
+            }
+            if (has_base && regs.Has(rm)) {
+                set_access(value + (regs.value[rm] << shift), size, size, !load);
+            }
+            return text;
+        }
+    }
+    return "";
+}
+
 // CFSR, HFSR, MMFAR and BFAR of a mainline core, and what they tell
 static void ReadStatus(Context& c) {
     if (!c.core.IsMainline()) {
@@ -416,9 +550,15 @@ static void InspectFrame(Context& c, const Registers& regs) {
     Access access;
     char text[32];
     if (thumb32) {
-        // Not disassembled
-        snprintf(text, sizeof(text), "%04x %04x (32-bit)", hw[0], hw[1]);
-        report.instruction = text;
+        // Loads and stores are disassembled, the rest only shown. ARMv6-M has
+        // none of them: there the instruction itself is the problem.
+        if (!c.core.IsV6m()) {
+            report.instruction = DecodeThumb32(hw[0], hw[1], regs, &access);
+        }
+        if (report.instruction.empty()) {
+            snprintf(text, sizeof(text), "%04x %04x (32-bit)", hw[0], hw[1]);
+            report.instruction = text;
+        }
     } else {
         report.instruction = DecodeThumb16(hw[0], regs, &access);
     }
