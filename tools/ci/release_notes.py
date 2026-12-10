@@ -4,8 +4,8 @@
 File names come from tools/ci/package.sh:
   gdb-server-esp32-<version>-<target>-<full|ota>-<size>[-quad|-octal].bin
 Whether a firmware has the flm partition and OTA partitions is read from
-partitions/<size>.csv. With the Keil driver (GdbEsp32-keil.zip) in <dist>
-there is a section for it too. With --download-url the file names link to
+partitions/<size>.csv. The Keil driver (GdbEsp32-keil.zip) and the skill
+(mcu-debug-skill.zip) in <dist> are listed in a table of tools. With --download-url the file names link to
 <url>/<file name>, e.g. the release assets
 https://github.com/<owner>/<repo>/releases/download/<tag>.
 """
@@ -18,8 +18,18 @@ from pathlib import Path
 NAME_RE = re.compile(r"^gdb-server-esp32-(?P<ver>.+)-(?P<target>esp32[a-z0-9]*)-(?P<kind>full|ota)"
                      r"-(?P<size>\d+m)(?:-(?P<psram>quad|octal))?\.bin$")
 
-# Keil µVision driver from tools/keil/build.sh, in the notes when it is in <dist>
-KEIL_ZIP = "GdbEsp32-keil.zip"
+# Tools in the notes when they are in <dist>: file name -> (name, description)
+TOOLS = {
+    # Keil µVision driver from tools/keil/build.sh
+    "GdbEsp32-keil.zip": ("Keil 调试驱动",
+                          "Keil µVision 的调试驱动，直接连调试器的 GDB server 调试和下载，不需要 elaphureLink。"
+                          "解压后双击 `install.bat` 安装，用法见压缩包里的 README.md"),
+    # mcu-debug skill from tools/skill/package.sh
+    "mcu-debug-skill.zip": ("MCU 调试 skill",
+                            "给 AI Agent（Claude Code、Codex CLI 等）用的调试 skill，只需要 Python 3。"
+                            "解压到 `~/.claude/skills/` 或 `~/.codex/skills/`（得到 `mcu-debug` 目录），"
+                            "重启 CLI 生效，用法见压缩包里的 README.md"),
+}
 
 TARGETS = {
     "esp32s3": "ESP32-S3",
@@ -169,10 +179,14 @@ def main() -> int:
     print("- **ESP32-S31** 在 ESP-IDF v6.1 中还是预览支持，固件未经实测")
     print()
 
-    if (dist / KEIL_ZIP).exists():
-        print("## Keil 调试驱动\n")
-        print(f"{file_cell(KEIL_ZIP)}：Keil µVision 的调试驱动，直接连调试器的 GDB server 调试和下载，"
-              "不需要 elaphureLink。解压后双击 `install.bat` 安装，用法见压缩包里的 README.md。\n")
+    tools = [(f, *TOOLS[f]) for f in TOOLS if (dist / f).exists()]
+    if tools:
+        print("## 工具\n")
+        print("| 工具 | 下载 | 说明 |")
+        print("|---|---|---|")
+        for f, name, desc in tools:
+            print(f"| {name} | {file_cell(f)} | {desc} |")
+        print()
     return 0
 
 

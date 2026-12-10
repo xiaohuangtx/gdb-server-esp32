@@ -7,7 +7,7 @@
 
 Windows、Linux、macOS 通用。
 
-安装：将本目录复制或链接为 `mcu-debug`。常用 CLI 的命令如下：
+安装：将本目录复制或链接为 `mcu-debug`。也可以从 Releases 下载 `mcu-debug-skill.zip`（不含测试），解压到 `~/.claude/skills/` 或 `~/.codex/skills/`。从仓库安装时常用 CLI 的命令如下：
 
 ```sh
 # Codex CLI（macOS / Linux）

@@ -125,9 +125,28 @@ jobs:
           path: tools/keil/dist/GdbEsp32-keil.zip
           if-no-files-found: error
 
+  # The mcu-debug skill of tools/skill, without its tests (they run in skill.yml)
+  skill:
+    name: Package skill
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Package
+        run: tools/skill/package.sh
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: skill
+          retention-days: 3
+          path: tools/skill/dist/mcu-debug-skill.zip
+          if-no-files-found: error
+
   release:
     name: Draft release
-    needs: [build, keil]
+    needs: [build, keil, skill]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -149,6 +168,12 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: keil-driver
+          path: dist
+
+      - name: Download skill
+        uses: actions/download-artifact@v8
+        with:
+          name: skill
           path: dist
 
       - name: Setup Node
@@ -180,6 +205,7 @@ jobs:
           files: |
             dist/*.bin
             dist/GdbEsp32-keil.zip
+            dist/mcu-debug-skill.zip
           fail_on_unmatched_files: true
           draft: true
           token: ${{ secrets.GITHUB_TOKEN }}
