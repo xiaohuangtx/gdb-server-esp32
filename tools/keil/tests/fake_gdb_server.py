@@ -6,7 +6,10 @@ watchpoints, run/step/interrupt, monitor commands, flash programming and qCRC.
 
 The "target" is a Cortex-M4F running a toy program: every instruction moves the
 PC on by 2 inside a 256-byte loop at the start of the flash, and every 16th
-instruction increments the word at COUNTER. A BKPT (0xBExx) at the PC halts it.
+instruction increments the word at COUNTER. A BKPT (0xBExx) at the PC halts it,
+an UDF (0xDExx) faults: the PC goes to HANDLER, the stop is SIGSEGV (T0b) as with
+the firmware's fault catch. Resumed on a breakpoint it halts at once, as a
+Cortex-M does.
 """
 
 import socket
@@ -26,6 +29,7 @@ PACKET_SIZE = 0x1000
 DROP = 0xDEAD0000  # Reading it drops every connection (as a debugger losing Wi-Fi)
 SLOW = 0xDEAD1000  # Reading it answers after SLOW_DELAY (as a reply held up on Wi-Fi)
 SLOW_DELAY = 0.6
+HANDLER = FLASH + 0xC0  # Where a fault goes
 
 TARGET_XML = """<?xml version="1.0"?>
 <!DOCTYPE target SYSTEM "gdb-target.dtd">
@@ -132,6 +136,9 @@ class Target:
         if len(op) == 2 and op[1] == 0xBE:
             return "T05"  # BKPT: does not advance
         self.steps += 1
+        if len(op) == 2 and op[1] == 0xDE:
+            self.regs[15] = HANDLER  # UDF: a fault, caught on entry to its handler
+            return "T0b"
         self.regs[15] = FLASH + ((pc + 2 - FLASH) % LOOP)
         if self.steps % 16 == 0:
             value = int.from_bytes(self.read(COUNTER, 4), "little") + 1
@@ -211,9 +218,11 @@ class Connection:
                         return
                     reply = None
                     for _ in range(50):
-                        reply = t.step()
-                        if reply is None and t.regs[15] in t.breakpoints:
+                        # Before the instruction: also where it was resumed
+                        if t.regs[15] in t.breakpoints:
                             reply = "T05hwbreak:;"
+                            break
+                        reply = t.step()
                         if reply:
                             break
                     if reply:

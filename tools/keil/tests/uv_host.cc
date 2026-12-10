@@ -21,6 +21,7 @@ constexpr UL32 kFlash = 0x08000000;
 constexpr UL32 kRam = 0x20000000;
 constexpr UL32 kCounter = kRam + 0x100;
 constexpr UL32 kDrop = 0xDEAD0000;
+constexpr UL32 kHandler = kFlash + 0xC0;  // Where an UDF (0xDExx) faults to
 
 int failures = 0;
 int checks = 0;
@@ -909,6 +910,31 @@ void TestRunControl(const std::string& target) {
     CHECK(Go(AG_GOFORBRK));
     CHECK_EQ(cur_pc, kFlash + 0x40);
     CHECK_EQ(ioc.hitbp.nAcc, HIT_EXEC);
+
+    // Stepping off one breakpoint onto another that runs on (count 2): that
+    // one is stepped off too, not hit and counted again at once
+    AG_BP bp2 = MakeBreakpoint(AG_ABREAK, kFlash + 0x42, 2);
+    bp2.rcount = 2;
+    bp1.next = &bp2;
+    Link(&bp2);
+    CHECK(Go(AG_GOFORBRK));
+    CHECK_EQ(cur_pc, kFlash + 0x40);  // Once around the loop
+    CHECK_EQ(bp2.rcount, 1);
+    bp1.next = nullptr;
+
+    // A fault while stepping off a breakpoint: stops in the handler
+    UC8 udf[2] = {0x00, 0xDE};
+    UC8 erased[2] = {0xFF, 0xFF};
+    CHECK(RawWrite(kFlash + 0x40, udf, 2));
+    CHECK(Go(AG_GOFORBRK));
+    CHECK_EQ(cur_pc, kHandler);
+    // Also when stepping: the fault ends the steps
+    bp_head = nullptr;
+    CHECK(Go(AG_GOTILADR, 0, kFlash + 0x40));
+    CHECK_EQ(cur_pc, kFlash + 0x40);
+    CHECK(Go(AG_NSTEP, 5));
+    CHECK_EQ(cur_pc, kHandler);
+    CHECK(RawWrite(kFlash + 0x40, erased, 2));
 
     bp_head = nullptr;  // Its breakpoints are gone with it
     dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);

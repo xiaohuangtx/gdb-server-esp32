@@ -424,7 +424,8 @@ void ExecuteCommand(char* command) {
 // 2: stopped for another reason.
 int CheckBreak(const DebugSession::StopInfo& stop, bool step) {
     uint32_t pc = CurrentPc();
-    if (!step && (stop.kind == DebugSession::StopKind::kInterrupted || stop.kind == DebugSession::StopKind::kFault)) {
+    // A fault stops also a step (off a breakpoint, or of a Go)
+    if (stop.kind == DebugSession::StopKind::kFault || (!step && stop.kind == DebugSession::StopKind::kInterrupted)) {
         SetHit(nullptr, pc, stop_run ? HIT_ESC : HIT_EXEC, pc);
         return 1;
     }
@@ -569,9 +570,13 @@ void GoUntil(uint32_t address) {
             if (!StepOnce(&stop)) {
                 break;
             }
-            if (CheckBreak(stop, true) == 1) {
+            int result = CheckBreak(stop, true);
+            if (result == 1) {
                 break;
             }
+            // On another breakpoint that runs on (count, command): step off
+            // that one too, or running would hit and count it again
+            stepped_off = result != 0;
             continue;
         }
         stepped_off = false;
