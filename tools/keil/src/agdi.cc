@@ -39,6 +39,8 @@ using namespace driver;
 namespace {
 
 constexpr char kTitle[] = "ESP32 GDB Server";
+// Interrupt sent but the target not halted yet: sent again after this long
+constexpr int kInterruptRetryMs = 1000;
 // While running: how often the target is checked and µVision's windows updated
 constexpr int kPollMs = 50;
 constexpr int kPeriodicMs = 500;
@@ -524,6 +526,7 @@ bool RunUntilStop(DebugSession::StopInfo* stop, bool* breakpoints_changed) {
     }
     bool interrupted = false;
     auto last_update = std::chrono::steady_clock::now();
+    auto last_interrupt = last_update;
     while (true) {
         switch (session->WaitForStop(kPollMs, stop)) {
             case DebugSession::Wait::kStopped:
@@ -537,14 +540,21 @@ bool RunUntilStop(DebugSession::StopInfo* stop, bool* breakpoints_changed) {
             case DebugSession::Wait::kTimeout:
                 break;
         }
+        auto now = std::chrono::steady_clock::now();
         if (!interrupted && (stop_run || bp_changed)) {
             // A breakpoint change needs the target halted for a moment
             *breakpoints_changed = !stop_run;
             bp_changed = false;
             interrupted = true;
+            last_interrupt = now;
+            session->Interrupt();
+        } else if (interrupted && now - last_interrupt >= std::chrono::milliseconds(kInterruptRetryMs)) {
+            // Not halted yet: the server could not halt it (it says why on
+            // the console), try again
+            *breakpoints_changed = *breakpoints_changed && !stop_run;
+            last_interrupt = now;
             session->Interrupt();
         }
-        auto now = std::chrono::steady_clock::now();
         if (now - last_update >= std::chrono::milliseconds(kPeriodicMs)) {
             last_update = now;
             PeriodicUpdate();

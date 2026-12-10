@@ -383,11 +383,20 @@ bool GdbServer::ServeSession(Session& session, std::string& packet) {
             // nothing to interrupt
             if (session.primary && running_) {
                 auto& probe = Probe::GetInstance();
+                bool halted;
                 {
                     std::lock_guard<std::recursive_mutex> lock(probe.GetMutex());
-                    if (!probe.Attach() || !probe.GetCore().Halt()) {
+                    halted = probe.Attach() && probe.GetCore().Halt();
+                    if (!halted) {
                         probe.OnError();
                     }
+                }
+                if (!halted) {
+                    // No stop reply: GDB would take the target as halted.
+                    // It still runs; GDB may interrupt again.
+                    ESP_LOGW(TAG, "Halting the target failed");
+                    Output("Halting the target failed\n");
+                    return true;
                 }
                 running_ = false;
                 interrupted_ = true;

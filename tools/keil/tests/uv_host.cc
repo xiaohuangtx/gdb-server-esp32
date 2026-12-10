@@ -21,6 +21,8 @@ constexpr UL32 kFlash = 0x08000000;
 constexpr UL32 kRam = 0x20000000;
 constexpr UL32 kCounter = kRam + 0x100;
 constexpr UL32 kDrop = 0xDEAD0000;
+// fake_gdb_server.py's test-only addresses
+constexpr UL32 kControl = 0xDEAD2000;  // Write 1: ignore the next Ctrl-C
 constexpr UL32 kHandler = kFlash + 0xC0;  // Where an UDF (0xDExx) faults to
 
 int failures = 0;
@@ -259,6 +261,13 @@ bool RawWrite(UL32 address, UC8* data, DWORD length) {
     x.nMany = length;
     x.pB8 = data;
     return dll_AG_MemAccX(&x) == ACCMX_DONE;
+}
+
+void WriteWord(UL32 address, U32 value) {
+    GADR a;
+    memset(&a, 0, sizeof(a));
+    a.Adr = address;
+    CHECK_EQ(dll_AG_MemAcc(AG_WRITE, reinterpret_cast<UC8*>(&value), &a, 4), 0);
 }
 
 U32 Reg(U32 number) {
@@ -935,6 +944,16 @@ void TestRunControl(const std::string& target) {
     CHECK(Go(AG_NSTEP, 5));
     CHECK_EQ(cur_pc, kHandler);
     CHECK(RawWrite(kFlash + 0x40, erased, 2));
+
+    // Stop while the debugger cannot halt the target: asked again
+    WriteWord(kControl, 1);
+    output.clear();
+    CHECK(Go(AG_GOFORBRK, 0, 0, [] {
+        PumpFor(300);
+        dll_AG_GoStep(AG_STOPRUN, 0, nullptr);
+    }));
+    CHECK_EQ(ioc.hitbp.nAcc, HIT_ESC);
+    CHECK(output.find("Halting the target failed") != std::string::npos);
 
     bp_head = nullptr;  // Its breakpoints are gone with it
     dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);

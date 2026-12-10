@@ -10,6 +10,9 @@ instruction increments the word at COUNTER. A BKPT (0xBExx) at the PC halts it,
 an UDF (0xDExx) faults: the PC goes to HANDLER, the stop is SIGSEGV (T0b) as with
 the firmware's fault catch. Resumed on a breakpoint it halts at once, as a
 Cortex-M does.
+
+Test-only addresses: writing a word to CONTROL arms a failure (see
+Connection.test_control).
 """
 
 import socket
@@ -29,6 +32,7 @@ PACKET_SIZE = 0x1000
 DROP = 0xDEAD0000  # Reading it drops every connection (as a debugger losing Wi-Fi)
 SLOW = 0xDEAD1000  # Reading it answers after SLOW_DELAY (as a reply held up on Wi-Fi)
 SLOW_DELAY = 0.6
+CONTROL = 0xDEAD2000  # Write: 1 ignore the next Ctrl-C (halt failed)
 HANDLER = FLASH + 0xC0  # Where a fault goes
 
 TARGET_XML = """<?xml version="1.0"?>
@@ -309,6 +313,9 @@ class Connection:
         if s.startswith("M"):
             head, data = s[1:].split(":")
             addr, n = (int(x, 16) for x in head.split(","))
+            if addr == CONTROL:
+                self.test_control(int.from_bytes(bytes.fromhex(data)[:4], "little"))
+                return "OK"
             return "OK" if t.write(addr, bytes.fromhex(data)[:n]) else "E01"
         if s[0] in "Zz" and s[1] in "01234":
             kind = int(s[1])
@@ -374,6 +381,10 @@ class Connection:
             return None
         return ""
 
+    def test_control(self, code):
+        if code == 1:
+            self.server.ignore_interrupt = True
+
     def monitor(self, cmd):
         t = self.target
         if cmd == "info":
@@ -407,6 +418,12 @@ class Connection:
                 break
             if p == b"\x03":
                 with self.target.lock:
+                    if self.target.running and self.primary and self.server.ignore_interrupt:
+                        # As the firmware when the core does not halt: it says so, no stop reply
+                        self.server.ignore_interrupt = False
+                        self.server.log.append(("ignored", "\x03"))
+                        self.output("Halting the target failed\n")
+                        continue
                     if self.target.running and self.primary:
                         self.target.running = False
                         self.server.log.append(("stop", "T02"))
@@ -430,6 +447,7 @@ class FakeGdbServer:
         self.detached = False
         self.no_target = False
         self.fail_continue = False
+        self.ignore_interrupt = False
         self.connections = []
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
