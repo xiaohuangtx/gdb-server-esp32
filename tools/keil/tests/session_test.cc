@@ -86,7 +86,9 @@ void TestRttFilter() {
     std::string all = "x\x1b[2Jy\xff" "Fz";
     for (size_t split = 0; split <= all.size(); split++) {
         RttFilter g;
-        CHECK(filter(g, all.substr(0, split)) + filter(g, all.substr(split)) == "xyz");
+        std::string out = filter(g, all.substr(0, split));  // In order: the filter keeps state
+        out += filter(g, all.substr(split));
+        CHECK(out == "xyz");
     }
     RttFilter esc;
     CHECK(filter(esc, "\x1b" "7k") == "k");  // ESC 7: two bytes
