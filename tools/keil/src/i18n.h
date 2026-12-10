@@ -21,6 +21,7 @@ enum Text {
     kPortLabel,
     kScanHint,
     kResetOnStart,
+    kRttPrintf,
     kFlashGroup,
     kEraseAll,
     kProgram,
@@ -114,6 +115,9 @@ enum Text {
     kCoreWithFpu,  // {0} core
     kMemoryNotReadable,
     kNoFlashDriverWarning,
+    kRttStarted,        // {0} host:port
+    kRttCannotConnect,  // {0} error
+    kRttClosed,
 
     // Error details (debug session, network)
     kErrNoAnswer,  // {0} host
