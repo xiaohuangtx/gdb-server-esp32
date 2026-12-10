@@ -332,7 +332,20 @@ void TestSession(int port) {
     CHECK(info.find("Cortex-M4") != std::string::npos);
     CHECK(output.empty());
 
-    // Flash: program two blocks (one crossing a sector, one partly outside the flash)
+    // Flash: an image partly outside the flash fails before anything is erased
+    std::string flash_error;
+    DebugSession::Image outside;
+    outside[kFlash + 0x200] = std::vector<uint8_t>(16, 0x22);
+    outside[kFlash + 0xFF00] = std::vector<uint8_t>(0x200, 0x11);  // The last 0x100 bytes lie outside
+    CHECK(!s.ProgramFlash(outside, false, nullptr, &flash_error));
+    CHECK(flash_error.find("0x8010000 - 0x80100ff") != std::string::npos);
+    outside.clear();
+    outside[kRam] = std::vector<uint8_t>(4, 0x22);
+    CHECK(!s.ProgramFlash(outside, false, nullptr, &flash_error));
+    CHECK(flash_error.find("0x20000000 - 0x20000003") != std::string::npos);
+    CHECK_EQ(ReadWord(s, kFlash + 0x200), 0xFFFFFFFFu);
+
+    // Program two blocks (one crossing a sector, one at the end of the flash)
     DebugSession::Image image;
     std::vector<uint8_t> block(3000);
     for (size_t i = 0; i < block.size(); i++) {
@@ -343,10 +356,9 @@ void TestSession(int port) {
     block[12] = '$';
     block[13] = '*';
     image[kFlash + 0x200] = block;
-    image[kFlash + 0xFF00] = std::vector<uint8_t>(0x200, 0x11);  // The last 0x100 bytes lie outside the flash
+    image[kFlash + 0xFF00] = std::vector<uint8_t>(0x100, 0x11);
     uint64_t last_done = 0;
     uint64_t last_total = 0;
-    std::string flash_error;
     CHECK(s.ProgramFlash(image, false, [&](uint64_t done, uint64_t total) {
         last_done = done;
         last_total = total;

@@ -685,6 +685,31 @@ bool DebugSession::ProgramFlash(const Image& image, bool erase_all, const Progre
         *error = i18n::Get(i18n::kErrNoFlashDriver);
         return false;
     }
+    // Bytes the debugger's algorithm cannot program fail the download, as
+    // Keil's own drivers do ("No Algorithm found"): never a partial image
+    for (const auto& [address, data] : image) {
+        uint64_t at = address;
+        uint64_t end = static_cast<uint64_t>(address) + data.size();
+        while (at < end) {
+            uint64_t next = 0;  // End of the region holding 'at'
+            uint64_t gap_end = end;
+            for (const auto& region : flash_regions_) {
+                uint64_t region_end = static_cast<uint64_t>(region.start) + region.size;
+                if (at >= region.start && at < region_end) {
+                    next = region_end;
+                } else if (region.start > at && region.start < gap_end) {
+                    gap_end = region.start;
+                }
+            }
+            if (next == 0) {
+                *error = i18n::Format(i18n::kErrOutsideFlash,
+                                      {"0x" + Hex32(static_cast<uint32_t>(at)),
+                                       "0x" + Hex32(static_cast<uint32_t>(gap_end - 1))});
+                return false;
+            }
+            at = next;
+        }
+    }
     InvalidateCaches();
 
     // Sector ranges to erase, merged: GDB erases before it writes
@@ -753,14 +778,10 @@ bool DebugSession::ProgramFlash(const Image& image, bool erase_all, const Progre
         size_t pos = 0;
         while (pos < data.size()) {
             uint32_t at = address + static_cast<uint32_t>(pos);
-            if (!InFlash(at)) {
-                pos++;  // Outside the flash: skipped
-                continue;
-            }
             std::string packet = "vFlashWrite:" + Hex32(at) + ":";
             size_t header = packet.size();
             size_t n = 0;
-            while (pos + n < data.size() && packet.size() + 2 <= header + budget && InFlash(at + n)) {
+            while (pos + n < data.size() && packet.size() + 2 <= header + budget) {
                 GdbClient::AppendEscaped(&packet, &data[pos + n], 1);
                 n++;
             }

@@ -551,6 +551,17 @@ void TestFlashLoad(const std::string& target) {
     CHECK(output.find("Flash Load finished at") != std::string::npos);
     CHECK(progress_calls > 4);
     CHECK(!terminated);
+
+    // Part of the image outside the flash: fails, nothing programmed
+    Block outside{kFlash + 0xFFF0, std::vector<UC8>(32, 0x44)};
+    flash_blocks = {b3, outside};
+    Connect(("-H127.0.0.1 -P" + target + " -FE0 -FP1 -FV1 -FR0").c_str(), true);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    CHECK_EQ(dll_AG_Init(AG_INITITEM | AG_INITFLASHLOAD, nullptr), 0);
+    CHECK_EQ(dll_AG_Init(AG_INITITEM | AG_STARTFLASHLOAD, nullptr), 1u);
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+    CHECK(output.find("No Algorithm found for 0x8010000 - 0x801000f") != std::string::npos);
+    CHECK(output.find("Programming Done.") == std::string::npos);
 }
 
 // Settings dialog: opened through DllUv3Cap, filled in and confirmed by a

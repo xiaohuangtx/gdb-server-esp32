@@ -133,6 +133,7 @@ enum Text {
     kErrTargetRunning,
     kErrNoFlashDriver,
     kErrNothingInFlash,
+    kErrOutsideFlash,  // {0} first, {1} last address
     kErrEraseFailed,     // {0} address
     kErrProgramFailed,   // {0} address
     kErrFinishFailed,

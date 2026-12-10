@@ -164,6 +164,9 @@ const Entry kEnglish[] = {
      "the debugger has no flash driver for this chip: upload its FLM with Settings > Upload algorithm (Utilities "
      "or Debug page)"},
     {kErrNothingInFlash, "nothing in the image lies in the flash"},
+    {kErrOutsideFlash,
+     "No Algorithm found for {0} - {1}: the flash algorithm in the debugger does not cover it "
+     "(Settings > Upload algorithm)"},
     {kErrEraseFailed, "erasing {0} failed"},
     {kErrProgramFailed, "programming {0} failed"},
     {kErrFinishFailed, "finishing the programming failed"},
@@ -300,6 +303,7 @@ const Entry kChinese[] = {
     {kErrTargetRunning, "目标正在运行"},
     {kErrNoFlashDriver, "调试器没有此芯片的 Flash 驱动：请用 Settings（Utilities 或 Debug 页）里的“上传算法”上传它的 FLM"},
     {kErrNothingInFlash, "镜像中没有位于 Flash 中的内容"},
+    {kErrOutsideFlash, "{0} - {1} 没有 Flash 算法：调试器里的算法不覆盖这段地址（Settings > 上传算法）"},
     {kErrEraseFailed, "擦除 {0} 失败"},
     {kErrProgramFailed, "编程 {0} 失败"},
     {kErrFinishFailed, "结束编程失败"},
