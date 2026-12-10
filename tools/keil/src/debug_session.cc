@@ -756,7 +756,8 @@ bool DebugSession::ProgramFlash(const Image& image, bool erase_all, const Progre
             if (!erase_all) {
                 uint64_t sector = region.start + (from - region.start) / region.sector_size * region.sector_size;
                 uint64_t last = region.start + (to - 1 - region.start) / region.sector_size * region.sector_size;
-                add_range(sector, last + region.sector_size);
+                // A last sector cut short by the region's end: not past it
+                add_range(sector, std::min<uint64_t>(last + region.sector_size, region_end));
             }
         }
     }

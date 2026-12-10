@@ -500,6 +500,24 @@ void TestTimeouts(int port) {
     s.Close();
 }
 
+// A flash whose size is not a whole number of sectors (0xFE00, 1 KB
+// sectors): the last sector is erased only up to the end of the flash
+void TestOddFlash(int port) {
+    DebugSession s;
+    DebugSession::Options options;
+    options.host = "127.0.0.1";
+    options.port = port;
+    std::string error;
+    CHECK(s.Open(options, &error));
+    CHECK(s.Reset(true));
+    CHECK(s.InFlash(kFlash + 0xFDFF) && !s.InFlash(kFlash + 0xFE00));
+    DebugSession::Image image;
+    image[kFlash + 0xFD00] = std::vector<uint8_t>(0x100, 0x3C);
+    CHECK(s.ProgramFlash(image, false, nullptr, &error));
+    CHECK_EQ(ReadWord(s, kFlash + 0xFDFC), 0x3C3C3C3Cu);
+    s.Close();
+}
+
 void TestNoTarget(int port) {
     DebugSession s;
     DebugSession::Options options;
@@ -574,7 +592,8 @@ void TestMdns(int mdns_port, int gdb_port) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: session_test <port> [<port without target> [<mDNS port> [<RTT port>]]]\n");
+        fprintf(stderr,
+                "usage: session_test <port> [<port without target> [<mDNS port> [<RTT port> [<port, odd flash>]]]]\n");
         return 2;
     }
     TestConfig();
@@ -592,6 +611,9 @@ int main(int argc, char** argv) {
     }
     if (argc > 4) {
         TestRtt(atoi(argv[4]));
+    }
+    if (argc > 5) {
+        TestOddFlash(atoi(argv[5]));
     }
     printf("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

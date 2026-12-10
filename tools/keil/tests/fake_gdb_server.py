@@ -55,7 +55,7 @@ MEMORY_MAP = """<?xml version="1.0"?>
 <memory-map>
 <memory type="flash" start="0x%x" length="0x%x"><property name="blocksize">0x%x</property></memory>
 <memory type="ram" start="0x%x" length="0x%x"/>
-</memory-map>""" % (FLASH, FLASH_SIZE, SECTOR, RAM, RAM_SIZE)
+</memory-map>"""
 
 
 def crc32_gdb(data, crc=0xFFFFFFFF):
@@ -97,9 +97,10 @@ def unescape(data):
 class Target:
     """The emulated core; all access under 'lock'."""
 
-    def __init__(self):
+    def __init__(self, flash_size=FLASH_SIZE):
         self.lock = threading.RLock()
-        self.flash = bytearray(b"\xff" * FLASH_SIZE)
+        self.flash_size = flash_size
+        self.flash = bytearray(b"\xff" * flash_size)
         self.total_steps = 0
         self.demcr = 0
         self.dwt_ctrl = 0
@@ -122,7 +123,7 @@ class Target:
         self.steps = 0
 
     def region(self, addr):
-        if FLASH <= addr < FLASH + FLASH_SIZE:
+        if FLASH <= addr < FLASH + self.flash_size:
             return self.flash, addr - FLASH
         if RAM <= addr < RAM + RAM_SIZE:
             return self.ram, addr - RAM
@@ -308,8 +309,9 @@ class Connection:
             obj = parts[1]
             annex = parts[3]
             offset, length = (int(x, 16) for x in parts[4].split(","))
+            memory_map = MEMORY_MAP % (FLASH, t.flash_size, SECTOR, RAM, RAM_SIZE)
             data = (TARGET_XML if obj == "features" and annex == "target.xml"
-                    else MEMORY_MAP if obj == "memory-map" else None)
+                    else memory_map if obj == "memory-map" else None)
             if data is None:
                 return "E00"
             chunk = data[offset:offset + length]
@@ -392,7 +394,10 @@ class Connection:
             return None
         if s.startswith("vFlashErase:"):
             addr, n = (int(x, 16) for x in s[12:].split(","))
-            if addr % SECTOR or n % SECTOR or not (FLASH <= addr and addr + n <= FLASH + FLASH_SIZE):
+            end = addr + n
+            flash_end = FLASH + t.flash_size
+            # Whole sectors; the last one may be cut short by the end of the flash
+            if addr % SECTOR or (n % SECTOR and end != flash_end) or not (FLASH <= addr and end <= flash_end):
                 return "E01"
             self.server.load_open = True
             self.server.erased.append((addr, n))
@@ -406,7 +411,7 @@ class Connection:
             if self.server.fail_flash_write:
                 self.server.fail_flash_write = False
                 return "E01"
-            if not (FLASH <= addr and addr + len(data) <= FLASH + FLASH_SIZE):
+            if not (FLASH <= addr and addr + len(data) <= FLASH + t.flash_size):
                 return "E01"
             off = addr - FLASH
             t.flash[off:off + len(data)] = bytes(a & b for a, b in zip(t.flash[off:off + len(data)], data))
@@ -492,8 +497,8 @@ class Connection:
 
 
 class FakeGdbServer:
-    def __init__(self, port=0):
-        self.target = Target()
+    def __init__(self, port=0, flash_size=FLASH_SIZE):
+        self.target = Target(flash_size)
         self.log = []
         self.erased = []
         self.written = 0

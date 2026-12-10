@@ -54,8 +54,13 @@ def native_tests(tmp):
     no_target.no_target = True
     responder = FakeMdns()
     rtt = FakeRtt(close_after=0.2)
-    ok = subprocess.run([exe, str(server.port), str(no_target.port), str(responder.port), str(rtt.port)],
-                        timeout=120).returncode == 0
+    odd_flash = FakeGdbServer(flash_size=0xFE00)  # Not whole sectors
+    ok = subprocess.run([exe, str(server.port), str(no_target.port), str(responder.port), str(rtt.port),
+                         str(odd_flash.port)], timeout=120).returncode == 0
+    if odd_flash.erased != [(FLASH + 0xFC00, 0x200)]:
+        print("odd flash: unexpected erase ranges: %s" % [(hex(a), hex(n)) for a, n in odd_flash.erased])
+        ok = False
+    odd_flash.close()
     responder.close()
     rtt.close()
 
