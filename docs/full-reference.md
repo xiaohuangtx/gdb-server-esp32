@@ -524,6 +524,15 @@ ESP32-S3 + 兼容 STM32F072（Cortex-M0+，CPUID 0x410CC601，DPIDR 0x0BC11477�
 | mDNS | 用主机名连接：解析约 5 ms，GDB 连接 < 1 s |
 | 故障分析 | 测试程序放在 SRAM 里运行（不动 Flash）。GDB 连接时：非对齐写、空函数指针、读不存在的地址（0x30000000）、Thumb-2 指令、`udf`、栈指针指到不存在的地址、任务栈（PSP）里出错、IRQ 0 里出错、中断向量最低位为 0，都停在出错的那一刻，原因判断正确，`bt` 能穿过异常帧回溯；故障处理函数里再出错导致的 Lockup 被发现并报告。不连 GDB 时：管理后台显示卡在 HardFault 中，分析结果和连 GDB 时相同；处理函数是 `-O0` 的 C 函数（先 push 了寄存器）时也能找到压栈帧。写已锁定的 Flash 在这颗芯片上不触发故障 |
 
+STM32F103C8（Cortex-M3 r1p1，DPIDR 0x1BA01477，DEV_ID 0x410），NRST 未接，目标串口未接：
+
+| 项目 | 结果 |
+|---|---|
+| Wi-Fi GDB | 寄存器（含 msp/psp/primask/basepri/faultmask/control）、8/16/32 位内存读写、非法地址报错；6 个 FPB 断点、RAM 里的软件断点（读内存看不到 BKPT）、4 个 DWT 观察点（watch / rwatch / awatch，1/2/4 字节），超出时报错；step / next / finish / Ctrl-C；控制连接 + 2 个监视连接、接管、断开后断点清除且目标继续运行 |
+| 烧录 | 内置 STM32F1 驱动和 FLM：GDB `load` + `compare-sections`、增量烧录（同一镜像 27 个扇区全部跳过，0.9 s）、`monitor incremental off`、最后一个扇区 0x0801FC00；管理后台烧录 hex / bin、整片擦除、校验、错误参数 |
+| 故障分析 | 非对齐（LDM / LDRD / STRD / LDR.W / STR.W / LDREX / LDRH.W / STMDB，给出访问地址）、精确 / 不精确总线错误、Thumb 位为 0、空函数指针、UDF、除零、固件里的 BKPT、压栈出错、HardFault 里再出错导致的 Lockup；打开 MemManage / BusFault / UsageFault 后按各自的异常报告；不连 GDB 时的后台监测 |
+| 其他 | RTT（2000 行无丢失、目标复位后 21 ms 内重新找到、虚拟终端）；elaphureLink（DAP_Info、SWD 序列、AP 读内存、TransferBlock、ExecuteCommands、和 GDB 互斥）；串口透传（GPIO17 / 18 短接环回，921600 7E2）；访问控制的服务开关；FLM 上传 / 强制 / 默认 / 绑定 / 删除；SWD 100 kHz~最快读 Flash 无错 |
+
 ## 许可证
 
 本项目源码采用 [GNU GPL v3.0](../LICENSE)。再分发或发布修改版本时，应保留许可证和版权声明、标明修改，并按 GPL v3.0 履行源码提供等义务；项目按“现状”提供，不附带担保。第三方组件遵循各自许可证。
