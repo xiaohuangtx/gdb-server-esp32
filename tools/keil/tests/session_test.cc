@@ -46,6 +46,8 @@ int checks = 0;
 constexpr uint32_t kFlash = 0x08000000;
 constexpr uint32_t kRam = 0x20000000;
 constexpr uint32_t kCounter = kRam + 0x100;
+// fake_gdb_server.py's test-only addresses
+constexpr uint32_t kControl = 0xDEAD2000;  // Write 2: refuse the next z
 
 void TestConfig() {
     DriverConfig c = DriverConfig::Parse("-Hgdb-1a2b3c.local -P4444 -R0 -FE1 -FP0 -FV1 -FR0");
@@ -286,9 +288,30 @@ void TestSession(int port) {
         many.insert({0, kFlash + 0x80 + i * 2, 2});
     }
     DebugSession::Breakpoint refused{};
-    CHECK(!s.SetBreakpoints(many, &refused));
+    bool removing = true;
+    CHECK(!s.SetBreakpoints(many, &refused, &removing));
     CHECK_EQ(refused.type, 0);
+    CHECK(!removing);
     CHECK(s.SetBreakpoints({}));  // All removed again
+
+    // The server refuses to remove one: it counts as still installed, and is
+    // removed the next time
+    CHECK(s.SetBreakpoints({{0, kFlash + 0x40, 2}}));
+    uint32_t code = 2;
+    CHECK(s.WriteMemory(kControl, reinterpret_cast<uint8_t*>(&code), 4));
+    refused = {};
+    CHECK(!s.SetBreakpoints({}, &refused, &removing));
+    CHECK(removing);
+    CHECK_EQ(refused.address, kFlash + 0x40);
+    CHECK(s.LastError().find("E01") != std::string::npos);
+    CHECK(!s.IsBroken());
+    CHECK(s.SetBreakpoints({}, &refused, &removing));
+    CHECK(s.Step(&stop));  // Runs, nothing left at 0x40
+    CHECK(s.Resume());
+    CHECK(WaitStop(s, &stop, 300) == DebugSession::Wait::kTimeout);
+    CHECK(s.Interrupt());
+    CHECK(WaitStop(s, &stop) == DebugSession::Wait::kStopped);
+    CHECK(stop.kind == DebugSession::StopKind::kInterrupted);
 
     // Write watchpoint on the counter
     uint32_t before = ReadWord(s, kCounter);

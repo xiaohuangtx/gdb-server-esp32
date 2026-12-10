@@ -117,6 +117,7 @@ const Entry kEnglish[] = {
     {kBadWatchpoint,
      "Cannot set the watchpoint at {0}, {1} bytes.\n"
      "Watchpoints need a size of 2^n bytes at an address aligned to it, and there are {2}."},
+    {kRemoveBreakpointFailed, "Cannot remove the breakpoint or watchpoint at {0}: {1}."},
     {kNoFlashOperation, "No flash operation selected (Options for Target > Utilities > Settings)."},
     {kProgressProgramming, "Programming"},
     {kProgressVerify, "Verify"},
@@ -159,6 +160,7 @@ const Entry kEnglish[] = {
     {kErrCannotRun, "the debugger could not start the target ({0}); it stays halted"},
     {kErrResetFailed, "reset failed"},
     {kErrNoFreeBreakpoint, "no free breakpoint unit"},
+    {kErrServerRefused, "the debugger refused it ({0})"},
     {kErrTargetRunning, "the target is running"},
     {kErrNoFlashDriver,
      "the debugger has no flash driver for this chip: upload its FLM with Settings > Upload algorithm (Utilities "
@@ -260,6 +262,7 @@ const Entry kChinese[] = {
     {kConditionalBreakpoints, "不支持条件断点（每条指令执行后检查）。\n请删除这些断点后重新开始。"},
     {kConditionalBreakpointsLine, "不支持条件断点（每条指令执行后检查）"},
     {kNoFreeBreakpoint, "无法在 {0} 设置断点：{1} 个硬件断点已全部占用。\n请减少断点数量后重新开始。"},
+    {kRemoveBreakpointFailed, "无法删除 {0} 处的断点或观察点：{1}。"},
     {kBadWatchpoint, "无法在 {0} 设置 {1} 字节的观察点。\n观察点的大小必须是 2^n 字节、地址按大小对齐，最多 {2} 个。"},
     {kNoFlashOperation, "没有选择任何 Flash 操作（Options for Target > Utilities > Settings）。"},
     {kProgressProgramming, "编程"},
@@ -300,6 +303,7 @@ const Entry kChinese[] = {
     {kErrCannotRun, "调试器无法让目标运行（{0}），目标仍停着"},
     {kErrResetFailed, "复位失败"},
     {kErrNoFreeBreakpoint, "没有空闲的断点单元"},
+    {kErrServerRefused, "调试器拒绝了（{0}）"},
     {kErrTargetRunning, "目标正在运行"},
     {kErrNoFlashDriver, "调试器没有此芯片的 Flash 驱动：请用 Settings（Utilities 或 Debug 页）里的“上传算法”上传它的 FLM"},
     {kErrNothingInFlash, "镜像中没有位于 Flash 中的内容"},

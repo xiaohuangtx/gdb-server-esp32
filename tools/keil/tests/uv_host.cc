@@ -22,7 +22,7 @@ constexpr UL32 kRam = 0x20000000;
 constexpr UL32 kCounter = kRam + 0x100;
 constexpr UL32 kDrop = 0xDEAD0000;
 // fake_gdb_server.py's test-only addresses
-constexpr UL32 kControl = 0xDEAD2000;  // Write 1: ignore the next Ctrl-C
+constexpr UL32 kControl = 0xDEAD2000;  // Write 1: ignore the next Ctrl-C, 2: refuse the next z
 constexpr UL32 kSteps = 0xDEAD3000;    // Instructions run
 constexpr UL32 kHandler = kFlash + 0xC0;  // Where an UDF (0xDExx) faults to
 constexpr unsigned long long kCyclesPerStep = 57266;
@@ -975,6 +975,25 @@ void TestRunControl(const std::string& target) {
     U32 ran = ReadWord(kSteps) - steps;
     CHECK(ran > 160000);
     CHECK_EQ(Cycles() - cycles, ran * kCyclesPerStep);
+
+    // The debugger refuses to remove a breakpoint: said so, and removed the
+    // next time
+    bp1 = MakeBreakpoint(AG_ABREAK, kFlash + 0x40, 1);
+    bp_head = &bp1;
+    Link(&bp1);
+    CHECK(Go(AG_GOFORBRK));
+    CHECK_EQ(cur_pc, kFlash + 0x40);
+    bp_head = nullptr;
+    WriteWord(kControl, 2);
+    message_box.clear();
+    CHECK(Go(AG_GOFORBRK));
+    CHECK(message_box.find("Cannot remove the breakpoint or watchpoint at 0x08000040: the debugger refused it (E01)") !=
+          std::string::npos);
+    CHECK(Go(AG_GOFORBRK, 0, 0, [] {
+        PumpFor(300);
+        dll_AG_GoStep(AG_STOPRUN, 0, nullptr);
+    }));
+    CHECK_EQ(ioc.hitbp.nAcc, HIT_ESC);  // Ran until stopped: nothing left at 0x40
 
     bp_head = nullptr;  // Its breakpoints are gone with it
     dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);

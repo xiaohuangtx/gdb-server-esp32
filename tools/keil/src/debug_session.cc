@@ -539,8 +539,9 @@ bool DebugSession::Reset(bool halt) {
     return ok;
 }
 
-bool DebugSession::SetBreakpoints(const std::set<Breakpoint>& wanted, Breakpoint* failed) {
+bool DebugSession::SetBreakpoints(const std::set<Breakpoint>& wanted, Breakpoint* failed, bool* removing) {
     std::lock_guard<std::mutex> lock(control_mutex_);
+    if (removing) *removing = false;
     if (running_) {
         return false;
     }
@@ -549,6 +550,13 @@ bool DebugSession::SetBreakpoints(const std::set<Breakpoint>& wanted, Breakpoint
         if (wanted.count(*it) == 0) {
             if (!ControlCommand("z" + std::to_string(it->type) + "," + Hex32(it->address) + "," + Hex32(it->length),
                                 &reply)) {
+                return false;
+            }
+            if (reply != "OK") {
+                // Still installed as far as we know: tried again next time
+                if (failed) *failed = *it;
+                if (removing) *removing = true;
+                last_error_ = i18n::Format(i18n::kErrServerRefused, {reply});
                 return false;
             }
             it = installed_.erase(it);

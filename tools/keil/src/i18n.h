@@ -94,6 +94,7 @@ enum Text {
     kConditionalBreakpointsLine,
     kNoFreeBreakpoint,   // {0} address, {1} count
     kBadWatchpoint,      // {0} address, {1} size, {2} count
+    kRemoveBreakpointFailed,  // {0} address, {1} error
     kNoFlashOperation,
     kProgressProgramming,
     kProgressVerify,
@@ -130,6 +131,7 @@ enum Text {
     kErrCannotRun,  // {0} the server's reply
     kErrResetFailed,
     kErrNoFreeBreakpoint,
+    kErrServerRefused,  // {0} the server's reply
     kErrTargetRunning,
     kErrNoFlashDriver,
     kErrNothingInFlash,

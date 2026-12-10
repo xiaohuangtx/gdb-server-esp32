@@ -401,13 +401,15 @@ bool InstallBreakpoints(uint32_t skip) {
         return false;
     }
     DebugSession::Breakpoint failed{};
-    if (!session->SetBreakpoints(wanted, &failed)) {
+    bool removing = false;
+    if (!session->SetBreakpoints(wanted, &failed, &removing)) {
         if (session->IsBroken()) {
             return false;
         }
         const auto& core = session->GetCoreInfo();
         std::string text =
-            failed.type == 0
+            removing ? i18n::Format(i18n::kRemoveBreakpointFailed, {Hex(failed.address), session->LastError()})
+            : failed.type == 0
                 ? i18n::Format(i18n::kNoFreeBreakpoint, {Hex(failed.address), std::to_string(core.breakpoints)})
                 : i18n::Format(i18n::kBadWatchpoint, {Hex(failed.address), std::to_string(failed.length),
                                                       std::to_string(core.watchpoints)});

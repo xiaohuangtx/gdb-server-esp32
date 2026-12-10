@@ -148,8 +148,9 @@ public:
     bool Monitor(const std::string& command, std::string* output);
 
     // Makes the installed breakpoints exactly these (target halted).
-    // *failed: the one the server refused.
-    bool SetBreakpoints(const std::set<Breakpoint>& wanted, Breakpoint* failed = nullptr);
+    // *failed: the one the server refused; *removing: when removing it
+    // (LastError says why), else when setting it.
+    bool SetBreakpoints(const std::set<Breakpoint>& wanted, Breakpoint* failed = nullptr, bool* removing = nullptr);
 
     // Flash (target halted)
     const std::vector<FlashRegion>& GetFlashRegions() const { return flash_regions_; }

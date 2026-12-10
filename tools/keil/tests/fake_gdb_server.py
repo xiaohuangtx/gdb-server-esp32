@@ -33,7 +33,7 @@ PACKET_SIZE = 0x1000
 DROP = 0xDEAD0000  # Reading it drops every connection (as a debugger losing Wi-Fi)
 SLOW = 0xDEAD1000  # Reading it answers after SLOW_DELAY (as a reply held up on Wi-Fi)
 SLOW_DELAY = 0.6
-CONTROL = 0xDEAD2000  # Write: 1 ignore the next Ctrl-C (halt failed)
+CONTROL = 0xDEAD2000  # Write: 1 ignore the next Ctrl-C (halt failed), 2 refuse the next z
 STEPS = 0xDEAD3000  # Read: instructions run since the server started
 HANDLER = FLASH + 0xC0  # Where a fault goes
 DEMCR = 0xE000EDFC
@@ -355,6 +355,9 @@ class Connection:
                         return "E0E"
                     t.breakpoints.add(addr)
                 else:
+                    if self.server.refuse_remove:
+                        self.server.refuse_remove = False
+                        return "E01"
                     t.breakpoints.discard(addr)
                 return "OK"
             key = (kind, addr, length)
@@ -413,6 +416,8 @@ class Connection:
     def test_control(self, code):
         if code == 1:
             self.server.ignore_interrupt = True
+        elif code == 2:
+            self.server.refuse_remove = True
 
     def monitor(self, cmd):
         t = self.target
@@ -477,6 +482,7 @@ class FakeGdbServer:
         self.no_target = False
         self.fail_continue = False
         self.ignore_interrupt = False
+        self.refuse_remove = False
         self.connections = []
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
