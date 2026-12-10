@@ -5,6 +5,7 @@
 //   uv_host.exe <GdbEsp32.dll> <port>
 
 #include <windows.h>
+#include <commdlg.h>
 
 #include "AGDI.H"
 #include "BOM.H"
@@ -632,6 +633,116 @@ void TestScan() {
     CHECK(strstr(value, "-P4444") != nullptr);
 }
 
+// Upload algorithm: the file dialog opens in the device's pack with the
+// project's default algorithm chosen; the debugger (tests/fake_admin.py)
+// asks for its password, a wrong one is asked again
+std::wstring upload_spec;
+std::wstring upload_folder;
+std::wstring upload_second_prompt;
+std::wstring upload_info;
+
+HWND FindPasswordDialog() {
+    HWND window = FindWindowA(nullptr, "ESP32 GDB Server");
+    return window != nullptr && GetDlgItem(window, 1040) != nullptr ? window : nullptr;  // IDC_PASSWORD
+}
+
+template <typename F>
+bool WaitFor(F found, int ms) {
+    for (int i = 0; i < ms / 50; i++) {
+        if (found()) {
+            return true;
+        }
+        Sleep(50);
+    }
+    return false;
+}
+
+DWORD WINAPI UploadUser(LPVOID) {
+    HWND dialog = nullptr;
+    if (!WaitFor([&] { return (dialog = FindWindowA(nullptr, "ESP32 GDB Server (Wi-Fi)")) != nullptr; }, 5000)) {
+        return 2;
+    }
+    Sleep(200);
+    PostMessageA(dialog, WM_COMMAND, MAKEWPARAM(1014, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(dialog, 1014)));
+
+    HWND files = nullptr;
+    if (!WaitFor([&] { return (files = FindWindowW(nullptr, L"Flash algorithm to store in the debugger")) != nullptr; },
+                 10000)) {
+        return 3;
+    }
+    Sleep(500);
+    wchar_t text[MAX_PATH] = {};
+    SendMessageW(files, CDM_GETSPEC, MAX_PATH, reinterpret_cast<LPARAM>(text));
+    upload_spec = text;
+    SendMessageW(files, CDM_GETFOLDERPATH, MAX_PATH, reinterpret_cast<LPARAM>(text));
+    upload_folder = text;
+    PostMessageW(files, WM_COMMAND, IDOK, 0);
+
+    for (const char* password : {"guess", "s3cret"}) {
+        HWND ask = nullptr;
+        if (!WaitFor([&] { return (ask = FindPasswordDialog()) != nullptr; }, 10000)) {
+            return 4;
+        }
+        Sleep(200);
+        wchar_t prompt[256] = {};
+        GetDlgItemTextW(ask, 1041, prompt, 256);  // IDC_PASSWORD_PROMPT
+        if (strcmp(password, "s3cret") == 0) {
+            upload_second_prompt = prompt;
+        }
+        SetDlgItemTextA(ask, 1040, password);
+        PostMessageA(ask, WM_COMMAND, IDOK, 0);
+        WaitFor([&] { return !IsWindow(ask); }, 5000);
+    }
+
+    bool done = WaitFor(
+        [&] {
+            wchar_t info[4096] = {};
+            GetDlgItemTextW(dialog, 1004, info, 4096);  // IDC_INFO
+            upload_info = info;
+            return upload_info.find(L"Bound to the connected chip") != std::wstring::npos ||
+                   upload_info.find(L"Not stored") != std::wstring::npos;
+        },
+        20000);
+    SendMessageA(dialog, WM_COMMAND, IDOK, 0);
+    return done ? 1 : 5;
+}
+
+void TestUploadAlgorithm(const char* project, const char* http_port) {
+    printf("upload algorithm\n");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\GdbEsp32");  // English
+    SetEnvironmentVariableA("GDBESP32_HTTP_PORT", http_port);
+    char value[1024] = "-H127.0.0.1 -P3333";
+    char project_name[MAX_PATH] = {};
+    strncpy(project_name, project, sizeof(project_name) - 1);
+    QDLL q;
+    memset(&q, 0, sizeof(q));
+    q.value = value;
+    q.ValSize = sizeof(value);
+    q.prjname = project_name;
+    HANDLE user = CreateThread(nullptr, 0, UploadUser, nullptr, 0, nullptr);
+    CHECK_EQ(dll_DllUv3Cap(1, &q), 1);
+    DWORD result = 0;
+    WaitForSingleObject(user, 60000);
+    GetExitCodeThread(user, &result);
+    CloseHandle(user);
+    CHECK_EQ(result, 1);
+    printf("  file %ls in %ls\n", upload_spec.c_str(), upload_folder.c_str());
+    printf("  second prompt: %ls\n", upload_second_prompt.c_str());
+    printf("  %ls\n", upload_info.c_str());
+    CHECK(upload_spec == L"test.FLM");
+    // The project's pack version, not the newer one beside it
+    const std::wstring pack = L"\\TestChip_DFP\\1.2.0\\Flash";
+    CHECK(upload_folder.size() > pack.size() &&
+          upload_folder.compare(upload_folder.size() - pack.size(), pack.size(), pack) == 0);
+    CHECK(upload_second_prompt.find(L"Wrong password") == 0);
+    CHECK(upload_info.find(L"Test 128KB Flash: flash 128 KB at 0x08000000, sectors 16 KB x 4, 64 KB") !=
+          std::wstring::npos);
+    CHECK(upload_info.find(L"RAM 0x20000000, 4 KB (RAM for Algorithm of the project)") != std::wstring::npos);
+    CHECK(upload_info.find(L"Stored in the debugger as #0 Test 128KB Flash.") != std::wstring::npos);
+    CHECK(upload_info.find(L"Bound to the connected chip") != std::wstring::npos);
+    SetEnvironmentVariableA("GDBESP32_HTTP_PORT", nullptr);
+}
+
 void TestNoAddress() {
     printf("no address\n");
     Connect("-P3333", false);
@@ -735,6 +846,9 @@ int main(int argc, char** argv) {
     TestNoAddress();
     TestSettingsDialog();
     TestScan();
+    if (argc > 4) {
+        TestUploadAlgorithm(argv[3], argv[4]);
+    }
     TestLanguage(port);
     TestLostConnection(port);
 

@@ -33,12 +33,13 @@ const Entry kEnglish[] = {
     {kVerify, "Verify"},
     {kResetRun, "Reset and run"},
     {kFlashNote,
-     "The debugger programs the flash with the flash algorithm (FLM) uploaded on its admin page. "
-     "Sectors that already hold the data are skipped. "
-     "The Programming Algorithm list of the Flash Download page is not used."},
+     "The debugger programs the flash with a flash algorithm (FLM) stored in it: store the device's "
+     "once with Upload algorithm (or on the debugger's admin page). Sectors that already hold the data "
+     "are skipped. The Programming Algorithm list of the Flash Download page is not used."},
     {kLanguageLabel, "Language:"},
     {kOk, "OK"},
     {kCancel, "Cancel"},
+    {kUploadAlgorithm, "Upload algorithm..."},
 
     {kTestHint, "Test: shows the debugger's state and the target it is connected to, without halting the target."},
     {kEnterAddress, "Enter the address of the debugger."},
@@ -59,6 +60,50 @@ const Entry kEnglish[] = {
     {kFoundMany, "Found {0} debuggers (choose one in the Address list):"},
     {kBadAddress, "The address must not contain spaces or quotes."},
     {kBadPort, "The port must be between 1 and 65535."},
+
+    {kChooseAlgorithm, "Flash algorithm to store in the debugger"},
+    {kAlgorithmFiles, "Flash algorithms (*.FLM)"},
+    {kAllFiles, "All files"},
+    {kCannotReadFile, "Cannot read {0}."},
+    {kNotAnAlgorithm, "{0} is not a usable flash algorithm: {1}."},
+    {kAlgorithmSummary, "{0}\n{1}: flash {3} at {2}, sectors {4}, page {5} B"},
+    {kAlgorithmRam, "RAM {0}, {1} ({2})"},
+    {kRamFromProject, "RAM for Algorithm of the project"},
+    {kRamFromDevice, "the device's IRAM"},
+    {kRamDefault, "a guess, the project gives no RAM: check it on the admin page"},
+    {kRamTooSmall, "The RAM for the algorithm is too small: it needs {0} bytes. Set it on the admin page."},
+    {kStoringAlgorithm, "Storing the algorithm in the debugger at {0} ..."},
+    {kPasswordPrompt, "The debugger has an admin password. Enter it to store the algorithm:"},
+    {kPasswordWrong, "Wrong password. Enter the debugger's admin password:"},
+    {kUploadCancelled, "Cancelled, nothing was stored."},
+    {kUploadFailed, "Not stored: {0}"},
+    {kNoFlmPartition,
+     "the debugger has no flm partition: flash its complete firmware (with the new partition table) over the "
+     "serial port once"},
+    {kFlmRecordTooLarge, "the algorithm is too large ({0} bytes, the debugger takes up to {1})"},
+    {kUploadNoChip,
+     "the debugger is not connected to a chip, which the algorithm is bound to: connect the target and try "
+     "again"},
+    {kReplaceBuiltinDriver,
+     "The debugger programs this chip with its built-in driver {0}. Bound to the chip, the algorithm replaces "
+     "it.\n\nStore and bind it anyway?"},
+    {kFlmSlotsFull, "all {0} places for algorithms are taken: remove one on the admin page"},
+    {kAlgorithmUploaded, "Stored in the debugger as #{0} {1}."},
+    {kAlgorithmAlreadyStored, "The debugger already holds this algorithm as #{0} {1}; it was not stored again."},
+    {kAlgorithmBound, "Bound to the connected chip: Load programs it with this algorithm from now on."},
+    {kChipMovedFrom, "The chip was bound to {0} before."},
+    {kUploadedNotBound, "Stored as #{0} {1}, but not bound to the chip: {2}"},
+    {kOtherAlgorithmActive,
+     "Note: the chip uses #{0} now (an algorithm forced for every chip on the admin page?)."},
+    {kReconnectForLayout, "A debug session that is running gets the new flash layout when it starts again."},
+
+    {kFlmNotElf, "not an ELF file"},
+    {kFlmNotArm, "not a 32-bit Arm ELF file"},
+    {kFlmDamaged, "the file is incomplete or damaged"},
+    {kFlmNotAlgorithm, "not a CMSIS flash algorithm (no {0})"},
+    {kFlmMissingFunction, "the function {0} is missing"},
+    {kFlmTooLarge, "the algorithm's code is too large"},
+    {kFlmBadFlashDevice, "its FlashDevice gives no size or no sectors"},
 
     {kConnectionLost, "The connection to the debugger was lost:\n{0}"},
     {kConditionalBreakpoints,
@@ -93,7 +138,8 @@ const Entry kEnglish[] = {
     {kUnknownCore, "unknown core"},
     {kCoreWithFpu, "{0} with FPU"},
     {kMemoryNotReadable, " (memory not readable while running)"},
-    {kNoFlashDriverWarning, "Warning: the debugger has no flash driver for this chip; upload its FLM on the admin page"},
+    {kNoFlashDriverWarning,
+     "Warning: the debugger has no flash driver for this chip; upload its FLM with Settings > Upload algorithm"},
 
     {kErrNoAnswer, "no answer from the GDB server at {0}"},
     {kErrNoTarget, "the debugger cannot reach the target (check the wiring and the target's power)"},
@@ -104,7 +150,9 @@ const Entry kEnglish[] = {
     {kErrResetFailed, "reset failed"},
     {kErrNoFreeBreakpoint, "no free breakpoint unit"},
     {kErrTargetRunning, "the target is running"},
-    {kErrNoFlashDriver, "the debugger has no flash driver for this chip: upload its FLM on the debugger's admin page"},
+    {kErrNoFlashDriver,
+     "the debugger has no flash driver for this chip: upload its FLM with Settings > Upload algorithm (Utilities "
+     "or Debug page)"},
     {kErrNothingInFlash, "nothing in the image lies in the flash"},
     {kErrEraseFailed, "erasing {0} failed"},
     {kErrProgramFailed, "programming {0} failed"},
@@ -112,6 +160,9 @@ const Entry kEnglish[] = {
     {kErrReadBackFailed, "reading {0} back failed"},
     {kErrCannotResolve, "cannot resolve {0}"},
     {kErrCannotConnect, "cannot connect to {0}"},
+    {kErrNoHttpAnswer, "no answer from the web server at {0}"},
+    {kErrHttpStatus, "the debugger answered HTTP {0}"},
+    {kErrBadHttpAnswer, "the debugger's answer cannot be read"},
 };
 
 const Entry kChinese[] = {
@@ -128,11 +179,13 @@ const Entry kChinese[] = {
     {kVerify, "校验"},
     {kResetRun, "复位并运行"},
     {kFlashNote,
-     "调试器用其管理页面上传的 Flash 算法（FLM）烧写 Flash，内容已相同的扇区会跳过。"
+     "调试器用存在它里面的 Flash 算法（FLM）烧写 Flash：用“上传算法”把器件的算法存进去一次即可"
+     "（也可以在调试器的管理页面上传）。内容已相同的扇区会跳过。"
      "Flash Download 页面的 Programming Algorithm 列表不会被使用。"},
     {kLanguageLabel, "语言:"},
     {kOk, "确定"},
     {kCancel, "取消"},
+    {kUploadAlgorithm, "上传算法..."},
 
     {kTestHint, "测试：显示调试器的状态和它所连接的目标，不会停住目标。"},
     {kEnterAddress, "请输入调试器的地址。"},
@@ -150,6 +203,44 @@ const Entry kChinese[] = {
     {kFoundMany, "找到 {0} 个调试器（在地址列表中选择）："},
     {kBadAddress, "地址中不能有空格或引号。"},
     {kBadPort, "端口必须在 1 到 65535 之间。"},
+
+    {kChooseAlgorithm, "选择要存进调试器的 Flash 算法"},
+    {kAlgorithmFiles, "Flash 算法 (*.FLM)"},
+    {kAllFiles, "所有文件"},
+    {kCannotReadFile, "无法读取 {0}。"},
+    {kNotAnAlgorithm, "{0} 不是可用的 Flash 算法：{1}。"},
+    {kAlgorithmSummary, "{0}\n{1}：Flash {2} 起 {3}，扇区 {4}，页 {5} B"},
+    {kAlgorithmRam, "RAM {0} 起 {1}（{2}）"},
+    {kRamFromProject, "工程的 RAM for Algorithm"},
+    {kRamFromDevice, "器件的 IRAM"},
+    {kRamDefault, "猜的，工程里没有 RAM 信息：请在管理页面核对"},
+    {kRamTooSmall, "给算法的 RAM 不够：至少需要 {0} 字节。请在管理页面上传并设置 RAM。"},
+    {kStoringAlgorithm, "正在把算法存进调试器 {0} ..."},
+    {kPasswordPrompt, "调试器设置了管理密码，请输入密码以存入算法："},
+    {kPasswordWrong, "密码不对，请重新输入调试器的管理密码："},
+    {kUploadCancelled, "已取消，没有存入任何算法。"},
+    {kUploadFailed, "没有存入：{0}"},
+    {kNoFlmPartition, "调试器没有 flm 分区：需要用串口烧录一次完整固件（含新的分区表）"},
+    {kFlmRecordTooLarge, "算法太大（{0} 字节，调试器最多 {1} 字节）"},
+    {kUploadNoChip, "调试器没有连接到芯片，算法要绑定到芯片上：请接好目标后再试"},
+    {kReplaceBuiltinDriver,
+     "调试器正在用内置驱动 {0} 烧写这颗芯片。算法绑定到芯片后会代替它。\n\n仍然存入并绑定吗？"},
+    {kFlmSlotsFull, "调试器的 {0} 个算法位置都已占用：请先在管理页面删掉不用的"},
+    {kAlgorithmUploaded, "已存进调试器：#{0} {1}。"},
+    {kAlgorithmAlreadyStored, "调试器里已有这个算法：#{0} {1}，没有重复存入。"},
+    {kAlgorithmBound, "已绑定当前连接的芯片：以后 Load 都用这个算法烧写。"},
+    {kChipMovedFrom, "这颗芯片原来绑定在 {0}。"},
+    {kUploadedNotBound, "已存为 #{0} {1}，但没有绑定到芯片：{2}"},
+    {kOtherAlgorithmActive, "注意：芯片现在用的是 #{0}（可能在管理页面强制所有芯片使用某个算法）。"},
+    {kReconnectForLayout, "正在运行的调试会话要重新开始后才会用新的 Flash 布局。"},
+
+    {kFlmNotElf, "不是 ELF 文件"},
+    {kFlmNotArm, "不是 32 位 Arm 的 ELF 文件"},
+    {kFlmDamaged, "文件不完整或已损坏"},
+    {kFlmNotAlgorithm, "不是 CMSIS Flash 算法（没有 {0}）"},
+    {kFlmMissingFunction, "缺少函数 {0}"},
+    {kFlmTooLarge, "算法代码过大"},
+    {kFlmBadFlashDevice, "FlashDevice 中没有大小或扇区表"},
 
     {kConnectionLost, "与调试器的连接已断开：\n{0}"},
     {kConditionalBreakpoints, "不支持条件断点（每条指令执行后检查）。\n请删除这些断点后重新开始。"},
@@ -178,7 +269,7 @@ const Entry kChinese[] = {
     {kUnknownCore, "未知内核"},
     {kCoreWithFpu, "{0}（带 FPU）"},
     {kMemoryNotReadable, "（运行时无法读取内存）"},
-    {kNoFlashDriverWarning, "警告：调试器没有此芯片的 Flash 驱动，请在管理页面上传它的 FLM"},
+    {kNoFlashDriverWarning, "警告：调试器没有此芯片的 Flash 驱动，请用 Settings 里的“上传算法”上传它的 FLM"},
 
     {kErrNoAnswer, "{0} 上的 GDB server 没有应答"},
     {kErrNoTarget, "调试器连接不到目标（请检查接线和目标供电）"},
@@ -189,7 +280,7 @@ const Entry kChinese[] = {
     {kErrResetFailed, "复位失败"},
     {kErrNoFreeBreakpoint, "没有空闲的断点单元"},
     {kErrTargetRunning, "目标正在运行"},
-    {kErrNoFlashDriver, "调试器没有此芯片的 Flash 驱动：请在调试器的管理页面上传它的 FLM"},
+    {kErrNoFlashDriver, "调试器没有此芯片的 Flash 驱动：请用 Settings（Utilities 或 Debug 页）里的“上传算法”上传它的 FLM"},
     {kErrNothingInFlash, "镜像中没有位于 Flash 中的内容"},
     {kErrEraseFailed, "擦除 {0} 失败"},
     {kErrProgramFailed, "编程 {0} 失败"},
@@ -197,6 +288,9 @@ const Entry kChinese[] = {
     {kErrReadBackFailed, "回读 {0} 失败"},
     {kErrCannotResolve, "无法解析 {0}"},
     {kErrCannotConnect, "无法连接到 {0}"},
+    {kErrNoHttpAnswer, "{0} 上的 Web 服务器没有应答"},
+    {kErrHttpStatus, "调试器返回 HTTP {0}"},
+    {kErrBadHttpAnswer, "无法解析调试器的应答"},
 };
 
 struct Language {

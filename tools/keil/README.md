@@ -13,7 +13,8 @@ Keil MDK 的调试驱动（AGDI DLL），直接连接调试器的 GDB server（T
 | 数据断点 | Access Breakpoint（读、写、读写），大小需为 2ⁿ 且地址对齐 |
 | 运行中看内存 | Memory、Watch 窗口运行时每 500 ms 刷新（走单独的 watch 连接，不打断目标） |
 | 寄存器窗口 | Core、Banked、System、Internal（含周期数和时间），有 FPU 时含 FPU |
-| Flash 下载（LOAD） | 用调试器管理页上传的 FLM 编程，已有相同内容的扇区自动跳过；可选校验、全片擦除、下载后复位运行 |
+| Flash 下载（LOAD） | 用存在调试器里的 FLM 编程，已有相同内容的扇区自动跳过；可选校验、全片擦除、下载后复位运行 |
+| 上传算法 | Settings 里一键把器件的 FLM 存进调试器并绑定当前芯片，默认选中工程里器件的算法 |
 
 不支持：
 
@@ -48,13 +49,14 @@ Keil MDK 的调试驱动（AGDI DLL），直接连接调试器的 GDB server（T
    - 点 **Scan** 扫描局域网内的调试器（mDNS，约 2 秒），在 **Address** 下拉列表里选一个，端口会一起填好；
      还没设置地址时，打开对话框就会自动扫描。也可以直接填 `gdb-xxxxxx.local` 或 IP，**Port** 一般是 3333；
    - **Test** 会显示调试器和目标的状态，不会让目标停下；
+   - **Upload algorithm...**（上传算法）：把 Flash 算法存进调试器，见下面的[上传 Flash 算法](#上传-flash-算法)；
    - **Reset and halt the target when the debug session starts**：开始调试时是否先复位。
    - 左下角 **Language** 切换语言（默认 English，可选中文），对设置对话框和驱动的提示（弹窗、
      Build Output、进度条）都生效。语言是每个用户自己的偏好，保存在注册表 `HKCU\Software\GdbEsp32`，
      不写进工程。µVision 的弹窗和输出窗口只能显示系统代码页（ANSI）里的字符，所以中文提示需要
      Windows 的"非 Unicode 程序的语言"是中文；否则提示仍用英文（设置对话框不受影响）。
 2. **Options for Target → Utilities**：勾选 **Use Debug Driver**，点 **Settings** 设置下载选项（擦除、编程、校验、复位运行）。
-   Flash Download 页的 Programming Algorithm 列表不起作用：编程用的是调试器管理页上传的 FLM。
+   Flash Download 页的 Programming Algorithm 列表不起作用：编程用的是存在调试器里的 FLM。
 3. 之后照常用 **Load**（F8）下载、**Start Debug Session**（Ctrl+F5）调试。
 
 扫描不到时：电脑和调试器要在同一个网段（mDNS 组播不跨路由器），否则直接填 IP。
@@ -62,6 +64,27 @@ Keil MDK 的调试驱动（AGDI DLL），直接连接调试器的 GDB server（T
 
 连接时 Command 窗口会显示内核型号、硬件断点和数据断点的数量。
 没上传 FLM 时也会提示，此时 Flash 下载会失败，但调试不受影响。
+
+### 上传 Flash 算法
+
+调试器用存在它里面的 FLM 烧写 Flash。每种芯片上传一次即可，之后每次下载都不用再管算法：
+
+1. 接好目标芯片，在 Settings 里填好调试器地址，点 **Upload algorithm...**。
+2. 文件选择框打开在当前器件所在的 pack 目录。如果能从工程里找到器件默认的算法，就会预先选中它，直接点"打开"即可。
+   也可以选别的 `.FLM`。
+3. 驱动在本地解析 FLM，然后调用调试器的 `POST /api/flm?bind=1`（和管理页上传是同一个接口）把算法存进调试器，并绑定到当前连接的芯片。
+   调试器里已经有完全相同的算法时不会重复存，只会重新绑定。
+4. 调试器设了管理密码时会弹窗要密码。密码只在这次 µVision 运行期间记在内存里，不写进工程或注册表。
+
+细节：
+
+- 驱动从工程文件（`.uvprojx`）里读器件的 `PackID` 和 `FlashDriverDll`。pack 目录按 `TOOLS.INI` 的 `RTEPATH`、`CMSIS_PACK_ROOT`、
+  `%LOCALAPPDATA%\Arm\Packs`、`<Keil>\ARM\PACK` 的顺序找。工程用的 pack 版本不在时，用已装的最新版本。
+  读的是已保存的工程文件，刚在 Options 里改过器件的话，要先保存工程。
+- 算法用的 RAM 依次取：工程的 RAM for Algorithm（`-FD`、`-FC`），器件的 IRAM（只取够用的大小），都没有时才用 `0x20000000`。
+  后一种情况会在结果里注明，请到管理页核对。
+- 芯片正在用调试器的内置驱动时，会先问一句再绑定，因为绑定后 FLM 会代替内置驱动。
+- 已经在运行的调试会话要重新开始，才会用新的 Flash 布局。
 
 调试期间，其他 GDB 客户端只能以只读的 watch 方式连接（例如 skill 的内存读取和 `monitor info`），不会抢走 Keil 的会话。
 调试器断开（Wi-Fi 掉线、重启）时，驱动会弹出提示并结束调试会话。
@@ -87,6 +110,9 @@ python3 tests/run_tests.py
 
 - `tests/fake_gdb_server.py`：模拟调试器的 GDB server 和一个 Cortex-M4F 目标（运行、断点、数据断点、Flash、qCRC、断线）。
 - `tests/fake_mdns.py`：模拟几台以不同方式应答 mDNS 的调试器。
+- `tests/fake_admin.py`：模拟调试器管理接口里和算法有关的部分（`/api/flm`、`/api/status`、绑定、管理密码）。
+- `tests/upload_test.cc`：本机编译，测试上传算法。FLM 解析和组装的结果与 `tools/skill/scripts/flm.py` 逐字节比较，
+  另外覆盖工程文件解析、JSON，以及对 `fake_admin.py` 的上传（密码、去重、拒绝、绑定失败等）。
 - `tests/session_test.cc`：本机编译，测试协议层（`DebugSession`、`GdbClient`、mDNS 扫描和解析、设置字符串）。
 - `tests/uv_host.cc`：模拟 µVision 加载 `GdbEsp32.dll` 并按 µVision 的方式调用它，覆盖调试会话、Flash 下载、断线处理和设置对话框（含扫描）。
   需要 Wine（找不到时跳过）；可用环境变量 `WINE` 指定 wine 程序。
@@ -103,6 +129,10 @@ zip 在该次运行的 Artifacts 里。打版本 tag 时，`build.yml` 会把 `G
 | `src/agdi.cc` | µVision 调用的 AG_xxx 接口：连接、内存、寄存器、断点、运行控制、Flash 下载 |
 | `src/register_view.cc` | 寄存器窗口的布局和显示 |
 | `src/setup_dialog.cc`、`src/driver.rc` | Settings 对话框 |
+| `src/upload_algorithm.cc` | "上传算法"按钮：找 pack 和默认算法、文件选择框、密码框 |
+| `src/flm.cc` | 解析 `.FLM`，组装调试器保存的记录（从 `tools/skill/scripts/flm.py` 移植） |
+| `src/flm_upload.cc`、`src/http_client.cc`、`src/json.cc` | 调用调试器的管理接口上传、绑定算法 |
+| `src/keil_project.cc` | 从工程文件读器件、pack 和默认算法 |
 | `src/i18n.cc`、`src/i18n_win.cc` | 多语言词库（加语言见 `i18n.cc` 开头的说明）；保存的语言选择和代码页转换 |
 | `src/debug_session.cc` | 与 GDB server 的调试会话（控制连接 + watch 连接） |
 | `src/gdb_client.cc`、`src/tcp_socket.cc` | GDB 远程协议和 TCP |

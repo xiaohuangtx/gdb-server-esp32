@@ -30,6 +30,7 @@ enum Text {
     kLanguageLabel,
     kOk,
     kCancel,
+    kUploadAlgorithm,
 
     // Messages; {0}, {1}: arguments of Format
     kTestHint,
@@ -46,6 +47,45 @@ enum Text {
     kFoundMany,  // {0} count
     kBadAddress,
     kBadPort,
+
+    // Upload algorithm (settings dialog)
+    kChooseAlgorithm,
+    kAlgorithmFiles,
+    kAllFiles,
+    kCannotReadFile,        // {0} file
+    kNotAnAlgorithm,        // {0} file, {1} why
+    kAlgorithmSummary,      // {0} file, {1} description, {2} flash start, {3} size, {4} sectors, {5} page
+    kAlgorithmRam,          // {0} start, {1} size, {2} where it comes from
+    kRamFromProject,
+    kRamFromDevice,
+    kRamDefault,
+    kRamTooSmall,           // {0} bytes needed
+    kStoringAlgorithm,      // {0} host
+    kPasswordPrompt,
+    kPasswordWrong,
+    kUploadCancelled,
+    kUploadFailed,          // {0} error
+    kNoFlmPartition,
+    kFlmRecordTooLarge,     // {0} bytes, {1} limit
+    kUploadNoChip,
+    kReplaceBuiltinDriver,  // {0} driver
+    kFlmSlotsFull,          // {0} count
+    kAlgorithmUploaded,     // {0} id, {1} name
+    kAlgorithmAlreadyStored,  // {0} id, {1} name
+    kAlgorithmBound,
+    kChipMovedFrom,          // {0} names
+    kUploadedNotBound,       // {0} id, {1} name, {2} error
+    kOtherAlgorithmActive,   // {0} id
+    kReconnectForLayout,
+
+    // .FLM problems
+    kFlmNotElf,
+    kFlmNotArm,
+    kFlmDamaged,
+    kFlmNotAlgorithm,     // {0} what is missing
+    kFlmMissingFunction,  // {0} function
+    kFlmTooLarge,
+    kFlmBadFlashDevice,
 
     // Driver messages (message boxes, Build Output, progress bar)
     kConnectionLost,  // {0} error
@@ -93,6 +133,9 @@ enum Text {
     kErrReadBackFailed,  // {0} address
     kErrCannotResolve,   // {0} host
     kErrCannotConnect,   // {0} host:port
+    kErrNoHttpAnswer,    // {0} host:port
+    kErrHttpStatus,      // {0} status
+    kErrBadHttpAnswer,
 
     kTextCount
 };

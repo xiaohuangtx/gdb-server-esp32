@@ -16,6 +16,8 @@ constexpr int kScanMs = 2000;
 // The dialog shows the language chosen in it (saved for the user, see i18n),
 // whatever µVision's code page
 struct DialogState {
+    HINSTANCE instance;
+    ProjectContext project;
     DriverConfig* config;
     std::vector<mdns::Device> devices;  // Found by the last scan, as listed
     std::thread scan;
@@ -91,6 +93,7 @@ void ApplyLanguage(HWND dialog, DialogState* state) {
         {IDC_VERIFY, i18n::kVerify},
         {IDC_RESET_RUN, i18n::kResetRun},
         {IDC_FLASH_NOTE, i18n::kFlashNote},
+        {IDC_UPLOAD_FLM, i18n::kUploadAlgorithm},
         {IDC_LANGUAGE_LABEL, i18n::kLanguageLabel},
         {IDOK, i18n::kOk},
         {IDCANCEL, i18n::kCancel},
@@ -358,6 +361,18 @@ INT_PTR CALLBACK DialogProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
                     SetInfo(dialog, result);
                     return TRUE;
                 }
+                case IDC_UPLOAD_FLM: {
+                    std::string result = UploadAlgorithm(
+                        state->instance, dialog, state->language, GetText(dialog, IDC_HOST), state->project,
+                        [dialog](const std::string& text) {
+                            SetInfo(dialog, text);
+                            UpdateWindow(GetDlgItem(dialog, IDC_INFO));
+                        });
+                    if (!result.empty()) {
+                        SetInfo(dialog, result);
+                    }
+                    return TRUE;
+                }
                 case IDOK:
                     if (Save(dialog, state, state->config)) {
                         EndDialog(dialog, IDOK);
@@ -375,9 +390,11 @@ INT_PTR CALLBACK DialogProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
 
 } // namespace
 
-bool ShowSetupDialog(HINSTANCE instance, HWND parent, DriverConfig* config) {
+bool ShowSetupDialog(HINSTANCE instance, HWND parent, DriverConfig* config, const ProjectContext& project) {
     DriverConfig edited = *config;
     DialogState state;
+    state.instance = instance;
+    state.project = project;
     state.config = &edited;
     // Unicode, for the Chinese labels on any system code page
     INT_PTR result = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_SETUP), parent, DialogProc,

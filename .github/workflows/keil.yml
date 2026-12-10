@@ -2,16 +2,21 @@ name: Keil driver
 
 # The µVision driver in tools/keil is not part of the firmware, so its changes
 # only run its tests and build here, not the firmware builds of ci.yml. The
-# release (build.yml) builds it again for the tag.
+# release (build.yml) builds it again for the tag. Its FLM code is checked
+# against the skill's flm.py and test.FLM, so those run it too.
 on:
   push:
     branches: [main]
     paths:
       - "tools/keil/**"
+      - "tools/skill/scripts/flm.py"
+      - "tools/skill/tests/fixtures/flm/**"
       - ".github/workflows/keil.yml"
   pull_request:
     paths:
       - "tools/keil/**"
+      - "tools/skill/scripts/flm.py"
+      - "tools/skill/tests/fixtures/flm/**"
       - ".github/workflows/keil.yml"
   workflow_dispatch:
 
