@@ -3,7 +3,7 @@
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
-IDD_SETUP DIALOGEX 0, 0, 290, 252
+IDD_SETUP DIALOGEX 0, 0, 290, 274
 STYLE DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "ESP32 GDB Server (Wi-Fi)"
 FONT 9, "Segoe UI"
@@ -19,17 +19,30 @@ BEGIN
     EDITTEXT        IDC_INFO, 15, 52, 262, 59, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL
     AUTOCHECKBOX    "Reset and halt the target when the debug session starts", IDC_RESET, 15, 116, 262, 10
 
-    GROUPBOX        "Flash download (Load)", IDC_FLASH_GROUP, 7, 138, 276, 87
+    GROUPBOX        "Flash download (Load)", IDC_FLASH_GROUP, 7, 138, 276, 109
     AUTOCHECKBOX    "Erase the whole flash (otherwise only the sectors the image uses)", IDC_ERASE_ALL, 15, 151, 262, 10
     AUTOCHECKBOX    "Program", IDC_PROGRAM, 15, 165, 60, 10
     AUTOCHECKBOX    "Verify", IDC_VERIFY, 80, 165, 60, 10
     AUTOCHECKBOX    "Reset and run", IDC_RESET_RUN, 145, 165, 80, 10
-    LTEXT           "The debugger programs the flash with the flash algorithm (FLM) uploaded on its admin page. Sectors that already hold the data are skipped. The Programming Algorithm list of the Flash Download page is not used.", IDC_FLASH_NOTE, 15, 181, 262, 38
+    LTEXT           "The debugger programs the flash with a flash algorithm (FLM) stored in it: store the device's once with Upload algorithm (or on the debugger's admin page). Sectors that already hold the data are skipped. The Programming Algorithm list of the Flash Download page is not used.", IDC_FLASH_NOTE, 15, 181, 262, 42
+    PUSHBUTTON      "Upload algorithm...", IDC_UPLOAD_FLM, 15, 226, 90, 14
 
-    LTEXT           "Language:", IDC_LANGUAGE_LABEL, 7, 233, 36, 8
-    COMBOBOX        IDC_LANGUAGE, 45, 231, 70, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    DEFPUSHBUTTON   "OK", IDOK, 176, 231, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 233, 231, 50, 14
+    LTEXT           "Language:", IDC_LANGUAGE_LABEL, 7, 255, 36, 8
+    COMBOBOX        IDC_LANGUAGE, 45, 253, 70, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON   "OK", IDOK, 176, 253, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 233, 253, 50, 14
+END
+
+// Asked for when the debugger has an admin password (labels set by the code)
+IDD_PASSWORD DIALOGEX 0, 0, 230, 72
+STYLE DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "ESP32 GDB Server"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "", IDC_PASSWORD_PROMPT, 7, 7, 216, 18
+    EDITTEXT        IDC_PASSWORD, 7, 29, 216, 13, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON   "OK", IDOK, 116, 51, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 173, 51, 50, 14
 END
 
 1 VERSIONINFO

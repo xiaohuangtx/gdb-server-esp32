@@ -810,6 +810,25 @@ int _EXPO_ EnumUvARM7(void* p, DWORD nCode) {
     return 0;
 }
 
+// The project, for the settings dialog's "Upload algorithm"
+static ProjectContext GetProjectContext(const QDLL* q) {
+    ProjectContext project;
+    const struct dbgext* extended = pdbg != nullptr ? pdbg->pDbgX : nullptr;
+    if (q->prjname != nullptr) {
+        project.project = q->prjname;
+    }
+    if (extended != nullptr) {
+        if (project.project.empty()) {
+            project.project.assign(extended->szPrjPath, strnlen(extended->szPrjPath, sizeof(extended->szPrjPath)));
+        }
+        if (extended->pTargName != nullptr) {
+            project.target = extended->pTargName;
+        }
+        project.tool_root.assign(extended->szTRoot, strnlen(extended->szTRoot, sizeof(extended->szTRoot)));
+    }
+    return project;
+}
+
 // Settings dialogs of Options for Target > Debug and Utilities
 int _EXPO_ DllUv3Cap(DWORD nCode, void* p) {
     switch (nCode) {
@@ -825,7 +844,7 @@ int _EXPO_ DllUv3Cap(DWORD nCode, void* p) {
         case 110: { // Utilities (flash) settings
             QDLL* q = static_cast<QDLL*>(p);
             DriverConfig settings = DriverConfig::Parse(q->value);
-            if (!ShowSetupDialog(module, q->parent, &settings)) {
+            if (!ShowSetupDialog(module, q->parent, &settings, GetProjectContext(q))) {
                 return 0;
             }
             std::string text = settings.Format();
