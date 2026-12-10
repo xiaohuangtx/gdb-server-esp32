@@ -1282,7 +1282,15 @@ void GdbServer::HandleMonitor(const std::string& command) {
         Output(probe.Attach() && probe.GetCore().Halt() ? "Halted\n" : "Halt failed\n");
     } else if (command.rfind("speed", 0) == 0) {
         if (command.size() > 6) {
-            probe.SetClock(strtoul(command.c_str() + 6, nullptr, 10), true);
+            // A typo must not become 0 (as fast as possible), which is also saved
+            char* end = nullptr;
+            unsigned long khz = strtoul(command.c_str() + 6, &end, 10);
+            if (end == command.c_str() + 6 || *end != '\0') {
+                Output("Usage: speed [kHz], e.g. speed 2000 (0 = as fast as possible)\n");
+                connection_->Send("OK");
+                return;
+            }
+            probe.SetClock(khz, true);
         }
         snprintf(text, sizeof(text), "SWD clock: %lu kHz\n", (unsigned long)probe.GetClock());
         Output(text);
