@@ -24,6 +24,8 @@ HW_BREAKPOINTS = 6
 WATCHPOINTS = 4
 PACKET_SIZE = 0x1000
 DROP = 0xDEAD0000  # Reading it drops every connection (as a debugger losing Wi-Fi)
+SLOW = 0xDEAD1000  # Reading it answers after SLOW_DELAY (as a reply held up on Wi-Fi)
+SLOW_DELAY = 0.6
 
 TARGET_XML = """<?xml version="1.0"?>
 <!DOCTYPE target SYSTEM "gdb-target.dtd">
@@ -244,6 +246,9 @@ class Connection:
                 t.running = False
         if self.watch and not (s[0] in "mMX" or s.startswith("qXfer") or s.startswith("qRcmd,")):
             return "E01"
+        if s.startswith("m%x," % SLOW):
+            time.sleep(SLOW_DELAY)
+            return "00" * int(s.split(",")[1], 16)
         with t.lock:
             if t.running and not self.watch:
                 return None  # Ignored while running (as the firmware)

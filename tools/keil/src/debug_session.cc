@@ -78,6 +78,9 @@ bool DebugSession::Open(const Options& options, std::string* error) {
     InvalidateCaches();
     core_ = CoreInfo();
     flash_regions_.clear();
+    options_ = options;
+    control_.SetReplyTimeout(options.reply_timeout_ms);
+    watch_.SetReplyTimeout(options.reply_timeout_ms);
 
     control_.SetOutputHandler([this](const std::string& text) {
         if (capture_ != nullptr) {
@@ -117,18 +120,43 @@ bool DebugSession::Open(const Options& options, std::string* error) {
     }
 
     // Optional: without it, memory is read only while halted
-    std::string watch_error;
-    watch_ok_ = false;
-    if (watch_.Connect(options.host, options.port, options.connect_timeout_ms, &watch_error)) {
-        std::string watch_features;
-        watch_ok_ = watch_.Handshake(true, &watch_features) &&
-                    watch_features.find("gdbs-watch+") != std::string::npos;
-        if (!watch_ok_) {
-            watch_.Close();
-        }
+    {
+        std::lock_guard<std::mutex> watch_lock(watch_mutex_);
+        watch_ok_ = OpenWatch(options.connect_timeout_ms);
     }
     error->clear();
     return true;
+}
+
+bool DebugSession::OpenWatch(int timeout_ms) {
+    std::string error;
+    std::string features;
+    if (watch_.Connect(options_.host, options_.port, timeout_ms, &error) && watch_.Handshake(true, &features) &&
+        features.find("gdbs-watch+") != std::string::npos) {
+        return true;
+    }
+    watch_.Close();
+    return false;
+}
+
+bool DebugSession::WatchReady() {
+    if (!watch_ok_) {
+        return false;
+    }
+    if (watch_.IsOpen()) {
+        return true;
+    }
+    // Lost (e.g. a reply that came too late): opened again, but not on
+    // every read while the debugger cannot be reached
+    auto now = std::chrono::steady_clock::now();
+    if (now < watch_retry_) {
+        return false;
+    }
+    if (OpenWatch(std::min(options_.connect_timeout_ms, 1000))) {
+        return true;
+    }
+    watch_retry_ = now + std::chrono::milliseconds(kWatchRetryMs);
+    return false;
 }
 
 void DebugSession::Close() {
@@ -160,7 +188,8 @@ bool DebugSession::IsOpen() const {
 
 bool DebugSession::ControlCommand(const std::string& packet, std::string* reply, int timeout_ms) {
     if (!control_.Command(packet, reply, timeout_ms)) {
-        Fail(control_.IsOpen() ? i18n::Format(i18n::kErrNoReply, {packet.substr(0, 16)}) : i18n::Get(i18n::kErrConnectionLost));
+        Fail(control_.TimedOut() ? i18n::Format(i18n::kErrNoReply, {packet.substr(0, 16)})
+                                 : i18n::Get(i18n::kErrConnectionLost));
         return false;
     }
     return true;
@@ -278,9 +307,13 @@ bool DebugSession::ReadDirect(GdbClient& client, uint32_t address, uint8_t* data
         uint32_t n = std::min(length, chunk);
         std::string reply;
         std::string raw;
-        if (!client.Command("m" + Hex32(address) + "," + Hex32(n), &reply)) {
+        std::string packet = "m" + Hex32(address) + "," + Hex32(n);
+        if (!client.Command(packet, &reply)) {
             if (error_address) *error_address = address;
-            if (&client == &control_) Fail(i18n::Get(i18n::kErrConnectionLost));
+            if (&client == &control_) {
+                Fail(client.TimedOut() ? i18n::Format(i18n::kErrNoReply, {packet})
+                                       : i18n::Get(i18n::kErrConnectionLost));
+            }
             return false;
         }
         // Errors ("E01") have an odd length and fail to decode
@@ -307,7 +340,10 @@ bool DebugSession::WriteDirect(GdbClient& client, uint32_t address, const uint8_
         std::string packet = "M" + Hex32(address) + "," + Hex32(n) + ":" + GdbClient::HexEncode(data, n);
         if (!client.Command(packet, &reply) || reply != "OK") {
             if (error_address) *error_address = address;
-            if (!client.IsOpen() && &client == &control_) Fail(i18n::Get(i18n::kErrConnectionLost));
+            if (!client.IsOpen() && &client == &control_) {
+                Fail(client.TimedOut() ? i18n::Format(i18n::kErrNoReply, {packet.substr(0, 16)})
+                                       : i18n::Get(i18n::kErrConnectionLost));
+            }
             return false;
         }
         address += n;
@@ -359,7 +395,7 @@ bool DebugSession::ReadMemory(uint32_t address, uint8_t* data, uint32_t length, 
         }
     }
     std::lock_guard<std::mutex> lock(watch_mutex_);
-    if (!watch_ok_ || !watch_.IsOpen()) {
+    if (!WatchReady()) {
         if (error_address) *error_address = address;
         return false;
     }
@@ -379,7 +415,7 @@ bool DebugSession::WriteMemory(uint32_t address, const uint8_t* data, uint32_t l
         }
     }
     std::lock_guard<std::mutex> lock(watch_mutex_);
-    if (!watch_ok_ || !watch_.IsOpen()) {
+    if (!WatchReady()) {
         if (error_address) *error_address = address;
         return false;
     }

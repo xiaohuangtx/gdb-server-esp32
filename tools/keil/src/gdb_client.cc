@@ -156,11 +156,22 @@ GdbClient::Result GdbClient::ReadPacket(std::string* payload, int timeout_ms) {
 }
 
 bool GdbClient::Command(const std::string& payload, std::string* reply, int timeout_ms) {
+    timed_out_ = false;
     if (!SendPacket(payload)) {
         socket_.Close();
         return false;
     }
-    return ReadPacket(reply, timeout_ms) == Result::kPacket;
+    switch (ReadPacket(reply, timeout_ms > 0 ? timeout_ms : reply_timeout_ms_)) {
+        case Result::kPacket:
+            return true;
+        case Result::kTimeout:
+            timed_out_ = true;
+            Close();
+            return false;
+        case Result::kError:
+            break;
+    }
+    return false;
 }
 
 void GdbClient::AppendEscaped(std::string* out, const uint8_t* data, size_t length) {

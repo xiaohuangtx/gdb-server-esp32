@@ -369,6 +369,43 @@ void TestSession(int port) {
     CHECK(!s.IsOpen());
 }
 
+// Replies held up longer than the reply timeout: the late reply must not be
+// taken for the next command's
+void TestTimeouts(int port) {
+    constexpr uint32_t kSlow = 0xDEAD1000;  // fake_gdb_server.SLOW: answered after 0.6 s
+    DebugSession s;
+    DebugSession::Options options;
+    options.host = "127.0.0.1";
+    options.port = port;
+    options.reply_timeout_ms = 300;
+    std::string error;
+    CHECK(s.Open(options, &error));
+    CHECK(s.HasWatch());
+    CHECK(s.Reset(true));
+
+    // Watch connection: closed and opened again, reads go on with the right data
+    DebugSession::StopInfo stop;
+    uint32_t word = 0x5A5A1234;
+    CHECK(s.WriteMemory(kRam + 0x3000, reinterpret_cast<uint8_t*>(&word), 4));
+    CHECK(s.Resume());
+    uint8_t buffer[4];
+    CHECK(!s.ReadMemory(kSlow, buffer, 4));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));  // The late reply arrives
+    CHECK_EQ(ReadWord(s, kRam + 0x3000), 0x5A5A1234u);
+    CHECK_EQ(ReadWord(s, kRam + 0x3000), 0x5A5A1234u);
+    CHECK(!s.IsBroken());
+    CHECK(s.Interrupt());
+    CHECK(WaitStop(s, &stop) == DebugSession::Wait::kStopped);
+
+    // Control connection: the session ends with "no reply"
+    CHECK(!s.ReadMemory(kSlow, buffer, 4));
+    CHECK(s.IsBroken());
+    CHECK(s.LastError().find("no reply") != std::string::npos);
+    DebugSession::Registers regs;
+    CHECK(!s.ReadRegisters(&regs));
+    s.Close();
+}
+
 void TestNoTarget(int port) {
     DebugSession s;
     DebugSession::Options options;
@@ -451,6 +488,7 @@ int main(int argc, char** argv) {
     TestTexts();
     TestParsers();
     TestSession(atoi(argv[1]));
+    TestTimeouts(atoi(argv[1]));
     if (argc > 2) {
         TestNoTarget(atoi(argv[2]));
     }

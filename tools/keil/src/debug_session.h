@@ -4,6 +4,7 @@
 #include "gdb_client.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -29,6 +30,9 @@ public:
         std::string host;
         int port = 3333;
         int connect_timeout_ms = 4000;
+        // No reply in time: the connection is closed (the control one ends
+        // the session, the watch one is opened again)
+        int reply_timeout_ms = GdbClient::kReplyTimeoutMs;
     };
 
     // GDB register numbers (the server's target.xml)
@@ -169,7 +173,7 @@ public:
 
 private:
     // Callers hold control_mutex_
-    bool ControlCommand(const std::string& packet, std::string* reply, int timeout_ms = GdbClient::kReplyTimeoutMs);
+    bool ControlCommand(const std::string& packet, std::string* reply, int timeout_ms = 0);
     bool ReadRegistersLocked();
     bool ReadXfer(GdbClient& client, const std::string& object, std::string* data);
     bool ReadDirect(GdbClient& client, uint32_t address, uint8_t* data, uint32_t length, uint32_t* error_address);
@@ -178,6 +182,10 @@ private:
     bool ReadCached(uint32_t address, uint8_t* data, uint32_t length, uint32_t* error_address);
     bool MonitorLocked(const std::string& command, std::string* output);
     bool CrcLocked(uint32_t address, uint32_t length, uint32_t* crc);
+    // Callers hold watch_mutex_: opens the watch connection again after it
+    // failed, at most every kWatchRetryMs
+    bool WatchReady();
+    bool OpenWatch(int timeout_ms);
     void Fail(const std::string& error);
 
     GdbClient control_;
@@ -187,7 +195,10 @@ private:
     std::mutex watch_mutex_;
     std::atomic<bool> running_{false};
     std::atomic<bool> broken_{false};
-    bool watch_ok_ = false;
+    bool watch_ok_ = false;  // The server takes watch connections
+    std::chrono::steady_clock::time_point watch_retry_;
+    static constexpr int kWatchRetryMs = 2000;
+    Options options_;
     std::string last_error_;
 
     std::function<void(const std::string&)> output_;

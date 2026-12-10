@@ -32,8 +32,13 @@ public:
     bool SendPacket(const std::string& payload);
     // Waits for the next packet other than console output
     Result ReadPacket(std::string* payload, int timeout_ms);
-    // Sends a packet and waits for its reply
-    bool Command(const std::string& payload, std::string* reply, int timeout_ms = kReplyTimeoutMs);
+    // Sends a packet and waits for its reply (timeout_ms 0: the reply
+    // timeout). No reply in time closes the connection: a late reply would
+    // otherwise be taken for the next command's.
+    bool Command(const std::string& payload, std::string* reply, int timeout_ms = 0);
+    // The last Command failed for want of a reply in time
+    bool TimedOut() const { return timed_out_; }
+    void SetReplyTimeout(int timeout_ms) { reply_timeout_ms_ = timeout_ms; }
     // Ctrl-C: stops a running target; the stop reply follows
     bool SendInterrupt();
 
@@ -57,6 +62,8 @@ private:
     TcpSocket socket_;
     std::string rx_;
     bool no_ack_ = false;
+    bool timed_out_ = false;
+    int reply_timeout_ms_ = kReplyTimeoutMs;
     size_t max_packet_size_ = 1024;
     std::function<void(const std::string&)> output_;
 };
