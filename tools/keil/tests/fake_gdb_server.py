@@ -10,7 +10,7 @@ instruction increments the word at COUNTER. A BKPT (0xBExx) at the PC halts it,
 an UDF (0xDExx) faults: the PC goes to HANDLER, the stop is SIGSEGV (T0b) as with
 the firmware's fault catch. Resumed on a breakpoint it halts at once, as a
 Cortex-M does. DWT CYCCNT counts CYCLES_PER_STEP per instruction, wrapping
-every ~75000 instructions.
+every ~75000 instructions. SP is MSP or PSP as CONTROL.SPSEL selects.
 
 Test-only addresses: writing a word to CONTROL arms a failure (see
 Connection.test_control), reading STEPS gives the instructions run.
@@ -325,6 +325,12 @@ class Connection:
             value = int.from_bytes(bytes.fromhex(val), "little")
             if num < 23:
                 t.regs[num] = value
+                # SP is the stack pointer CONTROL.SPSEL selects
+                psp = t.regs[22] & 2
+                if num == 13:
+                    t.regs[18 if psp else 17] = value
+                elif num in (17, 18, 22):
+                    t.regs[13] = t.regs[18 if psp else 17]
             elif num < 39:
                 t.d[num - 23] = value
             elif num == 39:

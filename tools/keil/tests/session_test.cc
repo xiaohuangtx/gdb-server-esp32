@@ -250,6 +250,22 @@ void TestSession(int port) {
     CHECK_EQ(regs.d[3], 0x400921FB54442D18ull);
     CHECK_EQ(regs.fpscr, 0x03000000u);
 
+    // SP is MSP or PSP: writing one of them, or CONTROL, changes the others
+    // (registers cached: read again)
+    CHECK(s.ReadRegisters(&regs));
+    CHECK(s.WriteRegister(DebugSession::kSp, 0x2000F000));
+    CHECK(s.ReadRegisters(&regs));
+    CHECK_EQ(regs.r[DebugSession::kMsp], 0x2000F000u);
+    CHECK(s.WriteRegister(DebugSession::kPsp, 0x2000E000));
+    CHECK(s.WriteRegister(DebugSession::kControl, 2));  // SPSEL: PSP
+    CHECK(s.ReadRegisters(&regs));
+    CHECK_EQ(regs.r[DebugSession::kSp], 0x2000E000u);
+    CHECK(s.WriteRegister(DebugSession::kMsp, 0x2000D000));
+    CHECK(s.WriteRegister(DebugSession::kControl, 0));
+    CHECK(s.ReadRegisters(&regs));
+    CHECK_EQ(regs.r[DebugSession::kSp], 0x2000D000u);
+    CHECK(s.WriteRegister(DebugSession::kSp, 0x20010000));
+
     // Memory: larger than one packet, unaligned, across cache pages
     std::vector<uint8_t> data(5000);
     for (size_t i = 0; i < data.size(); i++) {

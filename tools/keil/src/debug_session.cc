@@ -292,7 +292,10 @@ bool DebugSession::WriteRegister(int number, uint64_t value) {
         registers_valid_ = false;
         return false;
     }
-    if (registers_valid_) {
+    if (number == kSp || number == kMsp || number == kPsp || number == kControl) {
+        // SP is MSP or PSP, as CONTROL selects: read them all again
+        registers_valid_ = false;
+    } else if (registers_valid_) {
         if (number < 23) {
             registers_.r[number] = static_cast<uint32_t>(value);
         } else if (is_d) {
