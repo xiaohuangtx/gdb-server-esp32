@@ -13,7 +13,9 @@ Cortex-M does. DWT CYCCNT counts CYCLES_PER_STEP per instruction, wrapping
 every ~75000 instructions. SP is MSP or PSP as CONTROL.SPSEL selects.
 
 Test-only addresses: writing a word to CONTROL arms a failure (see
-Connection.test_control), reading STEPS gives the instructions run.
+Connection.test_control), reading STEPS gives the instructions run, reading
+LOAD_OPEN whether a flash load is unfinished (no vFlashDone since its erase or
+write).
 """
 
 import socket
@@ -33,8 +35,9 @@ PACKET_SIZE = 0x1000
 DROP = 0xDEAD0000  # Reading it drops every connection (as a debugger losing Wi-Fi)
 SLOW = 0xDEAD1000  # Reading it answers after SLOW_DELAY (as a reply held up on Wi-Fi)
 SLOW_DELAY = 0.6
-CONTROL = 0xDEAD2000  # Write: 1 ignore the next Ctrl-C (halt failed), 2 refuse the next z
+CONTROL = 0xDEAD2000  # Write: 1 ignore the next Ctrl-C (halt failed), 2 refuse the next z, 3 fail the next vFlashWrite
 STEPS = 0xDEAD3000  # Read: instructions run since the server started
+LOAD_OPEN = 0xDEAD3004  # Read: 1 while a flash load is unfinished
 HANDLER = FLASH + 0xC0  # Where a fault goes
 DEMCR = 0xE000EDFC
 DWT_CTRL = 0xE0001000
@@ -343,6 +346,8 @@ class Connection:
             if addr == DROP:
                 self.server.drop()
                 return None
+            if addr == LOAD_OPEN:
+                return (1 if self.server.load_open else 0).to_bytes(4, "little").hex()
             data = t.read(addr, min(n, 2046))
             return data.hex() if data else "E01"
         if s.startswith("M"):
@@ -389,6 +394,7 @@ class Connection:
             addr, n = (int(x, 16) for x in s[12:].split(","))
             if addr % SECTOR or n % SECTOR or not (FLASH <= addr and addr + n <= FLASH + FLASH_SIZE):
                 return "E01"
+            self.server.load_open = True
             self.server.erased.append((addr, n))
             t.flash[addr - FLASH:addr - FLASH + n] = b"\xff" * n
             return "OK"
@@ -396,6 +402,10 @@ class Connection:
             colon = p.index(b":", 12)
             addr = int(p[12:colon], 16)
             data = unescape(p[colon + 1:])
+            self.server.load_open = True
+            if self.server.fail_flash_write:
+                self.server.fail_flash_write = False
+                return "E01"
             if not (FLASH <= addr and addr + len(data) <= FLASH + FLASH_SIZE):
                 return "E01"
             off = addr - FLASH
@@ -403,6 +413,7 @@ class Connection:
             self.server.written += len(data)
             return "OK"
         if s == "vFlashDone":
+            self.server.load_open = False
             return "OK"
         if s.startswith("qCRC:"):
             addr, n = (int(x, 16) for x in s[5:].split(","))
@@ -424,6 +435,8 @@ class Connection:
             self.server.ignore_interrupt = True
         elif code == 2:
             self.server.refuse_remove = True
+        elif code == 3:
+            self.server.fail_flash_write = True
 
     def monitor(self, cmd):
         t = self.target
@@ -489,6 +502,8 @@ class FakeGdbServer:
         self.fail_continue = False
         self.ignore_interrupt = False
         self.refuse_remove = False
+        self.fail_flash_write = False
+        self.load_open = False
         self.connections = []
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

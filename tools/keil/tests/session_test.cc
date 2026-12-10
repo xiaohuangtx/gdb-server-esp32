@@ -47,7 +47,8 @@ constexpr uint32_t kFlash = 0x08000000;
 constexpr uint32_t kRam = 0x20000000;
 constexpr uint32_t kCounter = kRam + 0x100;
 // fake_gdb_server.py's test-only addresses
-constexpr uint32_t kControl = 0xDEAD2000;  // Write 2: refuse the next z
+constexpr uint32_t kControl = 0xDEAD2000;  // Write 2: refuse the next z, 3: fail the next vFlashWrite
+constexpr uint32_t kLoadOpen = 0xDEAD3004;  // 1 while a flash load is unfinished
 
 void TestConfig() {
     DriverConfig c = DriverConfig::Parse("-Hgdb-1a2b3c.local -P4444 -R0 -FE1 -FP0 -FV1 -FR0");
@@ -443,6 +444,15 @@ void TestSession(int port) {
 
     CHECK(s.EraseAllFlash(&flash_error));
     CHECK_EQ(ReadWord(s, kFlash + 0x200), 0xFFFFFFFFu);
+    CHECK_EQ(ReadWord(s, kLoadOpen), 0u);
+
+    // Programming fails: the load is ended on the server all the same
+    code = 3;
+    CHECK(s.WriteMemory(kControl, reinterpret_cast<uint8_t*>(&code), 4));
+    CHECK(!s.ProgramFlash(image, false, nullptr, &flash_error));
+    CHECK(flash_error.find("0x8000200") != std::string::npos);
+    CHECK_EQ(ReadWord(s, kLoadOpen), 0u);
+    CHECK(!s.IsBroken());
 
     // Reset and run, halt again
     CHECK(s.Reset(true));

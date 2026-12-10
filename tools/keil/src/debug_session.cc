@@ -778,10 +778,19 @@ bool DebugSession::ProgramFlash(const Image& image, bool erase_all, const Progre
     }
 
     std::string reply;
+    // After a failure: ends the load on the server anyway (flash locked again,
+    // the core's state restored), or the next one would carry on with it
+    auto finish_failed = [this]() {
+        if (control_.IsOpen()) {
+            std::string ignored;
+            ControlCommand("vFlashDone", &ignored, kFlashTimeoutMs);
+        }
+    };
     for (const auto& [start, end] : erase) {
         if (!ControlCommand("vFlashErase:" + Hex32(start) + "," + Hex32(end - start), &reply, kFlashTimeoutMs) ||
             reply != "OK") {
             *error = i18n::Format(i18n::kErrEraseFailed, {"0x" + Hex32(start)});
+            finish_failed();
             return false;
         }
     }
@@ -803,6 +812,7 @@ bool DebugSession::ProgramFlash(const Image& image, bool erase_all, const Progre
             }
             if (!ControlCommand(packet, &reply, kFlashTimeoutMs) || reply != "OK") {
                 *error = i18n::Format(i18n::kErrProgramFailed, {"0x" + Hex32(at)});
+                finish_failed();
                 return false;
             }
             pos += n;
