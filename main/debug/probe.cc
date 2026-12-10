@@ -177,7 +177,7 @@ void Probe::DetectFlash() {
     auto& store = FlmStore::GetInstance();
     int id = store.Select(dap_, chip_, false);
     if (id < 0) {
-        flash_ = Stm32Flash::Detect(dap_, core_.GetCpuid());
+        flash_ = Stm32Flash::Detect(dap_, core_);
         if (flash_) {
             return;
         }
