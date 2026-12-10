@@ -23,7 +23,9 @@ constexpr UL32 kCounter = kRam + 0x100;
 constexpr UL32 kDrop = 0xDEAD0000;
 // fake_gdb_server.py's test-only addresses
 constexpr UL32 kControl = 0xDEAD2000;  // Write 1: ignore the next Ctrl-C
+constexpr UL32 kSteps = 0xDEAD3000;    // Instructions run
 constexpr UL32 kHandler = kFlash + 0xC0;  // Where an UDF (0xDExx) faults to
+constexpr unsigned long long kCyclesPerStep = 57266;
 
 int failures = 0;
 int checks = 0;
@@ -268,6 +270,13 @@ void WriteWord(UL32 address, U32 value) {
     memset(&a, 0, sizeof(a));
     a.Adr = address;
     CHECK_EQ(dll_AG_MemAcc(AG_WRITE, reinterpret_cast<UC8*>(&value), &a, 4), 0);
+}
+
+unsigned long long Cycles() {
+    RgARMCM core;
+    memset(&core, 0, sizeof(core));
+    dll_AG_AllReg(AG_READ, &core);
+    return static_cast<unsigned long long>(core.nCycles);
 }
 
 U32 Reg(U32 number) {
@@ -954,6 +963,18 @@ void TestRunControl(const std::string& target) {
     }));
     CHECK_EQ(ioc.hitbp.nAcc, HIT_ESC);
     CHECK(output.find("Halting the target failed") != std::string::npos);
+
+    // The cycle counter across its wraps (every 75000 instructions here): read
+    // while running too, so none is lost
+    unsigned long long cycles = Cycles();
+    U32 steps = ReadWord(kSteps);
+    CHECK(Go(AG_GOFORBRK, 0, 0, [&] {
+        PumpUntil([&] { return ReadWord(kSteps) - steps > 160000; }, 20000);
+        dll_AG_GoStep(AG_STOPRUN, 0, nullptr);
+    }));
+    U32 ran = ReadWord(kSteps) - steps;
+    CHECK(ran > 160000);
+    CHECK_EQ(Cycles() - cycles, ran * kCyclesPerStep);
 
     bp_head = nullptr;  // Its breakpoints are gone with it
     dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);

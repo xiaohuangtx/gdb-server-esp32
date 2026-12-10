@@ -291,6 +291,18 @@ void ResetCycles() {
     }
 }
 
+// Adds what CYCCNT counted since it was last read. Also while running
+// (PeriodicUpdate), or a run longer than its wrap (2^32 cycles: under 30 s
+// at 150 MHz) would lose cycles.
+void UpdateCycles() {
+    uint32_t value = 0;
+    if (cycles_available && session != nullptr &&
+        session->ReadMemory(kDwtCyccnt, reinterpret_cast<uint8_t*>(&value), 4)) {
+        cycles_total += static_cast<uint32_t>(value - cycles_last);
+        cycles_last = value;
+    }
+}
+
 // The cycle counter of mainline cores (DWT CYCCNT), turned on
 void EnableCycles() {
     cycles_available = false;
@@ -510,6 +522,7 @@ bool StepOnce(DebugSession::StopInfo* stop) {
 }
 
 void PeriodicUpdate() {
+    UpdateCycles();
     Flush();
     if (pio->periodic) {
         DWORD updates = VW_MEMORY | VW_WATCHWINDOW | VW_LOGIC_ANALYZER | VW_RTXVIEW | VW_PERIDIALOGS |
@@ -789,13 +802,8 @@ bool SetRegister(int number, uint64_t value) {
 }
 
 uint64_t GetCycles() {
-    if (!cycles_available || session == nullptr || running) {
-        return cycles_total;
-    }
-    uint32_t value = 0;
-    if (session->ReadMemory(kDwtCyccnt, reinterpret_cast<uint8_t*>(&value), 4)) {
-        cycles_total += static_cast<uint32_t>(value - cycles_last);
-        cycles_last = value;
+    if (!running) {
+        UpdateCycles();
     }
     return cycles_total;
 }

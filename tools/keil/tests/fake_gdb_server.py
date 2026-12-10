@@ -9,10 +9,11 @@ PC on by 2 inside a 256-byte loop at the start of the flash, and every 16th
 instruction increments the word at COUNTER. A BKPT (0xBExx) at the PC halts it,
 an UDF (0xDExx) faults: the PC goes to HANDLER, the stop is SIGSEGV (T0b) as with
 the firmware's fault catch. Resumed on a breakpoint it halts at once, as a
-Cortex-M does.
+Cortex-M does. DWT CYCCNT counts CYCLES_PER_STEP per instruction, wrapping
+every ~75000 instructions.
 
 Test-only addresses: writing a word to CONTROL arms a failure (see
-Connection.test_control).
+Connection.test_control), reading STEPS gives the instructions run.
 """
 
 import socket
@@ -33,7 +34,12 @@ DROP = 0xDEAD0000  # Reading it drops every connection (as a debugger losing Wi-
 SLOW = 0xDEAD1000  # Reading it answers after SLOW_DELAY (as a reply held up on Wi-Fi)
 SLOW_DELAY = 0.6
 CONTROL = 0xDEAD2000  # Write: 1 ignore the next Ctrl-C (halt failed)
+STEPS = 0xDEAD3000  # Read: instructions run since the server started
 HANDLER = FLASH + 0xC0  # Where a fault goes
+DEMCR = 0xE000EDFC
+DWT_CTRL = 0xE0001000
+DWT_CYCCNT = 0xE0001004
+CYCLES_PER_STEP = 57266  # 2^32 / 75000
 
 TARGET_XML = """<?xml version="1.0"?>
 <!DOCTYPE target SYSTEM "gdb-target.dtd">
@@ -91,6 +97,9 @@ class Target:
     def __init__(self):
         self.lock = threading.RLock()
         self.flash = bytearray(b"\xff" * FLASH_SIZE)
+        self.total_steps = 0
+        self.demcr = 0
+        self.dwt_ctrl = 0
         self.ram = bytearray(RAM_SIZE)
         self.regs = [0] * 23
         self.d = [0] * 16
@@ -116,9 +125,25 @@ class Target:
             return self.ram, addr - RAM
         return None, 0
 
+    def system_register(self, base):
+        """Value of a debug register emulated, None for other addresses"""
+        if base == DEMCR:
+            return self.demcr
+        if base == DWT_CTRL:
+            return self.dwt_ctrl
+        if base == DWT_CYCCNT:
+            return (self.total_steps * CYCLES_PER_STEP) & 0xFFFFFFFF
+        if base == STEPS:
+            return self.total_steps & 0xFFFFFFFF
+        return None
+
     def read(self, addr, n):
         out = bytearray()
         for a in range(addr, addr + n):
+            value = self.system_register(a & ~3)
+            if value is not None:
+                out.append((value >> (8 * (a & 3))) & 0xFF)
+                continue
             mem, off = self.region(a)
             if mem is None:
                 break
@@ -126,6 +151,9 @@ class Target:
         return bytes(out)
 
     def write(self, addr, data):
+        if addr in (DEMCR, DWT_CTRL) and len(data) == 4:
+            setattr(self, "demcr" if addr == DEMCR else "dwt_ctrl", int.from_bytes(data, "little"))
+            return True
         for i, b in enumerate(data):
             mem, off = self.region(addr + i)
             if mem is None:
@@ -140,6 +168,7 @@ class Target:
         if len(op) == 2 and op[1] == 0xBE:
             return "T05"  # BKPT: does not advance
         self.steps += 1
+        self.total_steps += 1
         if len(op) == 2 and op[1] == 0xDE:
             self.regs[15] = HANDLER  # UDF: a fault, caught on entry to its handler
             return "T0b"
