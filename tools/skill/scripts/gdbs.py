@@ -1262,8 +1262,10 @@ def cmd_logs(p, a):
 
 def cmd_dump(p, a):
     data, h = http_of(a).call("GET", "/api/%s" % a.which, raw=True)
-    n = int(h.get("X-Rtt-Terminals" if a.which == "rtt" else "X-Uart-Gaps", "0") or 0)
-    data = data[:len(data) - 8 * n] if n else data  # 去掉末尾的终端切换表 / 空闲间隔表
+    # 末尾依次是：终端切换表 / 空闲间隔表(各 8 B 一项)、收到时间表(8 B 一项)、发送记录(X-Log-Sent 字节)，都去掉
+    hdr = lambda k: int(h.get(k, "0") or 0)
+    tail = 8 * hdr("X-Rtt-Terminals" if a.which == "rtt" else "X-Uart-Gaps") + 8 * hdr("X-Log-Times") + hdr("X-Log-Sent")
+    data = data[:len(data) - tail] if tail else data
     notes = h.get("X-Rtt-Notes" if a.which == "rtt" else "X-Uart-Notes")
     if notes:
         print("### notes: " + notes, file=sys.stderr)

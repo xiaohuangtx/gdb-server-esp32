@@ -5,6 +5,7 @@
 - vFlash 烧录 + CRC 校验、保护范围、ping"""
 import http.server
 import os
+import struct
 import threading
 import unittest
 
@@ -119,6 +120,40 @@ class OldFirmware(Net):
         rc, out, log = self.gdbs("read", "0x20000000")
         self.assertEqual((rc, log), (0, ["HALT"]), out)
         self.assertIn("固件不支持不停核读取", out)
+
+
+class Dump(unittest.TestCase):
+    """dump rtt|uart：/api/rtt、/api/uart 的正文是输出，后面跟着终端切换表(串口是空闲间隔表)、
+    收到时间表和发送记录，只打印输出"""
+
+    def serve(self, path, text, entries):
+        sent = struct.pack("<5I", 1, 2, 30, 0, 3) + b"abc"
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = text + b"\xff\xfe" * 4 * entries + b"\x01" * 8 * 2 + sent
+                self.send_response(200)
+                self.send_header("X-Rtt-Terminals" if path == "/api/rtt" else "X-Uart-Gaps", str(entries))
+                self.send_header("X-Log-Times", "2")
+                self.send_header("X-Log-Sent", str(len(sent)))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
+
+    def test_dump(self):
+        for which, entries in (("rtt", 2), ("uart", 1), ("rtt", 0)):
+            port = self.serve("/api/" + which, b"hello\nworld\n", entries)
+            rc, out = run("gdbs.py", "--host", "127.0.0.1", "dump", which, env=script_env(GDBS_HTTP_PORT=port))
+            self.assertEqual((rc, out), (0, "hello\nworld\n"), which)
 
 
 class Ping(unittest.TestCase):
