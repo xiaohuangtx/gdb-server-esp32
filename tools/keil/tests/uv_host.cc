@@ -894,6 +894,27 @@ bool PumpUntil(F done, DWORD ms) {
     return true;
 }
 
+// Run control corner cases, each against a fault of the old driver
+void TestRunControl(const std::string& target) {
+    printf("run control\n");
+    Connect(("-H127.0.0.1 -P" + target + " -R1").c_str(), false);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    CHECK_EQ(cur_pc, kFlash);
+
+    // Stop pressed while halted: does not cancel the next Go
+    AG_BP bp1 = MakeBreakpoint(AG_ABREAK, kFlash + 0x40, 1);
+    bp_head = &bp1;
+    Link(&bp1);
+    dll_AG_GoStep(AG_STOPRUN, 0, nullptr);
+    CHECK(Go(AG_GOFORBRK));
+    CHECK_EQ(cur_pc, kFlash + 0x40);
+    CHECK_EQ(ioc.hitbp.nAcc, HIT_EXEC);
+
+    bp_head = nullptr;  // Its breakpoints are gone with it
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+    CHECK(!terminated);
+}
+
 // RTT channel 0 in the Debug (printf) Viewer. 'streaming': the fake RTT port
 // keeps sending (the session ends while it does); 'closing': it closes the
 // connection, as the debugger does when another RTT client connects.
@@ -989,6 +1010,7 @@ int main(int argc, char** argv) {
 
     std::string port = argv[2];
     TestDebugSession(port);
+    TestRunControl(port);
     TestFlashLoad(port);
     TestNoAddress();
     TestSettingsDialog();

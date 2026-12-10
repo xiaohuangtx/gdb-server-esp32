@@ -1416,7 +1416,10 @@ _EXPO_ U32 AG_GoStep(U16 nCode, U32 nSteps, GADR* pA) {
         return 0;
     }
     if (nCode == AG_STOPRUN) {
-        stop_run = true;
+        // Only for a Go in progress: left set, it would cancel the next one
+        if (running) {
+            stop_run = true;
+        }
         return 0;
     }
     pio->hitbp.nAcc = HIT_NOREASON;
