@@ -481,7 +481,7 @@ int CheckBreak(const DebugSession::StopInfo& stop, bool step) {
                 }
             }
             DWORD access = bp->acc == 1 ? HIT_READ : bp->acc == 3 ? (HIT_READ | HIT_WRITE) : HIT_WRITE;
-            SetHit(bp, pc, access, pc);
+            SetHit(bp, stop.watch_address, access, pc);
             if (bp->rcount == 1) {
                 if (bp->cmd != nullptr) {
                     ExecuteCommand(bp->cmd);

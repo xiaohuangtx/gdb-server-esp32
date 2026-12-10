@@ -438,6 +438,7 @@ void TestDebugSession(const std::string& target) {
     CHECK(Go(AG_GOFORBRK));
     CHECK_EQ(ioc.hitbp.nAcc, HIT_WRITE);
     CHECK_EQ(ioc.hitbp.nBpNum, 2);
+    CHECK_EQ(ioc.hitbp.nAdr, kCounter);  // The data address, not the PC
     CHECK_EQ(ReadWord(kCounter), counter + 1);
     bp_head = nullptr;
 
