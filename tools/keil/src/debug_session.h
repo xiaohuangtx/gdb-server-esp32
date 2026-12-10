@@ -177,6 +177,7 @@ private:
     // Callers hold control_mutex_
     bool ControlCommand(const std::string& packet, std::string* reply, int timeout_ms = 0);
     bool ReadRegistersLocked();
+    void InvalidateCachesLocked();
     bool ReadXfer(GdbClient& client, const std::string& object, std::string* data);
     bool ReadDirect(GdbClient& client, uint32_t address, uint8_t* data, uint32_t length, uint32_t* error_address);
     bool WriteDirect(GdbClient& client, uint32_t address, const uint8_t* data, uint32_t length,

@@ -75,7 +75,7 @@ bool DebugSession::Open(const Options& options, std::string* error) {
     broken_ = false;
     running_ = false;
     installed_.clear();
-    InvalidateCaches();
+    InvalidateCachesLocked();
     core_ = CoreInfo();
     flash_regions_.clear();
     options_ = options;
@@ -227,11 +227,16 @@ bool DebugSession::Monitor(const std::string& command, std::string* output) {
         return false;
     }
     bool ok = MonitorLocked(command, output);
-    InvalidateCaches();
+    InvalidateCachesLocked();
     return ok;
 }
 
 void DebugSession::InvalidateCaches() {
+    std::lock_guard<std::mutex> lock(control_mutex_);
+    InvalidateCachesLocked();
+}
+
+void DebugSession::InvalidateCachesLocked() {
     registers_valid_ = false;
     pages_.clear();
 }
@@ -456,7 +461,7 @@ bool DebugSession::Step(StopInfo* stop) {
     if (running_) {
         return false;
     }
-    InvalidateCaches();
+    InvalidateCachesLocked();
     std::string reply;
     if (!ControlCommand("vCont;s", &reply)) {
         return false;
@@ -473,7 +478,7 @@ bool DebugSession::Resume() {
     if (running_) {
         return true;
     }
-    InvalidateCaches();
+    InvalidateCachesLocked();
     if (!control_.SendPacket("vCont;c")) {
         Fail(i18n::Get(i18n::kErrConnectionLost));
         return false;
@@ -504,7 +509,7 @@ DebugSession::Wait DebugSession::WaitForStop(int timeout_ms, StopInfo* stop) {
         // error): it stays halted, nothing else comes
         std::lock_guard<std::mutex> lock(control_mutex_);
         running_ = false;
-        InvalidateCaches();
+        InvalidateCachesLocked();
         last_error_ = i18n::Format(i18n::kErrCannotRun, {reply});
         return Wait::kError;
     }
@@ -513,7 +518,7 @@ DebugSession::Wait DebugSession::WaitForStop(int timeout_ms, StopInfo* stop) {
     }
     std::lock_guard<std::mutex> lock(control_mutex_);
     running_ = false;
-    InvalidateCaches();
+    InvalidateCachesLocked();
     return Wait::kStopped;
 }
 
@@ -532,7 +537,7 @@ bool DebugSession::Reset(bool halt) {
     std::string output;
     bool ok = MonitorLocked(halt ? "reset halt" : "reset run", &output) &&
               output.find("Target reset") != std::string::npos;
-    InvalidateCaches();
+    InvalidateCachesLocked();
     if (!ok) {
         last_error_ = output.empty() ? std::string(i18n::Get(i18n::kErrResetFailed)) : output;
     }
@@ -718,7 +723,7 @@ bool DebugSession::ProgramFlash(const Image& image, bool erase_all, const Progre
             at = next;
         }
     }
-    InvalidateCaches();
+    InvalidateCachesLocked();
 
     // Sector ranges to erase, merged: GDB erases before it writes
     std::vector<std::pair<uint32_t, uint32_t>> erase;  // start, end (exclusive)

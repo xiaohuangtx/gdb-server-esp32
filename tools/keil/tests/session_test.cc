@@ -348,6 +348,28 @@ void TestSession(int port) {
     CHECK(s.LastError().find("E01") != std::string::npos);
     CHECK(s.ReadRegisters(&regs));
 
+    // Caches dropped from another thread (µVision's GUI thread) while this
+    // one reads through them
+    {
+        std::vector<uint8_t> expected(4096);
+        CHECK(s.ReadMemory(kRam + 0x1003, expected.data(), static_cast<uint32_t>(expected.size())));
+        std::atomic<bool> stop_invalidating{false};
+        std::thread other([&] {
+            while (!stop_invalidating) {
+                s.InvalidateCaches();
+            }
+        });
+        std::vector<uint8_t> pages(4096);
+        bool all = true;
+        for (int i = 0; i < 50; i++) {
+            all = s.ReadMemory(kRam + 0x1003, pages.data(), static_cast<uint32_t>(pages.size())) && all;
+        }
+        stop_invalidating = true;
+        other.join();
+        CHECK(all);
+        CHECK(pages == expected);
+    }
+
     // Monitor output stays out of the handler
     std::string info;
     output.clear();
