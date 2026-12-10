@@ -529,6 +529,9 @@ bool RunUntilStop(DebugSession::StopInfo* stop, bool* breakpoints_changed) {
                 CurrentPc();
                 return true;
             case DebugSession::Wait::kError:
+                if (!session->IsBroken()) {
+                    PrintText(session->LastError());  // The target did not start
+                }
                 return false;
             case DebugSession::Wait::kTimeout:
                 break;

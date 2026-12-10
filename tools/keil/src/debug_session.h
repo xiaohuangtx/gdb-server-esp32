@@ -137,7 +137,8 @@ public:
     // Run control
     bool Step(StopInfo* stop);
     bool Resume();
-    // While running: waits up to timeout_ms for the target to stop
+    // While running: waits up to timeout_ms for the target to stop.
+    // kError: the connection failed (IsBroken), or the target did not start.
     Wait WaitForStop(int timeout_ms, StopInfo* stop);
     // While running: asks the target to stop; WaitForStop reports it
     bool Interrupt();

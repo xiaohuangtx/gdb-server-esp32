@@ -499,6 +499,15 @@ DebugSession::Wait DebugSession::WaitForStop(int timeout_ms, StopInfo* stop) {
         case GdbClient::Result::kPacket:
             break;
     }
+    if (!reply.empty() && reply[0] == 'E') {
+        // The server could not start the target (vCont;c answered with an
+        // error): it stays halted, nothing else comes
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        running_ = false;
+        InvalidateCaches();
+        last_error_ = i18n::Format(i18n::kErrCannotRun, {reply});
+        return Wait::kError;
+    }
     if (!ParseStopReply(reply, stop)) {
         return Wait::kTimeout;  // Not a stop reply: keep waiting
     }

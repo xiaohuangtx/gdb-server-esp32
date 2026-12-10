@@ -326,6 +326,9 @@ class Connection:
             reply = t.step()
             return reply or "T05"
         if s in ("vCont;c", "c"):
+            if self.server.fail_continue:
+                self.server.fail_continue = False
+                return "E01"  # As the firmware when the probe cannot reach the target
             self.run()
             return None
         if s.startswith("vFlashErase:"):
@@ -373,6 +376,9 @@ class Connection:
             return "OK"
         if self.watch:
             return "E01"
+        if cmd == "fail-continue":  # Test only: the next continue fails
+            self.server.fail_continue = True
+            return "OK"
         if cmd in ("reset halt", "reset run", "reset"):
             t.reset()
             if cmd == "reset halt":
@@ -414,6 +420,7 @@ class FakeGdbServer:
         self.written = 0
         self.detached = False
         self.no_target = False
+        self.fail_continue = False
         self.connections = []
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

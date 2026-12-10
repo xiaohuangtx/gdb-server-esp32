@@ -314,6 +314,17 @@ void TestSession(int port) {
     CHECK(stop.kind == DebugSession::StopKind::kInterrupted);
     CHECK_EQ(ReadWord(s, kRam + 0x2000), 0xA5A5A5A5u);
 
+    // The server cannot start the target (vCont;c answered E01): the Go
+    // ends, the target stays halted, the session goes on
+    std::string ignored;
+    CHECK(s.Monitor("fail-continue", &ignored));
+    CHECK(s.Resume());
+    CHECK(WaitStop(s, &stop, 1000) == DebugSession::Wait::kError);
+    CHECK(!s.IsRunning());
+    CHECK(!s.IsBroken());
+    CHECK(s.LastError().find("E01") != std::string::npos);
+    CHECK(s.ReadRegisters(&regs));
+
     // Monitor output stays out of the handler
     std::string info;
     output.clear();

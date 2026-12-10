@@ -127,6 +127,7 @@ enum Text {
     kErrConnectionLost,
     kErrBadRegisterReply,
     kErrStepFailed,
+    kErrCannotRun,  // {0} the server's reply
     kErrResetFailed,
     kErrNoFreeBreakpoint,
     kErrTargetRunning,
