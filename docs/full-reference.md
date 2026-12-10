@@ -505,7 +505,7 @@ python3 tools/skill/scripts/gdbs.py -h
 - 只支持 AP 0（单核 Cortex-M）；ADIv6、SWD multidrop（如 RP2040）、多核芯片暂不支持
 - ARMv8-M 的观察点只支持 1 / 2 / 4 字节
 - 不支持 semihosting
-- 故障分析：M3 / M4 等的 CFSR / HFSR 解读按 ARM 文档实现，还没有在实际芯片上验证。TrustZone（SecureFault、安全状态的栈帧）不分析
+- 故障分析：M3 的 CFSR / HFSR 解读已在 STM32F103 上实测，M4 / M7 / M33 等按 ARM 文档实现，还没有在实际芯片上验证。TrustZone（SecureFault、安全状态的栈帧）不分析
 - 串口透传：921600 及以下的波特率在 GPIO17 / 18 短接的环回测试中没有丢数据；2 Mbaud 偶尔丢几个字节（约十万分之一），3 Mbaud 约丢 2%，高速串口请先实测
 - 只在有 RTT 客户端连接或打开管理后台「RTT」页时才读取 RTT，其余时间目标的输出留在目标自己的缓冲区里（满了按目标的 RTT 模式丢弃或阻塞）
 - S2 / S3 使用全速 USB（12 Mbps），S31 使用高速 USB；CMSIS-DAP 命令包仍为 64 字节，单条命令往返约 0.2 ms。还没有实现 DAP_QueueCommands 和 SWO
