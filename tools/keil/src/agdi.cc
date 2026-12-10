@@ -12,6 +12,7 @@
 #include "rtt_printf.h"
 #include "setup_dialog.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -672,6 +673,33 @@ void PrintFlashTime() {
     PrintText(i18n::Format(i18n::kFlashLoadFinished, {clock}));
 }
 
+// Blocks come in any order and may overlap (a later one wins): each block
+// of the image is contiguous and apart from the others
+void AddToImage(DebugSession::Image* image, uint32_t start, const uint8_t* data, uint32_t length) {
+    uint64_t from = start;
+    uint64_t to = from + length;
+    std::vector<uint8_t> merged(data, data + length);
+    // Blocks that overlap or touch it are merged into it
+    auto it = image->upper_bound(start);
+    if (it != image->begin() && std::prev(it)->first + std::prev(it)->second.size() >= from) {
+        --it;
+    }
+    while (it != image->end() && it->first <= to) {
+        uint64_t at = it->first;
+        uint64_t end = at + it->second.size();
+        uint64_t new_from = std::min(from, at);
+        uint64_t new_to = std::max(to, end);
+        std::vector<uint8_t> bytes(new_to - new_from);
+        std::copy(it->second.begin(), it->second.end(), bytes.begin() + (at - new_from));
+        std::copy(merged.begin(), merged.end(), bytes.begin() + (from - new_from));  // Newer wins
+        merged.swap(bytes);
+        from = new_from;
+        to = new_to;
+        it = image->erase(it);
+    }
+    (*image)[static_cast<uint32_t>(from)] = std::move(merged);
+}
+
 DWORD FlashLoad() {
     if (!config.erase_all && !config.program && !config.verify && !config.reset_run) {
         MessageBoxText(i18n::Get(i18n::kNoFlashOperation), MB_OK);
@@ -684,12 +712,7 @@ DWORD FlashLoad() {
         block->many = 0;
     }
     while (block != nullptr && block->many != 0) {
-        auto it = image.empty() ? image.end() : std::prev(image.end());
-        if (it != image.end() && it->first + it->second.size() == block->start) {
-            it->second.insert(it->second.end(), block->image, block->image + block->many);
-        } else {
-            image[block->start].assign(block->image, block->image + block->many);
-        }
+        AddToImage(&image, block->start, block->image, block->many);
         block = static_cast<FLASHPARM*>(CallbackPointer(AG_CB_GETFLASHPARAM, block));
     }
 

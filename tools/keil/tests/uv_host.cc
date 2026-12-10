@@ -594,6 +594,25 @@ void TestFlashLoad(const std::string& target) {
     dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
     CHECK(output.find("No Algorithm found for 0x8010000 - 0x801000f") != std::string::npos);
     CHECK(output.find("Programming Done.") == std::string::npos);
+
+    // Blocks out of order and overlapping: merged, a later one wins
+    Block over{kFlash + 4000, std::vector<UC8>(2000, 0x77)};
+    flash_blocks = {b3, b1, over};
+    Connect(("-H127.0.0.1 -P" + target + " -FE0 -FP1 -FV1 -FR0").c_str(), true);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    CHECK_EQ(dll_AG_Init(AG_INITITEM | AG_INITFLASHLOAD, nullptr), 0);
+    CHECK_EQ(dll_AG_Init(AG_INITITEM | AG_STARTFLASHLOAD, nullptr), 0);
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
+    CHECK(output.find("Verify OK.") != std::string::npos);
+    Connect(("-H127.0.0.1 -P" + target + " -R1").c_str(), false);
+    CHECK_EQ(dll_AG_Init(AG_INITFEATURES, nullptr), 0);
+    U32 word = 0;
+    memcpy(&word, &b1.data[3996], 4);
+    CHECK_EQ(ReadWord(kFlash + 3996), word);
+    CHECK_EQ(ReadWord(kFlash + 4000), 0x77777777u);
+    CHECK_EQ(ReadWord(kFlash + 5996), 0x77777777u);
+    CHECK_EQ(ReadWord(kFlash + 0x8000), 0x33333333u);
+    dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
 }
 
 // Settings dialog: opened through DllUv3Cap, filled in and confirmed by a
