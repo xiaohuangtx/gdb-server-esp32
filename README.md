@@ -4,7 +4,7 @@
 
 - **无线即用**：Wi-Fi 上直接提供 GDB、SEGGER RTT、目标串口和 CMSIS-DAP（elaphureLink）。GDB/RTT 路径不依赖 OpenOCD。
 - **一线多用**：ESP32-S2 / S3 / S31 的原生 USB 可作为 CMSIS-DAP v2 探针，并同时提供目标 USB 虚拟串口。
-- **烧录更省事**：内置 STM32F0 / F1 / F3 驱动；其他芯片上传 CMSIS-Pack 中的 FLM 算法即可，GDB `load` 默认增量烧录。
+- **烧录更省事**：内置 STM32F0 / F1 / F2 / F3 / F4 / F7 / L4 / G0 / G4 / C0 驱动；其他芯片上传 CMSIS-Pack 中的 FLM 算法即可，GDB `load` 默认增量烧录。
 - **调试信息完整**：支持断点、观察点、寄存器/内存读写、RTT、串口透传和 HardFault 分析。
 - **适合自动化**：附带只依赖 Python 3 的 MCU 调试 skill，可被 AI Agent 或脚本直接调用。
 
@@ -218,7 +218,7 @@ http://gdb-a1b2c3.local/
 
 ## Flash 算法
 
-内置驱动支持 STM32F0 / F1 / F3 及兼容芯片。其他芯片可以从厂商 CMSIS-Pack 的 `Flash/` 目录取得 `.FLM` 文件，在管理后台「Flash 算法」页面上传。
+内置驱动支持 STM32F0 / F1 / F3（及报告相同 DEV_ID 的兼容芯片）、F2 / F4 / F7、L4 / L4+ / G0 / G4 / C0。其他芯片可以从厂商 CMSIS-Pack 的 `Flash/` 目录取得 `.FLM` 文件，在管理后台「Flash 算法」页面上传。
 
 上传时需要填写目标 RAM 起始地址和大小；算法代码、数据缓冲区和栈都会放在这段 RAM 中。上传后可以绑定当前芯片，设备之后会按芯片特征自动选择算法。
 
@@ -272,7 +272,7 @@ python3 tools/skill/scripts/gdbs.py -h
 
 - 只支持 AP 0；暂不支持 ADIv6、SWD multidrop 和多核芯片。
 - 暂不支持 semihosting、SWO 和 DAP_QueueCommands。
-- 内置 Flash 驱动仅覆盖 STM32F0 / F1 / F3，其他芯片需要 FLM。
+- 内置 Flash 驱动只覆盖上面几个 STM32 系列（不含 WB / WL / L0 / L1 / L5 / U5 / H7 等），其他芯片需要 FLM。
 - ARMv8-M TrustZone 和 SecureFault 尚未完整分析。
 - 高速串口和特殊目标芯片请先实测。
 

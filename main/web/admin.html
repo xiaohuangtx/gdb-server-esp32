@@ -573,7 +573,7 @@ a.tile:hover { border-color:var(--accent); }
         <div class="msg block" id="flistmsg"></div>
       </div>
       <details class="notes"><summary><svg class="i"><use href="#i-info"/></svg>选择顺序</summary>
-        <p>连接目标时按这个顺序选择烧录驱动：强制使用的算法 → 绑定了这颗芯片（规则命中）的算法 → 内置驱动（STM32F0 / F1 / F3）→ 默认算法（没设默认时取第一个没有规则的）。</p>
+        <p>连接目标时按这个顺序选择烧录驱动：强制使用的算法 → 绑定了这颗芯片（规则命中）的算法 → 内置驱动（STM32F0 / F1 / F2 / F3 / F4 / F7 / L4 / G0 / G4 / C0）→ 默认算法（没设默认时取第一个没有规则的）。</p>
         <p>最后一步会先检查算法的 Flash 和 RAM 地址在芯片上能不能读，读不了就跳过。修改后立即对目标生效；已连接的 GDB 要重新连接才能拿到新的 Flash 布局。</p>
       </details>
     </div>
