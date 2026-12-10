@@ -42,6 +42,17 @@ bool FlashLoader::Erase(uint32_t addr, uint32_t length) {
         return true;
     }
     uint64_t end = (uint64_t)addr + length;
+    // Everything: not past what this chip has, as FlmFlash::Erase does. An
+    // algorithm may cover bigger chips; their sectors here would only fault.
+    uint64_t flash_end = (uint64_t)flash_.GetStart() + flash_.GetSize();
+    if (addr <= flash_.GetStart() && end >= flash_end) {
+        uint64_t readable_end = (uint64_t)flash_.GetStart() + flash_.GetReadableSize();
+        if (readable_end < end) {
+            ESP_LOGI(TAG, "Erasing up to 0x%08lx: the debug port cannot read the flash after it",
+                     (unsigned long)readable_end);
+            end = readable_end;
+        }
+    }
     for (uint64_t a = addr; a < end;) {
         Sector sector;
         if (!LocateSector(a, &sector)) {
