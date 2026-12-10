@@ -95,20 +95,24 @@ uint32_t Crc32(const std::vector<uint8_t>& data) {
     return ~crc;
 }
 
+// The same algorithm: same code, flash layout and RAM. Not the name, which
+// may have been changed in the admin page; only older firmware, which does
+// not tell the CRC, needs it too.
 bool Same(const json::Value& item, const Request& request) {
     const flm::Algorithm& f = request.algorithm;
-    // Name and device as the record keeps them (cut to 63 bytes)
-    if (item["name"].String() != flm::CutUtf8(request.name, 63) ||
-        item["device"].String() != flm::CutUtf8(f.device, 63) || item["flash_start"].Number(-1) != f.start ||
+    // Device as the record keeps it (cut to 63 bytes)
+    if (item["device"].String() != flm::CutUtf8(f.device, 63) || item["flash_start"].Number(-1) != f.start ||
         item["flash_size"].Number(-1) != f.size || item["page_size"].Number(-1) != f.page ||
         item["image_size"].Number(-1) != f.image.size() || item["ram_start"].Number(-1) != request.ram_start ||
         item["ram_size"].Number(-1) != request.ram_size) {
         return false;
     }
-    // Another build of the same algorithm: same size, other code. Older
-    // firmware does not tell the CRC.
+    // Another build of the same algorithm has the same size, other code
     double crc = item["image_crc"].Number(-1);
-    return crc < 0 || crc == Crc32(f.image);
+    if (crc >= 0) {
+        return crc == Crc32(f.image);
+    }
+    return item["name"].String() == flm::CutUtf8(request.name, 63);
 }
 
 } // namespace
@@ -174,7 +178,7 @@ Result Upload(const Request& request, size_t language, const Callbacks& callback
         if (outcome != Outcome::kOk) {
             return fail(outcome, error);
         }
-        text = Format(language, i18n::kAlgorithmAlreadyStored, {std::to_string(result.id), request.name});
+        text = Format(language, i18n::kAlgorithmAlreadyStored, {std::to_string(result.id), (*same)["name"].String()});
     } else {
         double capacity = list["capacity"].Number();
         if (list["items"].items.size() >= capacity) {

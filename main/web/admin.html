@@ -2338,6 +2338,34 @@ function readFlmSettings() {
   return st;
 }
 const movedText = moved => moved && moved.length ? `（这颗芯片原来绑定在 ${moved.join('、')}，已移过来）` : '';
+// The algorithm already on the device that is this file with these RAM
+// settings: same code (CRC), flash layout and RAM. Not the name: it may
+// have been renamed here.
+function sameAlgorithm(flm, st) {
+  if (!flmData) return null;
+  const device = new TextDecoder().decode(utf8(flm.device, 63)), crc = crc32(flm.image);
+  return flmData.items.find(f => f.image_crc === crc && f.image_size === flm.image.length && f.device === device &&
+    f.flash_start === flm.start && f.flash_size === flm.size && f.page_size === flm.page &&
+    f.ram_start === st.ram_start && f.ram_size === st.ram_size) || null;
+}
+// Instead of a second copy: the rules of the form go to the one there, and
+// the chip is bound to it
+async function useSameAlgorithm(f, st, bind) {
+  const rule = r => ({ cpuid:r.cpuid, rom_id:r.rom_id, addr:r.addr, mask:r.mask, value:r.value });
+  const added = st.rules.filter(r => !f.rules.some(x => sameRule(x, r)));
+  if (added.length) {
+    if (f.rules.length + added.length > flmData.max_rules) throw new Error(`${f.name} 的规则会超过 ${flmData.max_rules} 条，请先删掉一些`);
+    await api('/api/flm', { method:'PUT', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ id:f.id, name:f.name, ram_start:f.ram_start, ram_size:f.ram_size, rules:f.rules.concat(added).map(rule) }) });
+  }
+  let text = `已有相同的算法 ${f.name}，没有重复上传` + (added.length ? `，已加上 ${added.length} 条规则` : '');
+  if (bind) {
+    try { text += '，已绑定当前芯片' + movedText((await postJson('/api/flm/bind', { id:f.id })).moved_from); }
+    catch (e) { resetFlmForm(); return show('fmsg', `${text}，但没有绑定芯片：${e.message}`); }
+  }
+  resetFlmForm();
+  show('fmsg', text, true);
+}
 $('fsave').onclick = async () => {
   let st;
   try { st = readFlmSettings(); } catch (e) { return show('fmsg', e.message); }
@@ -2351,6 +2379,13 @@ $('fsave').onclick = async () => {
       const record = buildFlmRecord(flmFile, st);
       if (flmData && record.byteLength > flmData.max_size) throw new Error(`算法太大（${bytes(record.byteLength)}，最大 ${bytes(flmData.max_size)}）`);
       const bind = $('fbind').checked && !$('fbind').disabled;
+      const same = sameAlgorithm(flmFile, st);
+      if (same && confirm(`调试器里已有相同的算法 #${same.id}「${same.name}」：代码、Flash 布局和 RAM 都一样，只是${same.name === st.name ? '要再存一份' : '名称不同'}。\n\n` +
+          `确定：不上传，${bind ? '把当前芯片绑定到它' : '用已有的这个'}${st.rules.length ? '，表单里的规则加到它上面' : ''}\n取消：仍然另存一份「${st.name}」`)) {
+        await useSameAlgorithm(same, st, bind);
+        loadFlm(); loadStatus();
+        return;
+      }
       const r = await api('/api/flm' + (bind ? '?bind=1' : ''), { method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:record });
       resetFlmForm();
       if (bind && !r.bound) show('fmsg', `已上传 ${st.name}，但没有绑定芯片：${r.bind_error}`);
