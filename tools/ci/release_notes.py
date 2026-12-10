@@ -128,6 +128,15 @@ def main() -> int:
     no_ota = sorted((s for s in sizes if not has_ota(partitions, s)), key=lambda s: int(s[:-1]))
 
     targets = list(TARGETS) + sorted({t for t, _, _ in firmware} - set(TARGETS))
+    tools = [(f, *TOOLS[f]) for f in TOOLS if (dist / f).exists()]
+    if tools:
+        print("## 工具\n")
+        print("| 工具 | 下载 | 说明 |")
+        print("|---|---|---|")
+        for f, name, desc in tools:
+            print(f"| {name} | {file_cell(f)} | {desc} |")
+        print()
+
     print("## 固件下载\n")
     print("点芯片名展开固件列表，按模组型号选择：型号里 `N` 后面的数字是 Flash 大小（MB），`R` 后面的是 PSRAM 大小。"
           "没列出的板子按 Flash 大小选；板子的 Flash 比分区表大也能用，只是多出来的空间用不上。\n")
@@ -179,14 +188,6 @@ def main() -> int:
     print("- **ESP32-S31** 在 ESP-IDF v6.1 中还是预览支持，固件未经实测")
     print()
 
-    tools = [(f, *TOOLS[f]) for f in TOOLS if (dist / f).exists()]
-    if tools:
-        print("## 工具\n")
-        print("| 工具 | 下载 | 说明 |")
-        print("|---|---|---|")
-        for f, name, desc in tools:
-            print(f"| {name} | {file_cell(f)} | {desc} |")
-        print()
     return 0
 
 
