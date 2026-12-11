@@ -532,6 +532,12 @@ bool GdbServer::HandlePacket(std::string& packet) {
                 return true;
             }
             size_t data_start = end + 1 - packet.c_str();
+            // The packet holds at least a character per byte: a larger length
+            // is a broken packet, and allocating it could exhaust the heap
+            if (length > packet.size() - data_start) {
+                connection_->Send("E01");
+                return true;
+            }
             std::vector<uint8_t> data(length);
             if (packet[0] == 'M') {
                 if (HexDecode(packet.c_str() + data_start, packet.size() - data_start, data.data(), length) != length) {
