@@ -67,7 +67,8 @@ private:
 
     // Each returns the response length; *consumed is set to the request length
     size_t Command(const uint8_t* request, size_t length, uint8_t* response, size_t capacity, size_t* consumed);
-    size_t Info(uint8_t id, uint8_t* response);
+    // capacity: at least kMinCommandRoom - 1
+    size_t Info(uint8_t id, uint8_t* response, size_t capacity);
     size_t Transfer(const uint8_t* request, size_t length, uint8_t* response, size_t capacity, size_t* consumed);
     size_t TransferBlock(const uint8_t* request, size_t length, uint8_t* response, size_t capacity,
                          size_t* consumed);

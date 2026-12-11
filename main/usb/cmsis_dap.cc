@@ -48,6 +48,9 @@ static constexpr uint8_t kDpAbortWrite = 0x00;
 // DAP_SWJ_Pins: longest wait for the pins to settle
 static constexpr uint32_t kMaxPinWaitUs = 3 * 1000 * 1000;
 
+// DAP_ExecuteCommands: response room needed to run one more command
+static constexpr size_t kMinCommandRoom = 4;
+
 static uint16_t GetU16(const uint8_t* p) {
     return p[0] | (p[1] << 8);
 }
@@ -162,6 +165,13 @@ size_t CmsisDap::CommandLength(const uint8_t* request, size_t length) {
             }
             size_t end = 2;
             for (uint8_t i = 0; i < request[1]; i++) {
+                // Not nested (as in the reference implementation): each level
+                // would recurse, a few bytes each, until the stack overflows.
+                // Its length is unknown: takes the rest like an unsupported
+                // command (0 would wait for more bytes that never make it whole)
+                if (end < length && (request[end] == kDapQueueCommands || request[end] == kDapExecuteCommands)) {
+                    return length;
+                }
                 size_t n = CommandLength(request + end, length - end);
                 if (n == 0) {
                     return 0;
@@ -231,7 +241,7 @@ size_t CmsisDap::Command(const uint8_t* request, size_t length, uint8_t* respons
                 break;
             }
             *consumed = 2;
-            return 1 + Info(request[1], response + 1);
+            return 1 + Info(request[1], response + 1, capacity - 1);
 
         case kDapHostStatus:
             *consumed = 3;
@@ -384,12 +394,19 @@ size_t CmsisDap::Command(const uint8_t* request, size_t length, uint8_t* respons
             uint8_t count = request[1];
             size_t in = 2;
             size_t out = 2;
-            response[1] = count;
-            for (uint8_t i = 0; i < count && in < length && out < capacity; i++) {
+            uint8_t done = 0;
+            // Room for the largest fixed response (and the headers of the
+            // others, which check the rest themselves)
+            while (done < count && in < length && capacity - out >= kMinCommandRoom) {
+                if (request[in] == kDapQueueCommands || request[in] == kDapExecuteCommands) {
+                    break;  // Not nested, see CommandLength()
+                }
                 size_t used = 0;
                 out += Command(request + in, length - in, response + out, capacity - out, &used);
                 in += used;
+                done++;
             }
+            response[1] = done;
             *consumed = in;
             return out;
         }
@@ -402,10 +419,10 @@ size_t CmsisDap::Command(const uint8_t* request, size_t length, uint8_t* respons
     return 1;
 }
 
-size_t CmsisDap::Info(uint8_t id, uint8_t* response) {
+size_t CmsisDap::Info(uint8_t id, uint8_t* response, size_t capacity) {
     // response[0]: length of what follows
     auto string = [&](const char* text) {
-        size_t length = std::min(strlen(text) + 1, packet_size_ - 3);
+        size_t length = std::min({strlen(text) + 1, packet_size_ - 3, capacity - 1});
         memcpy(response + 1, text, length);
         response[length] = '\0';
         response[0] = length;
