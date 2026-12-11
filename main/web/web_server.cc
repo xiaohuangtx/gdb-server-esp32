@@ -948,6 +948,9 @@ esp_err_t WebServer::HandleSetAccess(httpd_req_t* req) {
     cJSON* hours = cJSON_GetObjectItem(json, "hours");
     cJSON* whitelist = cJSON_GetObjectItem(json, "whitelist");
     cJSON* services = cJSON_GetObjectItem(json, "services");
+    // Taken out now: the JSON is freed before the settings are saved
+    bool set_hours = hours != nullptr;
+    int hours_value = cJSON_IsNumber(hours) ? hours->valueint : 0;
 
     // Validate everything before saving anything
     std::string error;
@@ -1003,8 +1006,8 @@ esp_err_t WebServer::HandleSetAccess(httpd_req_t* req) {
     if (!error.empty()) {
         return SendError(req, "400 Bad Request", error);
     }
-    if (hours != nullptr) {
-        access.SetGrantHours(hours->valueint);
+    if (set_hours) {
+        access.SetGrantHours(hours_value);
     }
     for (const auto& [service, enabled] : switches) {
         access.SetServiceEnabled(service, enabled);
