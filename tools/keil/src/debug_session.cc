@@ -43,9 +43,12 @@ bool ParseRegister(const std::string& hex, size_t pos, int bytes, uint64_t* valu
     return true;
 }
 
-// Peripherals and system space: read exactly what is asked, never cached
+// Peripherals, external memory and system space: read exactly what is
+// asked, never cached. External memory (FSMC/FMC 0x60000000-0x9FFFFFFF)
+// is often an LCD, NAND or FPGA whose reads have side effects (an LCD's
+// GRAM pointer moves on), not only RAM.
 bool IsVolatile(uint32_t address) {
-    return (address >= 0x40000000 && address < 0x60000000) || address >= 0xA0000000;
+    return address >= 0x40000000;
 }
 
 uint32_t ParseNumber(const std::string& text, size_t pos) {
