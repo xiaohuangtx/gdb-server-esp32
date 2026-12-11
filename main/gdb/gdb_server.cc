@@ -1211,13 +1211,28 @@ FlashLoader* GdbServer::GetFlashLoader() {
 bool GdbServer::FlashErase(uint32_t addr, uint32_t length) {
     std::lock_guard<std::recursive_mutex> lock(Probe::GetInstance().GetMutex());
     FlashLoader* loader = GetFlashLoader();
-    return loader != nullptr && loader->Erase(addr, length);
+    if (loader == nullptr) {
+        return false;
+    }
+    if (!loader->Erase(addr, length)) {
+        // GDB gives up the load: put the target back now, not at the next one
+        FlashAbort();
+        return false;
+    }
+    return true;
 }
 
 bool GdbServer::FlashWrite(uint32_t addr, const uint8_t* data, size_t length) {
     std::lock_guard<std::recursive_mutex> lock(Probe::GetInstance().GetMutex());
     FlashLoader* loader = GetFlashLoader();
-    return loader != nullptr && loader->Write(addr, data, length);
+    if (loader == nullptr) {
+        return false;
+    }
+    if (!loader->Write(addr, data, length)) {
+        FlashAbort();
+        return false;
+    }
+    return true;
 }
 
 bool GdbServer::FlashDone() {

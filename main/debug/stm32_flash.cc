@@ -580,12 +580,13 @@ bool Stm32Flash::Program(uint32_t addr, const uint8_t* data, size_t length) {
         if (!fall_back) {
             return false;
         }
-        // The loop could not run: the flash may be fine, the RAM not
-        stub_usable_ = false;
+        // The loop could not run: the flash may be fine, the RAM not. Only the
+        // F1 kind can do without it (ProgramDirect knows only its registers).
         if (family_.kind != Kind::kF1) {
             ESP_LOGE(TAG, "Programming from RAM at 0x%08lx failed", (unsigned long)kRamStart);
             return false;
         }
+        stub_usable_ = false;
         ESP_LOGW(TAG, "Programming from RAM failed, programming through the debug port (slower)");
         if (!ClearFlags()) {
             return false;
