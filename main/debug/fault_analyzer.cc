@@ -42,8 +42,10 @@ static bool IsDeviceRegion(uint32_t addr) {
     return (addr >= 0x40000000 && addr < 0x60000000) || addr >= 0xA0000000;
 }
 
+// Bit 1 is reserved, 0 on v6-M, v7-M and v8-M: rules out 0xFFFFFFFF (stack
+// fill, erased flash) when the stack is searched for one
 static bool IsExcReturn(uint32_t value) {
-    return (value & 0xFFFFFF80) == 0xFFFFFF80;
+    return (value & 0xFFFFFF82) == 0xFFFFFF80;
 }
 
 static bool IsThumb32(uint16_t first) {
