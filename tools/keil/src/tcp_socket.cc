@@ -152,8 +152,12 @@ std::string LocalName(const std::string& host) {
     return lower.size() > 6 && lower.compare(lower.size() - 6, 6, ".local") == 0 ? lower : std::string();
 }
 
+// mdns_address: the mDNS address used ("" if none); from_cache: it was a
+// remembered one rather than an answer now
 int Resolve(const std::string& host, const std::string& service, const struct addrinfo* hints,
-            struct addrinfo** list) {
+            struct addrinfo** list, std::string* mdns_address, bool* from_cache) {
+    mdns_address->clear();
+    *from_cache = false;
     std::string lower = LocalName(host);
     if (!lower.empty()) {
         std::string address;
@@ -162,6 +166,7 @@ int Resolve(const std::string& host, const std::string& service, const struct ad
             auto it = mdns_cache.find(lower);
             if (it != mdns_cache.end()) {
                 address = it->second;
+                *from_cache = true;
             }
         }
         if (address.empty() && mdns::Resolve(lower, 1500, &address)) {
@@ -169,8 +174,10 @@ int Resolve(const std::string& host, const std::string& service, const struct ad
             mdns_cache[lower] = address;
         }
         if (!address.empty() && getaddrinfo(address.c_str(), service.c_str(), hints, list) == 0 && *list != nullptr) {
+            *mdns_address = address;
             return 0;
         }
+        *from_cache = false;
     }
     return getaddrinfo(host.c_str(), service.c_str(), hints, list) == 0 && *list != nullptr ? 0 : -1;
 }
@@ -193,15 +200,44 @@ bool TcpSocket::Connect(const std::string& host, int port, int timeout_ms, std::
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
-    struct addrinfo* list = nullptr;
     std::string service = std::to_string(port);
-    if (Resolve(host, service, &hints, &list) != 0) {
-        *error = i18n::Format(i18n::kErrCannotResolve, {host});
-        return false;
+    std::string failed;  // Remembered mDNS address that did not connect
+    for (int attempt = 0; attempt < 2; attempt++) {
+        struct addrinfo* list = nullptr;
+        std::string address;
+        bool from_cache = false;
+        if (Resolve(host, service, &hints, &list, &address, &from_cache) != 0) {
+            *error = i18n::Format(i18n::kErrCannotResolve, {host});
+            return false;
+        }
+        // Asked again, the debugger has the same address: it is not there
+        if (attempt > 0 && address == failed) {
+            freeaddrinfo(list);
+            break;
+        }
+        bool connected = ConnectTo(list, timeout_ms);
+        freeaddrinfo(list);
+        if (connected) {
+            error->clear();
+            return true;
+        }
+        // The debugger may have a new address (DHCP): forget this one, and
+        // if it was a remembered one, ask mDNS and try again right away
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex);
+            mdns_cache.erase(LocalName(host));
+        }
+        if (!from_cache) {
+            break;
+        }
+        failed = address;
     }
-
     *error = i18n::Format(i18n::kErrCannotConnect, {host + ":" + service});
-    for (struct addrinfo* ai = list; ai != nullptr; ai = ai->ai_next) {
+    return false;
+}
+
+bool TcpSocket::ConnectTo(const struct addrinfo* list, int timeout_ms) {
+    for (const struct addrinfo* ai = list; ai != nullptr; ai = ai->ai_next) {
         SocketHandle fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd == kInvalid) {
             continue;
@@ -223,19 +259,11 @@ bool TcpSocket::Connect(const std::string& host, int port, int timeout_ms, std::
             setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&one), sizeof(one));
             SetLiveness(fd);
             fd_ = fd;
-            break;
+            return true;
         }
         CloseHandle(fd);
     }
-    freeaddrinfo(list);
-    if (fd_ == kInvalid) {
-        // The debugger may have a new address: ask mDNS again next time
-        std::lock_guard<std::mutex> lock(cache_mutex);
-        mdns_cache.erase(LocalName(host));
-        return false;
-    }
-    error->clear();
-    return true;
+    return false;
 }
 
 void TcpSocket::Close() {

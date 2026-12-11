@@ -12,6 +12,8 @@ using SocketHandle = SOCKET;
 using SocketHandle = int;
 #endif
 
+struct addrinfo;
+
 // Winsock needs starting once (nothing elsewhere)
 void EnsureNetworkStarted();
 
@@ -36,6 +38,8 @@ public:
     int Receive(void* buffer, size_t length, int timeout_ms);
 
 private:
+    // Tries each address; fd_ set on success
+    bool ConnectTo(const struct addrinfo* list, int timeout_ms);
     SocketHandle fd_ = kInvalid;
 
 #ifdef _WIN32
