@@ -793,7 +793,9 @@ function single(fn) {
 function show(id, text, ok) { const e = $(id); e.textContent = text; e.classList.remove('ok', 'err'); e.classList.add(ok ? 'ok' : 'err'); }
 // Neither success nor failure, e.g. waiting
 function note(id, text) { const e = $(id); e.textContent = text; e.classList.remove('ok', 'err'); }
-function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+// For text and for attribute values (quotes too: a device name from a .pack may hold one)
+const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+function esc(s) { return (s == null ? '' : String(s)).replace(/[&<>"']/g, c => ESC[c]); }
 // Label / value cells; a third item 'mono' shows the value in a fixed-width font
 function kv(items) {
   return items.map(([k, v, m]) => `<div class="stat"><div class="k">${k}</div><div class="v${m ? ' mono' : ''}">${esc(v)}</div></div>`).join('');
