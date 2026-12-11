@@ -131,10 +131,18 @@ if a.line:
     r = request(ctl, {"op": "send", "line": a.line})
     if not r.get("ok"):
         sys.exit("error: %s" % r.get("error"))
+# rtt_tool.py 给发出的命令记的 "### sent 'status\n'" 不算目标的应答：-w 不在这种行里找(照样打印)
+SENT = re.compile(r"\d\d:\d\d:\d\d\.\d+ (?:\S+ )?### sent ")
+
+
+def replies(text):
+    return "\n".join(l for l in text.splitlines() if not SENT.match(l))
+
+
 deadline = time.time() + a.timeout
 hit = False
 while time.time() < deadline:
-    if a.wait and re.search(a.wait, tail.poll()):
+    if a.wait and re.search(a.wait, replies(tail.poll())):
         hit = True
         break
     time.sleep(0.2)

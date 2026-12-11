@@ -62,6 +62,13 @@ class Collector(unittest.TestCase):
         self.assertIn("### sent '状态 中文\\n'", out)
         self.assertNotIn("tick", out)
 
+    def test_wait_ignores_sent_echo(self):
+        # 日志里自己记的 "### sent 'abc\n'" 不算应答：目标只回 "echo: abc"，等 "sent 'abc" 要超时
+        self.collector()
+        rc, out = self.cmd("abc", "-w", "sent 'abc", "-t", "1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("### sent 'abc\\n'", out)
+
     def test_hex(self):
         self.collector()
         rc, out = self.cmd("hex:41 42 0a", "-w", "echo: AB", "-t", "5", "-x", "tick")
