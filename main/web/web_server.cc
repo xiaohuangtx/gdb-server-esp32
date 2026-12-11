@@ -323,6 +323,11 @@ bool WebServer::IsAuthorized(httpd_req_t* req) {
 }
 
 bool WebServer::CheckAuth(httpd_req_t* req) {
+    if (IsCrossSiteRequest(req)) {
+        ESP_LOGW(TAG, "Refused a cross-site %s %s", http_method_str(static_cast<httpd_method_t>(req->method)), req->uri);
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Cross-site request refused");
+        return false;
+    }
     if (IsAuthorized(req)) {
         // An action (programming, OTA, settings ...) rather than the page's
         // polling: out of Wi-Fi power save before its body comes in

@@ -86,6 +86,10 @@ esp_err_t ConfigPortal::Redirect(httpd_req_t* req) {
 }
 
 bool ConfigPortal::CheckConfigMode(httpd_req_t* req) {
+    if (IsCrossSiteRequest(req)) {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Cross-site request refused");
+        return false;
+    }
     if (WifiService::GetInstance().IsInWifiConfigMode()) {
         return true;
     }

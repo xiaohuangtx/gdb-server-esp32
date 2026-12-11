@@ -25,6 +25,14 @@ const char* GetJsonString(cJSON* json, const char* key);
 // or application/octet-stream without a CORS preflight, which is never answered.
 bool HasContentType(httpd_req_t* req, const char* type);
 
+// A state-changing request (not GET) that a page of another site made the
+// browser send. Such a page can post a form without a preflight, and the
+// browser adds the saved password: endpoints without a JSON body would
+// otherwise run (reboot, Wi-Fi config mode, reset ...). Requests without
+// Sec-Fetch-Site and Origin are not from a browser (gdbs.py, the Keil
+// driver, curl) and pass.
+bool IsCrossSiteRequest(httpd_req_t* req);
+
 // httpd_req_recv() may return less than asked for
 bool RecvExact(httpd_req_t* req, char* buffer, size_t length);
 // Settings and Wi-Fi credentials are small

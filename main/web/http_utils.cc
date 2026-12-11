@@ -2,6 +2,7 @@
 #include "wifi_service.h"
 
 #include <cstring>
+#include <string>
 #include <strings.h>
 
 static constexpr int kMaxRecvTimeouts = 3;
@@ -45,6 +46,32 @@ bool HasContentType(httpd_req_t* req, const char* type) {
     }
     size_t length = strlen(type);
     return strncasecmp(value, type, length) == 0 && (value[length] == '\0' || value[length] == ';');
+}
+
+// "" if missing or too long
+static std::string GetShortHeader(httpd_req_t* req, const char* name) {
+    char value[128];
+    if (httpd_req_get_hdr_value_str(req, name, value, sizeof(value)) != ESP_OK) {
+        return "";
+    }
+    return value;
+}
+
+bool IsCrossSiteRequest(httpd_req_t* req) {
+    if (req->method == HTTP_GET || req->method == HTTP_HEAD || req->method == HTTP_OPTIONS) {
+        return false;
+    }
+    // Browsers since 2020-2023
+    std::string site = GetShortHeader(req, "Sec-Fetch-Site");
+    if (!site.empty()) {
+        return site != "same-origin" && site != "none";
+    }
+    // Older ones send Origin with every cross-origin POST
+    std::string origin = GetShortHeader(req, "Origin");
+    if (origin.empty()) {
+        return false;
+    }
+    return origin != "http://" + GetShortHeader(req, "Host");
 }
 
 bool RecvExact(httpd_req_t* req, char* buffer, size_t length) {
