@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 
 bool TextRing::Init(size_t psram_size, size_t internal_size) {
     if (buffer_ != nullptr) {
@@ -67,9 +68,15 @@ void TextRing::Append(const char* data, size_t length, int64_t time_us) {
     }
     taskENTER_CRITICAL(&lock_);
     if (buffer_ != nullptr) {
-        for (size_t i = 0; i < length; i++) {
-            buffer_[total_++ % size_] = data[i];
-        }
+        // At most two copies: this runs with interrupts off (UART at
+        // Mbaud), a 64-bit division per byte would keep them off too long
+        size_t skip = length > size_ ? length - size_ : 0;  // Overwritten anyway
+        size_t n = length - skip;
+        size_t pos = (total_ + skip) % size_;
+        size_t first = std::min(n, size_ - pos);
+        memcpy(buffer_ + pos, data + skip, first);
+        memcpy(buffer_, data + skip + first, n - first);
+        total_ += length;
     }
     taskEXIT_CRITICAL(&lock_);
 }
@@ -158,9 +165,10 @@ TextRing::ReadResult TextRing::Read(uint64_t since, bool raw_bytes) {
     for (uint64_t pos = start; pos < total; pos += kChunk) {
         size_t n = std::min<uint64_t>(kChunk, total - pos);
         taskENTER_CRITICAL(&lock_);
-        for (size_t i = 0; i < n; i++) {
-            chunk[i] = buffer_[(pos + i) % size_];
-        }
+        size_t offset = pos % size_;
+        size_t first = std::min(n, size_ - offset);
+        memcpy(chunk, buffer_ + offset, first);
+        memcpy(chunk + first, buffer_, n - first);
         taskEXIT_CRITICAL(&lock_);
         raw.append(chunk, n);
     }
