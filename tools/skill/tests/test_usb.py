@@ -74,6 +74,33 @@ class Usb(unittest.TestCase):
         self.assertIn("没在运行", out)
 
 
+@unittest.skipIf(os.name == "nt", "要 shell 脚本")
+class UsbServerVersion(unittest.TestCase):
+    def run_with(self, version):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "openocd")
+            with open(fake, "w") as f:  # 假的 openocd：只答 --version，真启动时立即退出
+                f.write("#!/bin/sh\n[ \"$1\" = --version ] && { echo 'Open On-Chip Debugger %s' >&2; exit 0; }\n"
+                        "echo started; exit 3\n" % version)
+            os.chmod(fake, 0o755)
+            env = script_env(PATH=d + os.pathsep + os.environ.get("PATH", ""), GDBS_OCD_TCL_PORT=1)
+            p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "gdbs.py"), "--usb", "usb-server",
+                                "--target", "x.cfg"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               timeout=30)
+            return p.returncode, p.stdout.decode("utf-8", "replace")
+
+    def test_old_refused(self):
+        rc, out = self.run_with("0.11.0")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("0.11.0 太旧", out)
+        self.assertNotIn("started", out)
+
+    def test_new_and_dev_accepted(self):
+        for version in ("0.12.0", "0.11.0+dev-00123-gabcdef", "xPack Open On-Chip Debugger 0.12.0+dev"):
+            rc, out = self.run_with(version)
+            self.assertIn("started", out, version)
+
+
 @unittest.skipIf(os.name == "nt", "要 POSIX 信号和 shell 脚本")
 class UsbServerCleanup(unittest.TestCase):
     def test_sigterm_takes_openocd_along(self):
@@ -81,7 +108,8 @@ class UsbServerCleanup(unittest.TestCase):
             pidfile = os.path.join(d, "openocd.pid")
             fake = os.path.join(d, "openocd")
             with open(fake, "w") as f:  # 假的 openocd：记下自己的 pid，一直睡
-                f.write("#!/bin/sh\necho $$ > '%s'\nexec sleep 300\n" % pidfile)
+                f.write("#!/bin/sh\n[ \"$1\" = --version ] && { echo 'Open On-Chip Debugger 0.12.0' >&2; exit 0; }\n"
+                        "echo $$ > '%s'\nexec sleep 300\n" % pidfile)
             os.chmod(fake, 0o755)
             env = script_env(PATH=d + os.pathsep + os.environ.get("PATH", ""), GDBS_OCD_TCL_PORT=1)
             p = subprocess.Popen([sys.executable, "-I", os.path.join(SCRIPTS, "gdbs.py"), "--usb", "usb-server",

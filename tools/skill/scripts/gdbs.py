@@ -1158,6 +1158,20 @@ def cmd_gdb(p, a):
     sys.exit(run_gdb(resolve_ip(p.host), p.port, a.elf, a.cmds, a.timeout).returncode)
 
 
+def openocd_too_old(openocd):
+    """OpenOCD 0.12 起才有用到的 Tcl read_memory/write_memory 和 adapter serial：旧版返回它的版本号，
+    够新或看不出来(含 0.11.0+dev 之类的开发版)返回 None"""
+    try:
+        out = subprocess.run([openocd, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             timeout=10).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"Open On-Chip Debugger v?(\d+)\.(\d+)\.(\d+)(\S*)", out)
+    if not m or "dev" in m.group(4) or (int(m.group(1)), int(m.group(2))) >= (0, 12):
+        return None
+    return "%s.%s.%s" % m.group(1, 2, 3)
+
+
 def cmd_usb_server(p, a):
     """前台运行 OpenOCD；找到 RTT 控制块之前一直重试 rtt start。--stop 让正在运行的那个退出"""
     tcl_port = env_port("GDBS_OCD_TCL_PORT", "6666")
@@ -1177,6 +1191,10 @@ def cmd_usb_server(p, a):
     if not openocd:
         die("找不到 openocd：macOS brew install open-ocd；Linux 用发行版的 openocd 包；"
             "Windows 下载 xPack OpenOCD 并把 bin 加进 PATH。网络方式不需要 OpenOCD")
+    old = openocd_too_old(openocd)
+    if old:
+        die("OpenOCD %s 太旧，要 0.12 或更新(Ubuntu 22.04 等发行版自带的是 0.11)：改装 xPack OpenOCD "
+            "(github.com/xpack-dev-tools/openocd-xpack)，把它的 bin 放到 PATH 前面" % old)
     target = a.target or os.environ.get("GDBS_OCD_TARGET")
     if not target:
         die("要给目标配置：--target target/stm32f0x.cfg 或 GDBS_OCD_TARGET(OpenOCD scripts/target/ 下)")

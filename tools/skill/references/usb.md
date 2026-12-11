@@ -4,7 +4,7 @@
 
 ## 安装和权限
 
-- **OpenOCD**：macOS `brew install open-ocd`；Linux 用发行版的 `openocd` 包；Windows 下载 xPack OpenOCD，把它的 `bin` 目录加进 PATH。要 0.11 或更新的版本（从 0.11 起支持 CMSIS-DAP v2 和 RTT）。
+- **OpenOCD**：macOS `brew install open-ocd`；Linux 用发行版的 `openocd` 包；Windows 下载 xPack OpenOCD，把它的 `bin` 目录加进 PATH。要 0.12 或更新的版本（脚本用到 0.12 才有的 `read_memory`/`write_memory` 和 `adapter serial`）；发行版自带的太旧时（如 Ubuntu 22.04 的 0.11）改装 xPack OpenOCD，`usb-server` 启动时会检查。
 - **Windows**：调试器自带 WinUSB 描述符（MS OS 2.0），Windows 8.1 及以上插上就能用，不用装驱动；串口是 COMn。
 - **Linux**：普通用户访问 USB 要 udev 规则（OpenOCD 包里的 `60-openocd.rules`，或自己加一条 `ATTRS{idVendor}=="303a", ATTRS{idProduct}=="4010", MODE="0666"`）；串口 `/dev/ttyACMn` 要用户在 `dialout`（有的发行版是 `uucp`）组里。
 - **macOS**：不用驱动，串口是 `/dev/cu.usbmodem*`。
