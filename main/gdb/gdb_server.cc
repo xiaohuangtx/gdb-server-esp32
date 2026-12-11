@@ -28,6 +28,10 @@ static constexpr int kPollIntervalMs = 10;
 // Read-only sessions besides the primary one. A further one replaces the
 // oldest (e.g. one left over after Wi-Fi dropped it).
 static constexpr size_t kMaxWatchSessions = 2;
+// A client whose connection stopped taking data (Wi-Fi gone, laptop asleep)
+// for this long is dropped: replies are often sent with the probe locked, so
+// a blocked send() would hold up RTT, the web page and USB with it
+static constexpr int kSendTimeoutS = 10;
 // Memory read per piece for qCRC
 static constexpr uint32_t kCrcChunk = 1024;
 
@@ -176,6 +180,8 @@ void GdbServer::AcceptClients() {
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+        struct timeval send_timeout = {.tv_sec = kSendTimeoutS, .tv_usec = 0};
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
 
         sessions_.push_back(std::make_unique<Session>(fd, client));
         Session& session = *sessions_.back();

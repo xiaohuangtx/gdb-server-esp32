@@ -26,8 +26,9 @@ public:
     // Turned on after answering QStartNoAckMode
     void SetNoAck(bool no_ack) { no_ack_ = no_ack; }
     int GetFd() const { return fd_; }
-    // Received bytes not read yet: select() on the socket will not show them
-    bool HasBufferedData() const { return buffer_pos_ < buffer_len_; }
+    // Received bytes not read yet, or a send failed: select() on the socket
+    // will not show them, Read reports them (the failure as kClosed)
+    bool HasBufferedData() const { return failed_ || buffer_pos_ < buffer_len_; }
 
     // "}" x  ->  x ^ 0x20, in place
     static void Unescape(std::string& data, size_t from);
@@ -41,6 +42,8 @@ private:
 
     int fd_;
     bool no_ack_ = false;
+    // A send failed (timed out): the connection is done, the session is closed
+    bool failed_ = false;
     uint8_t buffer_[512];
     size_t buffer_pos_ = 0;
     size_t buffer_len_ = 0;

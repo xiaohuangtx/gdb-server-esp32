@@ -5,6 +5,8 @@
 #include <esp_log.h>
 #include <lwip/sockets.h>
 
+#include <cerrno>
+
 #define TAG "GdbConnection"
 
 // Once a packet has started, the rest must follow within this time
@@ -13,6 +15,9 @@ static constexpr int kAckTimeoutMs = 2000;
 static constexpr int kMaxResends = 3;
 
 int GdbConnection::ReadByte(int timeout_ms) {
+    if (failed_) {
+        return -2;
+    }
     if (buffer_pos_ < buffer_len_) {
         return buffer_[buffer_pos_++];
     }
@@ -40,10 +45,18 @@ int GdbConnection::ReadByte(int timeout_ms) {
 }
 
 bool GdbConnection::WriteAll(const char* data, size_t length) {
+    if (failed_) {
+        return false;
+    }
     WifiService::GetInstance().NoteActivity();
     while (length > 0) {
         int n = send(fd_, data, length, 0);
         if (n <= 0) {
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                ESP_LOGW(TAG, "Client stopped taking data, closing");
+            }
+            // Replies whose result is not checked must not each wait again
+            failed_ = true;
             return false;
         }
         data += n;
