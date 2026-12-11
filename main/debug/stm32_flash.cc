@@ -430,7 +430,7 @@ void Stm32Flash::LogError(uint32_t sr, uint32_t addr) const {
     }
 }
 
-bool Stm32Flash::WaitReady(int timeout_ms, uint32_t addr) {
+bool Stm32Flash::WaitReady(int timeout_ms, uint32_t addr, bool check_errors) {
     const Controller& controller = ControllerOf(family_.kind);
     uint32_t busy = BusyMask(family_);
     int64_t start = esp_timer_get_time();
@@ -458,7 +458,7 @@ bool Stm32Flash::WaitReady(int timeout_ms, uint32_t addr) {
     if (sr & controller.clear) {
         dap_.Write32(Reg(controller.sr), sr & controller.clear);
     }
-    if (sr & controller.errors) {
+    if (check_errors && (sr & controller.errors)) {
         LogError(sr, addr);
         return false;
     }
@@ -486,7 +486,9 @@ bool Stm32Flash::FlushCaches() {
 
 bool Stm32Flash::Erase(uint32_t addr, uint32_t length) {
     const Controller& controller = ControllerOf(family_.kind);
-    if (!Unlock() || !WaitReady(controller.erase_timeout_ms) || !ClearFlags()) {
+    // Flags left from before (the application, an earlier failure) are not
+    // errors of this operation: only wait, they are cleared
+    if (!Unlock() || !WaitReady(controller.erase_timeout_ms, kFlashStart, false)) {
         return false;
     }
     uint64_t end = (uint64_t)addr + length;
@@ -565,7 +567,9 @@ bool Stm32Flash::Program(uint32_t addr, const uint8_t* data, size_t length) {
     if (addr % controller.unit != 0 || length % controller.unit != 0) {
         return false;
     }
-    if (!Unlock() || !WaitReady(controller.erase_timeout_ms) || !ClearFlags()) {
+    // Flags left from before (the application, an earlier failure) are not
+    // errors of this operation: only wait, they are cleared
+    if (!Unlock() || !WaitReady(controller.erase_timeout_ms, kFlashStart, false)) {
         return false;
     }
     if (stub_usable_) {

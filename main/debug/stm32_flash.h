@@ -68,7 +68,8 @@ private:
     bool ClearFlags();
     // Waits for the busy bits to clear, then checks and clears the error
     // flags. addr: for the message.
-    bool WaitReady(int timeout_ms, uint32_t addr = kFlashStart);
+    // Waits while busy and clears the flags; check_errors: fails on error flags
+    bool WaitReady(int timeout_ms, uint32_t addr = kFlashStart, bool check_errors = true);
     void LogError(uint32_t sr, uint32_t addr) const;
     // Instruction / data caches (ART) of the F4 and L4 kinds: they may hold
     // what the flash read before it was erased or programmed
