@@ -281,6 +281,8 @@ bool CortexM::GetHaltReason(HaltReason* reason) {
     reason->vector_catch = dfsr & kDfsrVcatch;
     reason->external = dfsr & kDfsrExternal;
     if (dfsr & kDfsrDwtTrap) {
+        // Reading FUNCTION clears MATCHED: every one is read, or one that hit
+        // together with the reported one would be reported at the next trap
         for (int i = 0; i < num_watchpoints_; i++) {
             if (!watchpoints_[i].used) {
                 continue;
@@ -289,11 +291,10 @@ bool CortexM::GetHaltReason(HaltReason* reason) {
             if (!dap_.Read32(kDwtComp0 + i * 16 + 8, &function)) {
                 return false;
             }
-            if (function & kDwtMatched) {
+            if ((function & kDwtMatched) && !reason->watchpoint) {
                 reason->watchpoint = true;
                 reason->watch_type = watchpoints_[i].type;
                 reason->watch_address = watchpoints_[i].addr;
-                break;
             }
         }
     }
