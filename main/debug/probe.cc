@@ -166,7 +166,8 @@ bool Probe::Attach() {
 }
 
 // An uploaded algorithm that is forced or whose rule matches, else the
-// built-in driver, else an uploaded algorithm without a rule
+// default one the user set, else the built-in driver, else an uploaded
+// algorithm without a rule (see FlmStore)
 void Probe::DetectFlash() {
     flash_.reset();
     flm_id_ = -1;
@@ -176,6 +177,10 @@ void Probe::DetectFlash() {
              (unsigned long)chip_.addr, (unsigned long)chip_.value);
     auto& store = FlmStore::GetInstance();
     int id = store.Select(dap_, chip_, false);
+    if (id < 0) {
+        // Set on purpose: rather than the built-in driver
+        id = store.SelectDefault(dap_);
+    }
     if (id < 0) {
         flash_ = Stm32Flash::Detect(dap_, core_);
         if (flash_) {

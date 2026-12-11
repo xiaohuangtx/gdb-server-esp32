@@ -146,9 +146,10 @@ struct FlmInfo {
  *   1. the forced one, if set
  *   2. the one the chip is bound to (a rule with its whole signature), else
  *      the first with a rule that matches the chip
- *   3. the built-in driver
- *   4. the default one, else the first without rules; either only if its
- *      flash and RAM can be read on the chip
+ *   3. the default one, if the user set one (SetDefault)
+ *   4. the built-in driver
+ *   5. the first without rules
+ * Steps 3 and 5 only take one whose flash and RAM can be read on the chip.
  *
  * Thread-safe.
  */
@@ -184,9 +185,11 @@ public:
     int GetDefault();
     std::string SetDefault(int id);
 
-    // For the connected chip, steps 1 and 2 above, or with fallback step 4.
-    // -1 if none.
+    // For the connected chip, steps 1 and 2 above, or with fallback steps 3
+    // and 5. -1 if none.
     int Select(Dap& dap, const FlmRule& chip, bool fallback);
+    // Step 3 above: the default the user set, if it suits the chip; -1 if not
+    int SelectDefault(Dap& dap);
     // The whole record, checked and in the current version
     bool Read(int id, std::vector<uint8_t>* record);
 

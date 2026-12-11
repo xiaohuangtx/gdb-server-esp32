@@ -604,6 +604,17 @@ int FlmStore::Select(Dap& dap, const FlmRule& chip, bool fallback) {
     return -1;
 }
 
+int FlmStore::SelectDefault(Dap& dap) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (GetPartition() == nullptr) {
+        return -1;
+    }
+    LoadCache();
+    int preferred = GetDefault();
+    int index = FindCached(preferred);
+    return index >= 0 && IsPlausible(dap, cache_[index]) ? preferred : -1;
+}
+
 bool FlmStore::Read(int id, std::vector<uint8_t>* record) {
     std::lock_guard<std::mutex> lock(mutex_);
     return ReadSlot(id, record);
