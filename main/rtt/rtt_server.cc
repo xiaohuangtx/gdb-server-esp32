@@ -494,7 +494,9 @@ bool RttServer::Search() {
         // No memory there (range larger than the RAM): skip the chunk
         length = 0;
     }
-    for (uint32_t i = 0; i + kIdLength <= length; i++) {
+    // The control block is word aligned (and read as words): a copy of the
+    // ID anywhere else is not it
+    for (uint32_t i = (4 - (search_pos_ & 3)) & 3; i + kIdLength <= length; i += 4) {
         if (chunk[i] == 'S' && memcmp(chunk + i, kRttId, sizeof(kRttId)) == 0 &&
             ReadControlBlock(search_pos_ + i)) {
             return true;

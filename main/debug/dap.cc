@@ -198,6 +198,11 @@ bool Dap::Write32(uint32_t addr, uint32_t value) {
 }
 
 bool Dap::ReadBlock32(uint32_t addr, uint32_t* data, size_t count) {
+    // Unaligned, the last word of a 1 KB block would fit in none (endless
+    // loop); ReadMemory() is for any address
+    if ((addr & 3) != 0) {
+        return false;
+    }
     if (!SetCsw(kSize32)) {
         return false;
     }
@@ -227,6 +232,9 @@ bool Dap::ReadBlock32(uint32_t addr, uint32_t* data, size_t count) {
 }
 
 bool Dap::WriteBlock32(uint32_t addr, const uint32_t* data, size_t count) {
+    if ((addr & 3) != 0) {
+        return false;
+    }
     if (!SetCsw(kSize32)) {
         return false;
     }
@@ -255,6 +263,9 @@ bool Dap::Write16(uint32_t addr, uint16_t value) {
 }
 
 bool Dap::WriteBlock16(uint32_t addr, const uint16_t* data, size_t count, uint32_t pace_us) {
+    if ((addr & 1) != 0) {
+        return false;
+    }
     if (!SetCsw(kSize16)) {
         return false;
     }
