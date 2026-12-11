@@ -627,15 +627,21 @@ class NetProbe:
         regions = r.flash_regions()
         if not regions:
             raise Fail("目标没有 Flash 驱动(monitor info 显示 no driver)：要用户在管理后台「Flash 算法」页上传芯片的 FLM")
+        # 调试器按扇区大小分段报告(STM32F4：16K、64K、128K 各一段)：一个段可以跨几段，每段按自己的扇区对齐
         erase = []
         for addr, d in segs:
-            end = addr + len(d)
-            reg = [g for g in regions if g[0] <= addr and end <= g[0] + g[1]]
-            if not reg:
+            end, covered = addr + len(d), addr
+            for s, n, bs in sorted(regions):
+                lo, hi = max(covered, s), min(end, s + n)
+                if lo >= hi:
+                    continue
+                if lo != covered:  # 中间有不是 Flash 的空隙
+                    break
+                erase.append((s + (lo - s) // bs * bs, s + -(-(hi - s) // bs) * bs))
+                covered = hi
+            if covered != end:
                 raise Fail("段 0x%08X-0x%08X 不在 Flash 范围内(%s)" % (addr, end, ", ".join(
                     "0x%08X+0x%X" % (s, n) for s, n, _ in regions)))
-            s, _, bs = reg[0]
-            erase.append((s + (addr - s) // bs * bs, s + -(-(end - s) // bs) * bs))
         merged = []
         for lo, hi in sorted(erase):
             if merged and lo <= merged[-1][1]:

@@ -110,6 +110,7 @@ class FakeGdb(TcpServer):
         self.mem = {}
         self.flashing = []
         self.unmapped = []
+        self.regions = None  # [(start, length, blocksize)]：像调试器那样按扇区大小分几段，默认整块一段
         super().__init__()
 
     def read(self, addr, n):
@@ -134,7 +135,7 @@ class FakeGdb(TcpServer):
                 i = buf.index(b"$")
                 j = buf.index(b"#", i)
                 raw, buf = buf[i + 1:j], buf[j + 3:]
-                p = re.sub(rb"}(.)", lambda m: bytes([m.group(1)[0] ^ 0x20]), raw)
+                p = re.sub(rb"}(.)", lambda m: bytes([m.group(1)[0] ^ 0x20]), raw, flags=re.S)
                 if ack:
                     c.sendall(b"+")
                 text = p.decode("latin-1")
@@ -165,9 +166,10 @@ class FakeGdb(TcpServer):
                     send("O" + ("mon: %s\n" % cmd).encode().hex())
                     send("OK")
                 elif text.startswith("qXfer:memory-map:read::"):
-                    lo, size, bs = self.FLASH
-                    send('l<memory-map><memory type="flash" start="0x%x" length="0x%x">'
-                         '<property name="blocksize">0x%x</property></memory></memory-map>' % (lo, size, bs))
+                    send("l<memory-map>%s</memory-map>" % "".join(
+                        '<memory type="flash" start="0x%x" length="0x%x">'
+                        '<property name="blocksize">0x%x</property></memory>' % r
+                        for r in (self.regions or [self.FLASH])))
                 elif text.startswith("m"):
                     a, n = (int(x, 16) for x in text[1:].split(","))
                     if any(a < hi and a + n > lo for lo, hi in self.unmapped):

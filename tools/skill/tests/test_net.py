@@ -5,7 +5,9 @@
 - vFlash 烧录 + CRC 校验、保护范围、ping"""
 import http.server
 import os
+import shutil
 import struct
+import tempfile
 import threading
 import unittest
 
@@ -19,6 +21,11 @@ class Net(unittest.TestCase):
 
     def setUp(self):
         self.dev = FakeGdb(self.mode)
+
+    def tmp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
 
     def tearDown(self):
         self.dev.close()
@@ -81,6 +88,20 @@ class NoIde(Net):
         rc, out, _ = self.gdbs("verify", ELF)
         self.assertEqual(rc, 1)
         self.assertIn("DIFFERENT", out)
+
+    def test_flash_across_sector_sizes(self):
+        # STM32F4 那样前面是小扇区、后面是大扇区：调试器按扇区大小报几段 memory-map
+        self.dev.regions = [(0x08000000, 0x200, 0x100), (0x08000200, 0xFE00, 0x400)]
+        image = os.path.join(self.tmp(), "fw.bin")
+        with open(image, "wb") as f:
+            f.write(bytes(range(256)) * 8)  # 0x08000000-0x08000800，跨两段
+        rc, out, _ = self.gdbs("flash", image, "--addr", "0x08000000")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([x for x in self.dev.flashing if x[0] == "erase"], [("erase", 0x08000000, 0xA00)])
+        self.assertEqual(self.dev.read(0x08000000, 0x800), bytes(range(256)) * 8)
+        rc, out, _ = self.gdbs("flash", image, "--addr", "0x080FFF00")
+        self.assertEqual(rc, 1)
+        self.assertIn("不在 Flash 范围内", out)
 
     def test_flash_keep(self):
         rc, out, log = self.gdbs("flash", ELF, "--keep", "0x08000000-0x08000100")
