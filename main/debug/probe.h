@@ -80,6 +80,9 @@ public:
     CortexM& GetCore() { return core_; }
     // nullptr if the chip has no flash driver
     FlashDriver* GetFlash() { return flash_.get(); }
+    // Changes whenever the flash driver is dropped or replaced: a new driver
+    // may well be at the old one's address
+    uint32_t GetFlashGeneration() const { return flash_generation_; }
     // FlmStore id of the uploaded algorithm GetFlash() runs, -1 if built-in
     int GetFlmId() const { return flm_id_; }
     // What identifies the connected chip, read on Attach()
@@ -143,12 +146,14 @@ private:
 
     bool WaitForReset(bool halt, bool* was_reset, bool* halted);
     void DetectFlash();
+    void DropFlash();
 
     std::recursive_mutex mutex_;
     Swd swd_;
     Dap dap_;
     CortexM core_;
     std::unique_ptr<FlashDriver> flash_;
+    uint32_t flash_generation_ = 0;
     int flm_id_ = -1;
     FlmRule chip_ = {};
     bool attached_ = false;

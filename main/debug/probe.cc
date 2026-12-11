@@ -69,8 +69,7 @@ Swd* Probe::BeginExternal(Host host) {
     if (active == Host::kNone) {
         if (attached_) {
             attached_ = false;
-            flash_.reset();
-            flm_id_ = -1;
+            DropFlash();
         }
         std::lock_guard<std::mutex> lock(status_mutex_);
         status_ = Status();
@@ -114,8 +113,7 @@ bool Probe::Attach() {
     if (IsExternalActive()) {
         return false;
     }
-    flash_.reset();
-    flm_id_ = -1;
+    DropFlash();
     // The host may have changed these
     swd_.SetClock(clock_khz_);
     swd_.Configure(1, false);
@@ -165,12 +163,17 @@ bool Probe::Attach() {
     return true;
 }
 
+void Probe::DropFlash() {
+    flash_.reset();
+    flm_id_ = -1;
+    flash_generation_++;
+}
+
 // An uploaded algorithm that is forced or whose rule matches, else the
 // default one the user set, else the built-in driver, else an uploaded
 // algorithm without a rule (see FlmStore)
 void Probe::DetectFlash() {
-    flash_.reset();
-    flm_id_ = -1;
+    DropFlash();
     chip_ = FlmStore::ReadSignature(dap_, core_.GetCpuid());
     ESP_LOGI(TAG, "Chip: CPUID 0x%08lx, ROM table 0x%08lx, ID register %s0x%08lx = 0x%03lx",
              (unsigned long)chip_.cpuid, (unsigned long)chip_.rom_id, chip_.mask ? "" : "none, ",
@@ -268,8 +271,7 @@ bool Probe::Release(ReleaseReason reason) {
         return !attached_;
     }
     attached_ = false;
-    flash_.reset();
-    flm_id_ = -1;
+    DropFlash();
     if (reason == ReleaseReason::kIdle) {
         ESP_LOGI(TAG, "Released the target after %d s unused: debug off", (int)(kIdleReleaseUs / 1000000));
     } else {

@@ -1197,10 +1197,16 @@ bool GdbServer::ReadMemoryCrc(uint32_t addr, uint32_t length, uint32_t* crc) {
 FlashLoader* GdbServer::GetFlashLoader() {
     auto& probe = Probe::GetInstance();
     if (!probe.Attach() || probe.GetFlash() == nullptr) {
+        if (flash_loader_ != nullptr) {
+            // Target gone mid-load (power, a USB host took it): the load fails,
+            // and must not stay open, pausing RTT until GDB disconnects
+            ESP_LOGE(TAG, "Target lost during the load, it fails");
+            ResetFlashLoader();
+        }
         return nullptr;
     }
     if (flash_loader_ != nullptr) {
-        if (probe.GetFlash() == flash_driver_) {
+        if (probe.GetFlashGeneration() == flash_generation_) {
             return flash_loader_.get();
         }
         // The old driver is gone, and with it what it had going on the target
@@ -1214,8 +1220,8 @@ FlashLoader* GdbServer::GetFlashLoader() {
         probe.OnError();
         return nullptr;
     }
-    flash_driver_ = probe.GetFlash();
-    flash_loader_ = std::make_unique<FlashLoader>(*flash_driver_, probe.GetDap(), incremental_);
+    flash_generation_ = probe.GetFlashGeneration();
+    flash_loader_ = std::make_unique<FlashLoader>(*probe.GetFlash(), probe.GetDap(), incremental_);
     probe.SetFlashing(true);
     flash_start_us_ = esp_timer_get_time();
     return flash_loader_.get();
@@ -1278,7 +1284,7 @@ void GdbServer::ResetFlashLoader() {
 
 // Called with the probe locked and attached
 void GdbServer::FlashAbort() {
-    if (flash_loader_ != nullptr && Probe::GetInstance().GetFlash() == flash_driver_) {
+    if (flash_loader_ != nullptr && Probe::GetInstance().GetFlashGeneration() == flash_generation_) {
         ESP_LOGW(TAG, "Load not finished");
         flash_loader_->Abort();
     }

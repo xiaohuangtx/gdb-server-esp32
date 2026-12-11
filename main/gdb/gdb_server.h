@@ -169,9 +169,10 @@ private:
     uint32_t access_generation_ = 0;  // AccessControl::GetGeneration() last checked
     // Software breakpoints: address -> original instruction
     std::map<uint32_t, uint16_t> sw_breakpoints_;
-    // "load" in progress, and the flash driver it programs through
+    // "load" in progress, and the generation of the flash driver it programs
+    // through (Probe::GetFlashGeneration)
     std::unique_ptr<FlashLoader> flash_loader_;
-    FlashDriver* flash_driver_ = nullptr;
+    uint32_t flash_generation_ = 0;
     int64_t flash_start_us_ = 0;
     // Skip sectors that already hold the data (NVS "gdb" / "incremental")
     bool incremental_ = true;
