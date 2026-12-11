@@ -1492,9 +1492,12 @@ def flm_check(a, f, ram_start, ram_size, chip_size):
 
 
 def same_algorithm(item, f, name, ram_start, ram_size):
-    """调试器里的 item 是不是这个算法：代码(CRC)、Flash 布局、RAM 都一样。名称不算(管理后台可以改名)；
-    旧固件不报 image_crc 时只能连名称一起比"""
+    """调试器里的 item 是不是这个算法：代码、Flash 参数(含扇区表、超时、空值)、RAM 都一样。名称不算(管理后台可以改名)。
+    旧固件不报 algo_crc 时只能比代码 CRC 和主要参数；更旧的连 image_crc 也不报，只能连名称一起比"""
     device = flm.utf8(f["device"], 63).decode("utf-8")  # 记录里最多存 63 字节
+    if "algo_crc" in item:
+        return (item.get("device"), item["ram_start"], item["ram_size"], item["algo_crc"]) == (
+            device, ram_start, ram_size, flm.algo_crc(flm.build_record(f, name, ram_start, ram_size)))
     if (item.get("device"), item["flash_start"], item["flash_size"], item["page_size"], item["image_size"],
             item["ram_start"], item["ram_size"]) != (
             device, f["start"], f["size"], f["page"], len(f["image"]), ram_start, ram_size):

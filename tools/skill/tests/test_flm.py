@@ -128,12 +128,13 @@ class Parse(unittest.TestCase):
         with open(ADMIN, encoding="utf-8") as fp:
             src = fp.read()
         js = src[src.index("const FLM_HEADER"):src.index('// e.g. "16 KB x 4')]
+        js += src[src.index("const CRC_TABLE"):src.index("// The verify request")]
         js += """
 const buf = require('fs').readFileSync(process.argv[2]);
 const f = parseFlm(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length));
 const rec = buildFlmRecord(f, { name:'测试 STM32X072RB', ram_start:0x20000000, ram_size:0xC00,
   rules:[{ cpuid:0x410CC600, rom_id:0x200448, addr:0x40015800, mask:0xFFF, value:0x448 }] });
-process.stdout.write(Buffer.from(rec).toString('hex'));
+process.stdout.write(Buffer.from(rec).toString('hex') + ' ' + algoCrc(rec));
 """
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "x.js")
@@ -142,7 +143,11 @@ process.stdout.write(Buffer.from(rec).toString('hex'));
             out = subprocess.run(["node", path, FLM], capture_output=True, check=True).stdout.decode()
         f = flm.parse_flm(read_flm())
         rec = flm.build_record(f, "测试 STM32X072RB", 0x20000000, 0xC00, [(0x410CC600, 0x200448, 0x40015800, 0xFFF, 0x448)])
-        self.assertEqual(rec.hex(), out)
+        hex_rec, crc = out.split()
+        self.assertEqual(rec.hex(), hex_rec)
+        # 有没有规则、叫什么名字都不影响 algo_crc
+        self.assertEqual(int(crc), flm.algo_crc(rec))
+        self.assertEqual(int(crc), flm.algo_crc(flm.build_record(f, "x", 0x20000000, 0xC00)))
 
 
 class Pdsc(unittest.TestCase):
@@ -380,6 +385,7 @@ class FakeDevice:
         self.chip, self.builtin = chip, builtin
         self.items, self.uploads, self.capacity = [], [], 32
         self.with_crc = True  # 列表带 image_crc(旧固件不带)
+        self.with_algo_crc = True  # 列表带 algo_crc(旧固件不带)
         dev = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -410,6 +416,7 @@ class FakeDevice:
                 dev.uploads.append(rec)
                 item = dict(decode_record(rec), id=len(dev.items) + 10, rules=[], sectors="?", required_ram=0)
                 item["image_crc"] = zlib.crc32(rec[len(rec) - item["image_size"]:])
+                item["algo_crc"] = flm.algo_crc(rec)
                 dev.items.append(item)
                 bound = self.path.endswith("?bind=1") and dev.chip is not None
                 moved = dev.bind(item["id"]) if bound else []
@@ -437,7 +444,9 @@ class FakeDevice:
         return next((x["id"] for x in self.items if self.chip and self.chip in x["rules"]), -1)
 
     def flm_json(self):
-        items = [x if self.with_crc else {k: v for k, v in x.items() if k != "image_crc"} for x in self.items]
+        hidden = ({"image_crc", "algo_crc"} if not self.with_crc else set()) | (
+            {"algo_crc"} if not self.with_algo_crc else set())
+        items = [{k: v for k, v in x.items() if k not in hidden} for x in self.items]
         return {"available": True, "capacity": self.capacity, "max_size": 65520, "max_rules": 16, "forced": -1,
                 "default": -1, "active": self.active(), "chip": self.chip, "items": items}
 
@@ -517,13 +526,28 @@ class Cli(unittest.TestCase):
         rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB", "--ram", "0x20000000", "0x2000")
         self.assertEqual(rc, 0, out)
         self.assertEqual(len(self.dev.uploads), 2)
-        # 大小、名称都一样但代码不同(算法的另一个版本)：要上传
+        # 大小、名称都一样但代码、扇区表或超时不同(算法的另一个版本)：要上传
         self.dev.items = self.dev.items[:1]
-        self.dev.items[0].update(name="Test 128KB Flash", image_crc=self.dev.items[0]["image_crc"] ^ 1)
+        self.dev.items[0].update(name="Test 128KB Flash", algo_crc=self.dev.items[0]["algo_crc"] ^ 1)
         rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB")
         self.assertEqual(rc, 0, out)
         self.assertNotIn("已有相同的算法", out)
         self.assertEqual(len(self.dev.uploads), 3)
+
+    def test_same_algorithm_without_algo_crc(self):
+        # 不报 algo_crc 的固件：按代码 CRC 和主要参数认
+        self.dev = FakeDevice()
+        self.dev.with_algo_crc = False
+        rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB")
+        self.assertEqual(rc, 0, out)
+        self.dev.items[0]["name"] = "改过的名字"
+        rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB")
+        self.assertIn("已有相同的算法 #10 改过的名字", out)
+        self.assertEqual(len(self.dev.uploads), 1)
+        self.dev.items[0]["image_crc"] ^= 1  # 代码不同：要上传
+        rc, out = self.gdbs("add", self.pack, "--device", "STM32X072RB")
+        self.assertNotIn("已有相同的算法", out)
+        self.assertEqual(len(self.dev.uploads), 2)
 
     def test_same_algorithm_old_firmware(self):
         # 旧固件不报 image_crc：只能连名称一起比

@@ -5,6 +5,7 @@
 #include <esp_rom_crc.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <utility>
 
@@ -329,6 +330,11 @@ void FlmStore::LoadCache() {
         info.page_size = header.page_size;
         info.image_size = header.image_size;
         info.image_crc = esp_rom_crc32_le(0, view.image, header.image_size);
+        constexpr size_t kAlgoStart = offsetof(FlmRecordHeader, flash_start);
+        constexpr size_t kAlgoEnd = offsetof(FlmRecordHeader, rule_count);
+        uint32_t crc = esp_rom_crc32_le(0, record.data() + kAlgoStart, kAlgoEnd - kAlgoStart);
+        info.algo_crc = esp_rom_crc32_le(crc, reinterpret_cast<const uint8_t*>(view.sectors),
+                                         header.sector_count * sizeof(FlmSector) + header.image_size);
         info.required_ram = GetRequiredRam(header);
         info.regions = GetRegions(header, view.sectors);
         cache_.push_back(std::move(info));

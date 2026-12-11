@@ -2005,6 +2005,14 @@ function buildFlmRecord(flm, st) {
   u8.set(flm.image, o);
   return buffer;
 }
+// algo_crc of /api/flm: the header from flash_start to sector_count, then
+// the sectors and the image (what follows the rules)
+function algoCrc(record) {
+  const u8 = new Uint8Array(record), rules = new DataView(record).getUint32(212, true);
+  const tail = u8.subarray(FLM_HEADER + rules * 20), data = new Uint8Array(56 + tail.length);
+  data.set(u8.subarray(156, 212)); data.set(tail, 56);
+  return crc32(data);
+}
 // e.g. "16 KB x 4, 64 KB, 128 KB x 7", as DescribeSectors on the device
 function flmSectors(flm) {
   const size = n => n >= 1024 && n % 1024 === 0 ? n / 1024 + ' KB' : n + ' B';
@@ -2346,7 +2354,12 @@ const movedText = moved => moved && moved.length ? `（这颗芯片原来绑定�
 function sameAlgorithm(flm, st) {
   if (!flmData) return null;
   const device = new TextDecoder().decode(utf8(flm.device, 63)), crc = crc32(flm.image);
-  return flmData.items.find(f => f.image_crc === crc && f.image_size === flm.image.length && f.device === device &&
+  const algo = algoCrc(buildFlmRecord(flm, { ...st, rules:[] }));
+  // algo_crc also covers the sector table, timeouts and erased value; older
+  // firmware does not tell it
+  return flmData.items.find(f => f.algo_crc !== undefined ?
+    f.algo_crc === algo && f.device === device && f.ram_start === st.ram_start && f.ram_size === st.ram_size :
+    f.image_crc === crc && f.image_size === flm.image.length && f.device === device &&
     f.flash_start === flm.start && f.flash_size === flm.size && f.page_size === flm.page &&
     f.ram_start === st.ram_start && f.ram_size === st.ram_size) || null;
 }

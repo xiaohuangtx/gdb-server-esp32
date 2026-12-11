@@ -95,13 +95,32 @@ uint32_t Crc32(const std::vector<uint8_t>& data) {
     return ~crc;
 }
 
-// The same algorithm: same code, flash layout and RAM. Not the name, which
-// may have been changed in the admin page; only older firmware, which does
-// not tell the CRC, needs it too.
-bool Same(const json::Value& item, const Request& request) {
+// algo_crc of /api/flm: the header from flash_start to sector_count, then
+// the sectors and the image (what follows the rules)
+uint32_t AlgoCrc(const std::vector<uint8_t>& record) {
+    constexpr size_t kStart = 156, kEnd = 212, kHeader = 256, kRule = 20;
+    uint32_t rules = record[kEnd] | record[kEnd + 1] << 8 | record[kEnd + 2] << 16 | (uint32_t)record[kEnd + 3] << 24;
+    std::vector<uint8_t> data(record.begin() + kStart, record.begin() + kEnd);
+    data.insert(data.end(), record.begin() + kHeader + rules * kRule, record.end());
+    return Crc32(data);
+}
+
+// The same algorithm: same code, flash parameters (sector table, timeouts,
+// erased value too) and RAM. Not the name, which may have been changed in the
+// admin page; only older firmware, which tells no CRC, needs it too.
+bool Same(const json::Value& item, const Request& request, const std::vector<uint8_t>& record) {
     const flm::Algorithm& f = request.algorithm;
     // Device as the record keeps it (cut to 63 bytes)
-    if (item["device"].String() != flm::CutUtf8(f.device, 63) || item["flash_start"].Number(-1) != f.start ||
+    if (item["device"].String() != flm::CutUtf8(f.device, 63) || item["ram_start"].Number(-1) != request.ram_start ||
+        item["ram_size"].Number(-1) != request.ram_size) {
+        return false;
+    }
+    double algo_crc = item["algo_crc"].Number(-1);
+    if (algo_crc >= 0) {
+        return algo_crc == AlgoCrc(record);
+    }
+    // Older firmware: the main parameters and the code
+    if (item["flash_start"].Number(-1) != f.start ||
         item["flash_size"].Number(-1) != f.size || item["page_size"].Number(-1) != f.page ||
         item["image_size"].Number(-1) != f.image.size() || item["ram_start"].Number(-1) != request.ram_start ||
         item["ram_size"].Number(-1) != request.ram_size) {
@@ -164,7 +183,7 @@ Result Upload(const Request& request, size_t language, const Callbacks& callback
 
     const json::Value* same = nullptr;
     for (const auto& item : list["items"].items) {
-        if (Same(item, request)) {
+        if (Same(item, request, record)) {
             same = &item;
             break;
         }

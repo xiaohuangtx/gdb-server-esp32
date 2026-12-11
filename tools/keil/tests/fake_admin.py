@@ -25,6 +25,7 @@ class FakeAdmin:
         self.bind_error = ""            # Binding fails with it
         self.forced = -1                # Algorithm used for every chip
         self.with_crc = True            # Items tell image_crc (older firmware does not)
+        self.with_algo_crc = True       # and algo_crc (still older does not either)
         self.items = []                 # Stored algorithms (dicts), id = index
         self.records = []               # Bodies of POST /api/flm
         self.bound = -1                 # Algorithm the chip is bound to
@@ -39,6 +40,14 @@ class FakeAdmin:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+    def shown(self, key):
+        """Whether /api/flm tells this field of an item (older firmware tells fewer)"""
+        if key == "image_crc":
+            return self.with_crc
+        if key == "algo_crc":
+            return self.with_crc and self.with_algo_crc
+        return True
 
     def active(self):
         if not self.chip:
@@ -104,7 +113,7 @@ class FakeAdmin:
                         "forced": admin.forced, "default": -1, "active": admin.active(),
                         "chip": {"cpuid": 0x410FC241, "rom_id": 0, "addr": 0, "mask": 0, "value": 0}
                         if admin.chip else None,
-                        "items": [dict({k: v for k, v in item.items() if k != "image_crc" or admin.with_crc}, id=i)
+                        "items": [dict({k: v for k, v in item.items() if admin.shown(k)}, id=i)
                                   for i, item in enumerate(admin.items)]})
                 if path == "/api/status":
                     return self.reply(200, {"target": {
@@ -141,7 +150,9 @@ class FakeAdmin:
                         "device": body[72:136].split(b"\0")[0].decode("utf-8"),
                         "ram_start": f[0], "ram_size": f[1], "flash_start": f[5], "flash_size": f[6],
                         "page_size": f[7], "image_size": f[11],
-                        "image_crc": zlib.crc32(body[len(body) - f[11]:]) if f[11] else 0})
+                        "image_crc": zlib.crc32(body[len(body) - f[11]:]) if f[11] else 0,
+                        # As the debugger: header from flash_start to sector_count, then what follows the rules
+                        "algo_crc": zlib.crc32(body[156:212] + body[256 + 20 * f[19]:])})
                     fid = len(admin.items) - 1
                     bind = parse_qs(url.query).get("bind") == ["1"]
                     error, moved = admin._bind(fid) if bind else ("", [])

@@ -378,7 +378,7 @@ void TestUpload(const std::vector<uint8_t>& data, int port) {
     result = flm_upload::Upload(request, 0, callbacks, &password);
     CHECK(!result.ok);
     CHECK(Contains(result.text, "all 3 places"));
-    Set(port, R"({"capacity": 8})");
+    Set(port, R"({"capacity": 9})");
 
     // The debugger refuses it, with its reason
     Set(port, R"({"add_error": "算法校验失败"})");
@@ -410,6 +410,19 @@ void TestUpload(const std::vector<uint8_t>& data, int port) {
     result = flm_upload::Upload(request, 0, callbacks, &password);
     CHECK(result.ok);
     CHECK_EQ(result.id, 5);
+    // Same code, other sector table or timeout: another algorithm too
+    request.algorithm.to_prog += 1;
+    result = flm_upload::Upload(request, 0, callbacks, &password);
+    CHECK(result.ok);
+    CHECK_EQ(result.id, 6);
+    // Firmware without algo_crc cannot tell that one apart
+    Set(port, R"({"with_algo_crc": false})");
+    request.algorithm.to_prog += 1;
+    result = flm_upload::Upload(request, 0, callbacks, &password);
+    CHECK(result.ok);
+    CHECK(Contains(result.text, "already holds this algorithm as #5"));
+    request.algorithm.to_prog -= 2;
+    Set(port, R"({"with_algo_crc": true})");
     // Older firmware tells no CRC: told apart by the rest and the name
     Set(port, R"({"with_crc": false})");
     request.algorithm.image[1] ^= 0xFF;
@@ -433,11 +446,11 @@ void TestUpload(const std::vector<uint8_t>& data, int port) {
     request.algorithm.device = std::string(70, 'D');
     result = flm_upload::Upload(request, 0, callbacks, &password);
     CHECK(result.ok);
-    CHECK_EQ(result.id, 7);
+    CHECK_EQ(result.id, 8);
     result = flm_upload::Upload(request, 0, callbacks, &password);
     CHECK(result.ok);
-    CHECK(Contains(result.text, "already holds this algorithm as #7"));
-    CHECK_EQ(State(port)["items"].items.size(), 8u);
+    CHECK(Contains(result.text, "already holds this algorithm as #8"));
+    CHECK_EQ(State(port)["items"].items.size(), 9u);
 
     // No debugger there
     request.port = 1;

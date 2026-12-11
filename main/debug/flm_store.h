@@ -128,6 +128,11 @@ struct FlmInfo {
     uint32_t page_size = 0;
     uint32_t image_size = 0;
     uint32_t image_crc = 0;     // CRC-32 of the image (as zlib), to tell builds apart
+    // CRC-32 of everything that makes the algorithm what it is: the header
+    // from flash_start to sector_count, then the sectors and the image as in
+    // the record. Not the name, device name, RAM or rules (compared apart or
+    // changeable). The tools compute it from the record they would upload.
+    uint32_t algo_crc = 0;
     uint32_t required_ram = 0;  // For ram_start as it is
     std::vector<FlashRegion> regions;
 };

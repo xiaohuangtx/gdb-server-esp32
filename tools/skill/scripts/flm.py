@@ -169,6 +169,13 @@ def build_record(f, name, ram_start, ram_size, rules=()):
     return bytes(out + f["image"])
 
 
+def algo_crc(record):
+    """调试器 /api/flm 报的 algo_crc：记录头里 flash_start 到 sector_count 那一段，加上扇区表和代码的 CRC-32。
+    名称、型号名、RAM、规则不算在内(分开比，或者能改)"""
+    rules, = struct.unpack_from("<I", record, 212)
+    return zlib.crc32(record[156:212] + record[HEADER_SIZE + 20 * rules:]) & 0xFFFFFFFF
+
+
 def chip_flash_size(f, alg, dev):
     """这个型号从算法起始地址开始的 Flash 有多大(.pdsc 里芯片的 ROM 区，否则算法在这个型号上的范围)，
     不知道就 None。只用于只读检查和显示：记录里保留算法完整的范围——同一个芯片特征(DEV_ID)常常
