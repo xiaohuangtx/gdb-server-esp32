@@ -9,6 +9,7 @@
 
 #ifdef _WIN32
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #else
 #include <fcntl.h>
 #include <netdb.h>
@@ -90,6 +91,49 @@ int PollOne(SocketHandle fd, short events, int timeout_ms) {
     return n;
 }
 #endif
+
+// A dead link (debugger switched off, out of Wi-Fi range) sends no RST.
+// Noticed within some 15 s instead of hours (idle connection, the default
+// keepalive) or minutes (data not acknowledged, e.g. the interrupt while
+// the target runs). A debugger that is alive acknowledges at TCP level
+// whatever it is doing, so this never cuts a slow operation.
+constexpr int kKeepIdleS = 5;
+constexpr int kKeepIntervalS = 1;
+constexpr int kKeepCount = 10;  // Fixed on Windows
+constexpr int kMaxRetransmitS = 15;
+
+void SetLiveness(SocketHandle fd) {
+#ifdef _WIN32
+    struct tcp_keepalive keepalive = {1, kKeepIdleS * 1000, kKeepIntervalS * 1000};
+    DWORD returned = 0;
+    WSAIoctl(fd, SIO_KEEPALIVE_VALS, &keepalive, sizeof(keepalive), nullptr, 0, &returned, nullptr, nullptr);
+    DWORD max_rt = kMaxRetransmitS;
+    setsockopt(fd, IPPROTO_TCP, TCP_MAXRT, reinterpret_cast<const char*>(&max_rt), sizeof(max_rt));
+#else
+    int idle = kKeepIdleS, interval = kKeepIntervalS, count = kKeepCount;
+#if defined(TCP_KEEPIDLE)
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#elif defined(TCP_KEEPALIVE)
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+#endif
+#ifdef TCP_KEEPCNT
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+#endif
+#ifdef TCP_USER_TIMEOUT
+    unsigned int user_timeout = kMaxRetransmitS * 1000;
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout, sizeof(user_timeout));
+#elif defined(TCP_RXT_CONNDROPTIME)
+    int drop_time = kMaxRetransmitS;
+    setsockopt(fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &drop_time, sizeof(drop_time));
+#endif
+    (void)idle;
+    (void)interval;
+    (void)count;
+#endif
+}
 
 // ".local" names: asked for by mDNS first (some Windows PCs do not resolve
 // them, others take seconds), then the system's resolver. mDNS answers are
@@ -177,6 +221,7 @@ bool TcpSocket::Connect(const std::string& host, int port, int timeout_ms, std::
             int one = 1;
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
             setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&one), sizeof(one));
+            SetLiveness(fd);
             fd_ = fd;
             break;
         }
