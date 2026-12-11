@@ -10,6 +10,10 @@
 #ifdef _WIN32
 #include <ws2tcpip.h>
 #include <mstcpip.h>
+// Windows SDK ws2ipdef.h has it (Vista on), older MinGW-w64 headers do not
+#ifndef TCP_MAXRT
+#define TCP_MAXRT 5
+#endif
 #else
 #include <fcntl.h>
 #include <netdb.h>
