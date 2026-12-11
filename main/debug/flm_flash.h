@@ -58,6 +58,8 @@ private:
     bool UnInit();
     // Runs the function at entry (offset in the image) until it returns.
     // result: R0.
+    // A tick for the idle task (watchdog) if it has not had one for a while
+    void YieldNow();
     bool Call(const char* name, uint32_t entry, uint32_t r0, uint32_t r1, uint32_t r2, int timeout_ms,
               uint32_t* result);
     bool Restore();
@@ -75,6 +77,7 @@ private:
     FlmLayout layout_;
     std::vector<FlashRegion> regions_;
     uint32_t readable_size_;
+    int64_t last_yield_us_ = 0;
     bool loaded_ = false;
     Function function_ = kNone;
 

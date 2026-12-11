@@ -27,9 +27,9 @@ static constexpr int kMinEraseTimeoutMs = 2000;
 static constexpr int kMinProgramTimeoutMs = 500;
 static constexpr int kMaxTimeoutMs = 120000;
 static constexpr int kEraseChipTimeoutMs = 120000;
-// Waiting for a call: busy polling first (a page is programmed in a few ms),
-// then yielding to the idle task (watchdog)
-static constexpr int64_t kBusyWaitUs = 2000;
+// Waiting for a call: busy polling (a page is programmed in a few ms; a
+// tick is 10 ms), giving the idle task (watchdog) a tick this often
+static constexpr int64_t kYieldIntervalUs = 100 * 1000;
 // Sectors checked on each side of the end found by ProbeReadableSize
 static constexpr uint32_t kProbeSamples = 4;
 
@@ -185,9 +185,7 @@ bool FlmFlash::Call(const char* name, uint32_t entry, uint32_t r0, uint32_t r1, 
             ESP_LOGE(TAG, "%s did not return within %d ms (PC 0x%08lx)", name, timeout_ms, (unsigned long)pc);
             return false;
         }
-        if (elapsed > kBusyWaitUs) {
-            vTaskDelay(1);
-        }
+        YieldNow();
     }
     uint32_t pc = 0;
     if (!core_.ReadRegister(kRegPc, &pc) || !core_.ReadRegister(kRegR0, result)) {
@@ -318,8 +316,15 @@ bool FlmFlash::Program(uint32_t addr, const uint8_t* data, size_t length) {
         }
         done += count;
     }
-    vTaskDelay(1);  // Let the idle task (watchdog) run during long downloads
+    YieldNow();  // Long downloads: let the idle task (watchdog) run
     return true;
+}
+
+void FlmFlash::YieldNow() {
+    if (esp_timer_get_time() - last_yield_us_ >= kYieldIntervalUs) {
+        vTaskDelay(1);
+        last_yield_us_ = esp_timer_get_time();
+    }
 }
 
 bool FlmFlash::Restore() {
