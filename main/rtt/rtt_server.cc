@@ -13,6 +13,7 @@
 #include <lwip/sockets.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 
 #define TAG "RttServer"
@@ -34,6 +35,8 @@ static constexpr uint32_t kSearchChunk = 1024;
 static constexpr int64_t kSearchPauseUs = 1000 * 1000;
 static constexpr int64_t kCheckIntervalUs = 1000 * 1000;
 static constexpr int kAttachRetryMs = 500;
+// A client that has not taken any data for this long is dropped
+static constexpr int kSendTimeoutS = 5;
 // Per poll, so the probe is released regularly
 static constexpr uint32_t kMaxUpRead = 2048;
 static constexpr size_t kMaxDownPending = 4096;
@@ -165,6 +168,10 @@ void RttServer::Connected(int fd, const std::string& client) {
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+    // A client that stops reading (terminal suspended, laptop asleep) would
+    // otherwise block send() for good, and with it RTT for everyone
+    struct timeval send_timeout = {.tv_sec = kSendTimeoutS, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
     ESP_LOGI(TAG, "Client connected from %s", client.c_str());
     down_pending_.clear();
     std::lock_guard<std::mutex> lock(mutex_);
@@ -323,6 +330,9 @@ void RttServer::Serve(int fd, std::string client) {
         while (left > 0) {
             int n = send(fd, p, left, 0);
             if (n <= 0) {
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    ESP_LOGW(TAG, "Client %s stopped reading for %d s, closing", client.c_str(), kSendTimeoutS);
+                }
                 Disconnected(fd);
                 break;
             }
