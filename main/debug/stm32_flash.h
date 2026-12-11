@@ -74,6 +74,7 @@ private:
     // Instruction / data caches (ART) of the F4 and L4 kinds: they may hold
     // what the flash read before it was erased or programmed
     bool FlushCaches();
+    void UpdateEmptyFlag();
     bool Verify(uint32_t addr, const uint8_t* data, size_t length);
     bool ProgramWithStub(uint32_t addr, const uint8_t* data, size_t length, bool* fall_back);
     // F1 kind, without the RAM loop

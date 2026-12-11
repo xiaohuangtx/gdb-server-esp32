@@ -682,8 +682,57 @@ bool Stm32Flash::ProgramChunk(uint32_t addr, const uint16_t* data, size_t count)
     return dap_.Write32(cr_reg, 0);
 }
 
+// Chips that boot the system memory when the flash was empty at power on:
+// they latch that in a flag, which a reset does not update
+enum class EmptyFlag : uint8_t { kNone, kAcrEmpty, kSrPempty };
+
+static EmptyFlag EmptyFlagOf(const Stm32Flash::Family& family) {
+    if (family.kind != Kind::kL4) {
+        return EmptyFlag::kNone;
+    }
+    if (family.dbgmcu_idcode == kM0Idcode) {
+        return EmptyFlag::kAcrEmpty;  // G0, C0: FLASH_ACR.EMPTY
+    }
+    switch (family.dev_id) {
+    case 0x464:  // L41x/L42x
+    case 0x435:  // L43x/L44x
+    case 0x462:  // L45x/L46x
+        return EmptyFlag::kSrPempty;  // FLASH_SR.PEMPTY
+    default:
+        return EmptyFlag::kNone;
+    }
+}
+
+// After programming a blank chip: without this, "reset and run" would start
+// the bootloader until the next power on
+void Stm32Flash::UpdateEmptyFlag() {
+    EmptyFlag flag = EmptyFlagOf(family_);
+    uint32_t first = 0;
+    if (flag == EmptyFlag::kNone || !dap_.Read32(kFlashStart, &first) || first == 0xFFFFFFFF) {
+        return;
+    }
+    if (flag == EmptyFlag::kAcrEmpty) {
+        constexpr uint32_t kEmpty = 1 << 16;
+        uint32_t acr = 0;
+        if (dap_.Read32(Reg(0), &acr) && (acr & kEmpty)) {
+            dap_.Write32(Reg(0), acr & ~kEmpty);
+            ESP_LOGI(TAG, "Flash no longer marked empty");
+        }
+    } else {
+        // Writing 1 while it is set clears it (no other flag written)
+        constexpr uint32_t kPempty = 1 << 17;
+        const Controller& controller = ControllerOf(family_.kind);
+        uint32_t sr = 0;
+        if (dap_.Read32(Reg(controller.sr), &sr) && (sr & kPempty)) {
+            dap_.Write32(Reg(controller.sr), kPempty);
+            ESP_LOGI(TAG, "Flash no longer marked empty");
+        }
+    }
+}
+
 bool Stm32Flash::Finish() {
     const Controller& controller = ControllerOf(family_.kind);
+    UpdateEmptyFlag();
     bool ok = dap_.Write32(Reg(controller.cr), controller.lock);
     stub_usable_ = true;
     return stub_.Restore() && ok;
