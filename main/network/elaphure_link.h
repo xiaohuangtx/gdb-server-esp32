@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 /**
  * CMSIS-DAP over TCP with the elaphureLink protocol (CONFIG_ELAPHURELINK_PORT,
@@ -49,6 +50,8 @@ private:
     void Run();
     void Connected(int fd, const std::string& client);
     void Disconnected(int& fd);
+    // Sends and clears data; false if the client is gone or stopped reading
+    bool SendAll(int fd, const std::string& client, std::vector<uint8_t>& data);
 
     int listen_fd_ = -1;
     std::mutex mutex_;  // Guards status_

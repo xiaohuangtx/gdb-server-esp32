@@ -10,6 +10,7 @@
 #include <lwip/sockets.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <vector>
 
@@ -24,6 +25,10 @@ static constexpr uint32_t kDapVersion = 1;
 static constexpr size_t kHandshakeSize = 12;
 // Received but not yet a whole command: more means the stream is broken
 static constexpr size_t kMaxPending = 8192;
+// Replies collected before sending: a segment full of small commands with
+// large replies (block reads) would otherwise take hundreds of KB
+static constexpr size_t kMaxOut = 4096;
+static constexpr int kSendTimeoutS = 5;
 
 static uint32_t GetBe32(const uint8_t* p) {
     return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
@@ -58,6 +63,10 @@ void ElaphureLink::Connected(int fd, const std::string& client) {
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+    // Nor must a client that stops reading (process suspended, PC asleep)
+    // block send() for good: keepalive does not help while data is unsent
+    struct timeval send_timeout = {.tv_sec = kSendTimeoutS, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
     ESP_LOGI(TAG, "Client connected from %s", client.c_str());
 }
 
@@ -175,6 +184,7 @@ void ElaphureLink::Run() {
         }
 
         // Every whole command received so far, in order
+        bool sent_ok = true;
         while (pos < pending.size()) {
             size_t length = CmsisDap::CommandLength(pending.data() + pos, pending.size() - pos);
             if (length == 0) {
@@ -183,6 +193,16 @@ void ElaphureLink::Run() {
             size_t response_length = dap.Process(pending.data() + pos, length, response.data());
             out.insert(out.end(), response.begin(), response.begin() + response_length);
             pos += length;
+            if (out.size() >= kMaxOut) {
+                sent_ok = SendAll(fd, client, out);
+                if (!sent_ok) {
+                    break;
+                }
+            }
+        }
+        if (!sent_ok || !SendAll(fd, client, out)) {
+            Disconnected(fd);
+            continue;
         }
         pending.erase(pending.begin(), pending.begin() + pos);
         if (pending.size() > kMaxPending) {
@@ -190,17 +210,23 @@ void ElaphureLink::Run() {
             Disconnected(fd);
             continue;
         }
-
-        const uint8_t* p = out.data();
-        size_t left = out.size();
-        while (left > 0) {
-            int sent = send(fd, p, left, 0);
-            if (sent <= 0) {
-                Disconnected(fd);
-                break;
-            }
-            p += sent;
-            left -= sent;
-        }
     }
+}
+
+bool ElaphureLink::SendAll(int fd, const std::string& client, std::vector<uint8_t>& data) {
+    const uint8_t* p = data.data();
+    size_t left = data.size();
+    while (left > 0) {
+        int sent = send(fd, p, left, 0);
+        if (sent <= 0) {
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                ESP_LOGW(TAG, "Client %s stopped reading for %d s, closing", client.c_str(), kSendTimeoutS);
+            }
+            return false;
+        }
+        p += sent;
+        left -= sent;
+    }
+    data.clear();
+    return true;
 }
