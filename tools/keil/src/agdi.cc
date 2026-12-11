@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <atomic>
 #include <mutex>
 #include <set>
 #include <string>
@@ -80,8 +81,11 @@ bool flash_differs_warned = false;  // Loaded program not in the flash: said onc
 // be closed under it
 volatile bool in_go = false;
 
-bool play_dead = false;  // The connection is gone: the driver stops
-bool play_dead_done = false;
+// The connection is gone: the driver stops. Set from the execution thread
+// (Go) and the GUI thread alike.
+std::atomic<bool> play_dead{false};
+bool play_dead_done = false;  // GUI thread only
+std::mutex play_dead_mutex;   // Guards play_dead_message
 std::string play_dead_message;
 
 std::mutex output_mutex;
@@ -129,9 +133,10 @@ bool OnGuiThread() {
 }
 
 void SetPlayDead(const std::string& message) {
+    std::lock_guard<std::mutex> lock(play_dead_mutex);
     if (!play_dead) {
-        play_dead = true;
         play_dead_message = message;
+        play_dead = true;
     }
 }
 
@@ -202,8 +207,13 @@ void ExecPlayDead() {
     }
     play_dead_done = true;
     Flush();
-    if (!play_dead_message.empty()) {
-        MessageBoxText(play_dead_message.c_str(), MB_OK | MB_ICONHAND);
+    std::string message;
+    {
+        std::lock_guard<std::mutex> lock(play_dead_mutex);
+        message = play_dead_message;
+    }
+    if (!message.empty()) {
+        MessageBoxText(message.c_str(), MB_OK | MB_ICONHAND);
     }
     CloseSession();
     if (pio != nullptr && !pio->FlashLoad) {
@@ -966,9 +976,12 @@ U32 _EXPO_ AG_Init(U16 nCode, void* vp) {
     switch (nCode & 0xFF00) {
         case AG_INITFEATURES:
             i18n::UseSaved();  // The language chosen in the settings, if µVision can show it
-            play_dead = false;
+            {
+                std::lock_guard<std::mutex> lock(play_dead_mutex);
+                play_dead = false;
+                play_dead_message.clear();
+            }
             play_dead_done = false;
-            play_dead_message.clear();
             stop_run = false;
             bp_changed = false;
             go_until = 0xFFFFFFFF;

@@ -65,8 +65,18 @@ void DebugSession::SetOutputHandler(std::function<void(const std::string&)> hand
     output_ = std::move(handler);
 }
 
-void DebugSession::Fail(const std::string& error) {
+void DebugSession::SetLastError(const std::string& error) {
+    std::lock_guard<std::mutex> lock(error_mutex_);
     last_error_ = error;
+}
+
+std::string DebugSession::LastError() const {
+    std::lock_guard<std::mutex> lock(error_mutex_);
+    return last_error_;
+}
+
+void DebugSession::Fail(const std::string& error) {
+    SetLastError(error);
     if (!control_.IsOpen()) {
         broken_ = true;
     }
@@ -516,7 +526,7 @@ DebugSession::Wait DebugSession::WaitForStop(int timeout_ms, StopInfo* stop) {
         std::lock_guard<std::mutex> lock(control_mutex_);
         running_ = false;
         InvalidateCachesLocked();
-        last_error_ = i18n::Format(i18n::kErrCannotRun, {reply});
+        SetLastError(i18n::Format(i18n::kErrCannotRun, {reply}));
         return Wait::kError;
     }
     if (!ParseStopReply(reply, stop)) {
@@ -545,7 +555,7 @@ bool DebugSession::Reset(bool halt) {
               output.find("Target reset") != std::string::npos;
     InvalidateCachesLocked();
     if (!ok) {
-        last_error_ = output.empty() ? std::string(i18n::Get(i18n::kErrResetFailed)) : output;
+        SetLastError(output.empty() ? std::string(i18n::Get(i18n::kErrResetFailed)) : output);
     }
     return ok;
 }
@@ -567,7 +577,7 @@ bool DebugSession::SetBreakpoints(const std::set<Breakpoint>& wanted, Breakpoint
                 // Still installed as far as we know: tried again next time
                 if (failed) *failed = *it;
                 if (removing) *removing = true;
-                last_error_ = i18n::Format(i18n::kErrServerRefused, {reply});
+                SetLastError(i18n::Format(i18n::kErrServerRefused, {reply}));
                 return false;
             }
             it = installed_.erase(it);
@@ -585,7 +595,7 @@ bool DebugSession::SetBreakpoints(const std::set<Breakpoint>& wanted, Breakpoint
         }
         if (reply != "OK") {
             if (failed) *failed = bp;
-            last_error_ = i18n::Get(i18n::kErrNoFreeBreakpoint);
+            SetLastError(i18n::Get(i18n::kErrNoFreeBreakpoint));
             return false;
         }
         installed_.insert(bp);

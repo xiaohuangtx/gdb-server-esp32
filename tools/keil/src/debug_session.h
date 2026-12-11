@@ -117,7 +117,8 @@ public:
     bool HasWatch() const { return watch_ok_; }
     // A connection failed: the session is unusable
     bool IsBroken() const { return broken_; }
-    const std::string& LastError() const { return last_error_; }
+    // A copy: the GUI and the execution thread may both set it
+    std::string LastError() const;
 
     // Console output from the server (monitor commands, fault reports)
     void SetOutputHandler(std::function<void(const std::string&)> handler);
@@ -174,6 +175,7 @@ public:
     static void ParseInfo(const std::string& text, CoreInfo* core);
 
 private:
+    void SetLastError(const std::string& error);
     // Callers hold control_mutex_
     bool ControlCommand(const std::string& packet, std::string* reply, int timeout_ms = 0);
     bool ReadRegistersLocked();
@@ -202,6 +204,7 @@ private:
     std::chrono::steady_clock::time_point watch_retry_;
     static constexpr int kWatchRetryMs = 2000;
     Options options_;
+    mutable std::mutex error_mutex_;  // Guards last_error_
     std::string last_error_;
 
     std::function<void(const std::string&)> output_;
