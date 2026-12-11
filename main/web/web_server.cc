@@ -1913,7 +1913,10 @@ static std::string ProgramTarget(httpd_req_t* req, const ProgramHeader& header,
     std::unique_ptr<FlashDriver> chosen;
     FlashDriver* flash = probe.GetFlash();
     if (!record.empty()) {
-        chosen.reset(new FlmFlash(probe.GetDap(), probe.GetCore(), std::move(record)));
+        auto flm = std::make_unique<FlmFlash>(probe.GetDap(), probe.GetCore(), std::move(record));
+        // As for the detected driver: a chip erase stops at the end of this chip
+        flm->ProbeReadableSize();
+        chosen = std::move(flm);
         flash = chosen.get();
     } else if (flash == nullptr) {
         return "当前目标没有烧录驱动，请选择一个 Flash 算法";
