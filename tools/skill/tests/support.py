@@ -234,6 +234,12 @@ class FakeOcd(TcpServer):
         m = re.match(r"read_memory (\S+) 32 (\d+)", cmd)
         if m:
             return 0, " ".join(["0x0"] * int(m.group(2)))
+        m = re.match(r"flash info (\d+) sectors$", cmd)
+        if m:  # 和 OpenOCD 0.12 的输出一样：一个 bank，64 x 1 KB(扇区偏移相对 bank 起始)
+            if m.group(1) != "0":
+                return 1, "flash bank '#%s' is out of bounds" % m.group(1)
+            return 0, "#0 : stm32f1x at 0x08000000, size 0x00010000, buswidth 0, chipwidth 0\n" + "\n".join(
+                "\t#%3d: 0x%08x (0x400 1kB) not protected" % (i, i * 0x400) for i in range(64)) + "\nSTM32F10x"
         m = re.match(r"program \{([^}]*)\}", cmd)
         if m:
             with open(m.group(1)) as f:

@@ -107,6 +107,15 @@ class NoIde(Net):
         rc, out, log = self.gdbs("flash", ELF, "--keep", "0x08000000-0x08000100")
         self.assertEqual((rc, log), (3, []), out)
 
+    def test_flash_keep_same_sector(self):
+        # 镜像 0x08000000-0x080000A0、0x08000400-0x08000414，扇区 1 KB：0x200 不在镜像里，但在要擦的扇区里
+        rc, out, _ = self.gdbs("flash", ELF, "--keep", "0x08000200-0x08000300")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("同一个扇区", out)
+        self.assertEqual(self.dev.flashing, [])
+        rc, out, _ = self.gdbs("flash", ELF, "--keep", "0x08000800-0x08001000")  # 别的扇区：照烧
+        self.assertEqual(rc, 0, out)
+
     def test_flash_stamp(self):
         self.dev.mem.update({0x08000400 + i: v for i, v in enumerate(b"\x01\x02\x03\x04")})  # 别的产品
         rc, out, _ = self.gdbs("flash", ELF, "--stamp", "0x08000400")

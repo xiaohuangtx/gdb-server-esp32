@@ -59,6 +59,14 @@ class Usb(unittest.TestCase):
         self.assertEqual(rc, 3, out)
         self.assertIsNone(self.ocd.programmed)
 
+    def test_flash_keep_same_sector(self):
+        rc, out = self.gdbs("flash", ELF, "--keep", "0x08000200-0x08000300")  # 镜像外，但和镜像同一个 1 KB 扇区
+        self.assertEqual(rc, 3, out)
+        self.assertIsNone(self.ocd.programmed)
+        rc, out = self.gdbs("flash", ELF, "--keep", "0x08000800-0x08001000")
+        self.assertEqual(rc, 0, out)
+        self.assertIsNotNone(self.ocd.programmed)
+
     def test_monitor_is_openocd(self):
         self.gdbs("monitor", "reset halt")
         self.assertEqual(self.ocd.state, "halted")

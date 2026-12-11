@@ -248,6 +248,30 @@ def describe_image(path, segs, keep, word):
     return bad
 
 
+def touched_ranges(segs, regions):
+    """烧录实际会动到的范围：落在 Flash 里的部分按扇区放大(擦除是整扇区，同一扇区里镜像外的字节也被擦掉)，
+    其余按字节。regions = [(start, length, sector_size)]"""
+    out = []
+    for addr, d in segs:
+        end = addr + len(d)
+        out.append((addr, end))
+        for s, n, bs in regions:
+            lo, hi = max(addr, s), min(end, s + n)
+            if lo < hi:
+                out.append((s + (lo - s) // bs * bs, min(s + n, s + -(-(hi - s) // bs) * bs)))
+    return out
+
+
+def keep_violations(segs, regions, keep):
+    """[(擦写范围, 保护范围)]：按扇区算，保护范围和要擦的扇区共用时也算"""
+    bad = []
+    for lo, hi in sorted(set(touched_ranges(segs, regions))):
+        for klo, khi in keep:
+            if lo < khi and klo < hi:
+                bad.append((max(lo, klo), min(hi, khi), klo, khi))
+    return bad
+
+
 def elf_symbol(elf, name):
     """-> (地址, 大小)；大小为 0(汇编里定义的)时按 4"""
     e = open_elf(elf)
@@ -622,6 +646,10 @@ class NetProbe:
     def check_flash_access(self):
         self.control("烧录")
 
+    def sector_layout(self):
+        """[(start, length, sector_size)]，拿不到时为空"""
+        return self.rsp.flash_regions()
+
     def flash(self, path, segs, a):
         r = self.rsp
         regions = r.flash_regions()
@@ -743,6 +771,23 @@ class UsbProbe:
 
     def check_flash_access(self):
         pass
+
+    def sector_layout(self):
+        """[(start, length, sector_size)]：每个扇区一项(OpenOCD flash info N sectors)，拿不到时为空"""
+        regions = []
+        for bank in range(64):
+            text = self.ocd.try_("flash info %d sectors" % bank)
+            if text is None:
+                break
+            m = re.search(r"^#\d+ : \S+ at (0x[0-9a-fA-F]+)", text, re.M)
+            if not m:
+                break
+            base = int(m.group(1), 16)
+            for off, size in re.findall(r"^\s*#\s*\d+: (0x[0-9a-fA-F]+) \((0x[0-9a-fA-F]+) ", text, re.M):
+                size = int(size, 16)
+                if size:
+                    regions.append((base + int(off, 16), size, size))
+        return regions
 
     def read(self, addr, length):
         first = addr & ~3
@@ -1046,6 +1091,18 @@ def cmd_flash(p, a):
     if not p.is_open():  # 镜像检查不需要目标：检查过了才连(连上就会停核)；batch 里已经连着
         p.open()
     p.check_flash_access()
+    if keep:
+        # 擦除按整扇区：保护范围和镜像在同一扇区里也会被擦掉，按调试器报告的扇区布局再查一遍
+        regions = p.sector_layout()
+        if not regions:
+            raise Fail("拿不到目标的 Flash 扇区布局，没法确认保护范围不会被整扇区擦掉，拒绝烧录", 3)
+        bad = keep_violations(segs, regions, keep)
+        for lo, hi, klo, khi in bad:
+            print("PROTECTED: 擦除 0x%08X-0x%08X(整扇区)，在保护范围 0x%08X-0x%08X 内" % (lo, hi, klo, khi),
+                  file=sys.stderr)
+        if bad:
+            raise Fail("保护范围和镜像在同一个扇区里，擦除会清掉它，拒绝烧录(保护范围要按扇区对齐，"
+                       "或者改镜像的地址)", 3)
     # 读保护：Flash 读不出来、CPUID 能读，就当作开了读保护
     try:
         p.read(segs[0][0] & ~3, 4)
