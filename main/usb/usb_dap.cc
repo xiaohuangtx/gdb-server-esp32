@@ -24,7 +24,11 @@
 static constexpr int kTaskStackSize = 4096;
 static constexpr int kTaskPriority = 5;
 static constexpr int kQueueLength = 8;  // > the packet count CmsisDap reports
+// Waiting for the host to pick up the previous response: in slices, to
+// notice a detach. A host busy elsewhere (stopped in a debugger, a slow UI)
+// may take a while; dropping the response would shift every later one.
 static constexpr TickType_t kTxTimeout = pdMS_TO_TICKS(100);
+static constexpr int kTxMaxWaits = 50;  // 5 s: the host is gone (it times out sooner)
 
 static constexpr uint8_t kVendorRequestMicrosoft = 1;
 static constexpr uint8_t kEpOut = 0x01;
@@ -277,7 +281,17 @@ static void Run(void*) {
             continue;
         }
         // One response at a time: wait for the previous one to be picked up
-        xSemaphoreTake(s_tx_done, kTxTimeout);
+        bool taken = false;
+        for (int waits = 0; !taken && s_mounted && waits < kTxMaxWaits; waits++) {
+            taken = xSemaphoreTake(s_tx_done, kTxTimeout) == pdTRUE;
+        }
+        if (!s_mounted) {
+            // Detached meanwhile: nobody takes it; ready for the next host
+            if (taken) {
+                xSemaphoreGive(s_tx_done);
+            }
+            continue;
+        }
         if (tud_vendor_n_write(0, response, length) == 0) {
             ESP_LOGW(TAG, "Response not sent");
             xSemaphoreGive(s_tx_done);
