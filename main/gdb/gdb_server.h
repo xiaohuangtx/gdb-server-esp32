@@ -146,6 +146,7 @@ private:
     bool FlashDone();
     // Ends a load left unfinished
     void FlashAbort();
+    void ResetFlashLoader();
     // GDB's qCRC: CRC-32 of target memory. False on a target access error.
     bool ReadMemoryCrc(uint32_t addr, uint32_t length, uint32_t* crc);
 

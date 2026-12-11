@@ -242,7 +242,7 @@ void GdbServer::EndPrimary() {
         // Also turns fault catch off while not connected
         probe.Detach();
     }
-    flash_loader_.reset();
+    ResetFlashLoader();
     sw_breakpoints_.clear();
     running_ = false;
     primary_ = nullptr;
@@ -1193,7 +1193,7 @@ FlashLoader* GdbServer::GetFlashLoader() {
         }
         // The old driver is gone, and with it what it had going on the target
         ESP_LOGE(TAG, "Target reconnected during the load, it fails");
-        flash_loader_.reset();
+        ResetFlashLoader();
         return nullptr;
     }
     // First block of a "load": nothing must run from the flash meanwhile
@@ -1204,6 +1204,7 @@ FlashLoader* GdbServer::GetFlashLoader() {
     }
     flash_driver_ = probe.GetFlash();
     flash_loader_ = std::make_unique<FlashLoader>(*flash_driver_, probe.GetDap(), incremental_);
+    probe.SetFlashing(true);
     flash_start_us_ = esp_timer_get_time();
     return flash_loader_.get();
 }
@@ -1254,8 +1255,13 @@ bool GdbServer::FlashDone() {
     if (incremental_ && stats.sectors > 0) {
         ESP_LOGI(TAG, "%d of %d sectors unchanged, left alone", stats.unchanged, stats.sectors);
     }
-    flash_loader_.reset();
+    ResetFlashLoader();
     return ok;
+}
+
+void GdbServer::ResetFlashLoader() {
+    flash_loader_.reset();
+    Probe::GetInstance().SetFlashing(false);
 }
 
 // Called with the probe locked and attached
@@ -1264,7 +1270,7 @@ void GdbServer::FlashAbort() {
         ESP_LOGW(TAG, "Load not finished");
         flash_loader_->Abort();
     }
-    flash_loader_.reset();
+    ResetFlashLoader();
 }
 
 void GdbServer::HandleMonitor(const std::string& command) {

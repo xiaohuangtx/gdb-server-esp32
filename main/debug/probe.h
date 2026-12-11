@@ -133,6 +133,11 @@ public:
     };
     Status GetStatus();
 
+    // A GDB "load" is in progress: its algorithm and buffers are in the
+    // target RAM between the packets, which RTT must not write meanwhile
+    void SetFlashing(bool flashing) { flashing_ = flashing; }
+    bool IsFlashing() const { return flashing_; }
+
 private:
     Probe() : dap_(swd_), core_(dap_) {}
 
@@ -153,6 +158,7 @@ private:
     // 0 while no host is active
     std::atomic<int64_t> external_until_us_ = 0;
     std::atomic<Host> external_host_ = Host::kNone;
+    std::atomic<bool> flashing_ = false;
 
     std::mutex status_mutex_;  // Guards status_
     Status status_;

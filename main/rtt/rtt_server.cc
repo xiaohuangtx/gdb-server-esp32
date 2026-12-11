@@ -279,7 +279,13 @@ void RttServer::Serve(int fd, std::string client) {
                     status_.found = false;
                 }
             }
-            if (!probe.Attach()) {
+            if (probe.IsFlashing()) {
+                // The load uses the RAM; the control block may move with the
+                // new firmware: searched again after it
+                if (found_) {
+                    Lost();
+                }
+            } else if (!probe.Attach()) {
                 attached = false;
             } else if (!found_) {
                 if (!Search()) {
