@@ -103,10 +103,8 @@ FLASHPARM flash_param;
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == uv_message) {
         if (wparam == MSG_UV2_CMDLINE || wparam == MSG_UV2_TRNLINE) {
+            // As µVision: the text as it is, the driver ends each line
             output += reinterpret_cast<const char*>(lparam);
-            if (wparam == MSG_UV2_TRNLINE) {
-                output += "\n";
-            }
         } else if (wparam == MSG_UV2_TERMINATE) {
             terminated = true;
         } else if (wparam == MSG_UV2_SERBOUT) {
@@ -503,6 +501,12 @@ void TestDebugSession(const std::string& target) {
     UC8 erased[2] = {0xFF, 0xFF};
     CHECK(RawWrite(kFlash + 0x80, erased, 2));
 
+    // µVision asks this before each "E" command: "not supported" shows there as an error
+    ACCMEMX query;
+    memset(&query, 0, sizeof(query));
+    query.accCmd = ACCMX_QUERY_ACC;
+    CHECK(dll_AG_MemAccX(&query) == ACCMX_DONE);
+
     // Reset
     dll_AG_Init(AG_EXECITEM | AG_RESET, nullptr);
     CHECK_EQ(cur_pc, kFlash);
@@ -566,9 +570,9 @@ void TestFlashLoad(const std::string& target) {
     dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
     printf("%s", output.c_str());
     CHECK(output.find("Programming Done.") != std::string::npos);
-    CHECK(output.find("Verify OK.") != std::string::npos);
+    CHECK(output.find("Verify OK.\n") != std::string::npos);  // Lines end with their newline
     CHECK(output.find("Application running ...") != std::string::npos);
-    CHECK(output.find("Flash Load finished at") != std::string::npos);
+    CHECK(output.find("Flash Load finished at") == std::string::npos);  // µVision prints it
     CHECK(progress_calls > 4);
     CHECK(!terminated);
 
@@ -582,7 +586,8 @@ void TestFlashLoad(const std::string& target) {
     range.nLen = 0x400;
     CHECK_EQ(dll_AG_MemAcc(AG_F_ERASE, nullptr, &range, 0), AG_INVALOP);
     dll_AG_Init(AG_EXECITEM | AG_UNINIT, nullptr);
-    CHECK(output.find("Full Chip Erase Done.") != std::string::npos);
+    CHECK(output.find("Full Chip Erase Done.\n") != std::string::npos);
+    CHECK(output.find("finished") == std::string::npos);  // µVision prints "Flash Erase finished"
 
     // Part of the image outside the flash: fails, nothing programmed
     Block outside{kFlash + 0xFFF0, std::vector<UC8>(32, 0x44)};
@@ -945,7 +950,7 @@ void TestLostConnection(const std::string& target) {
     ReadWord(kDrop, &error);  // The fake server drops the connections
     CHECK(error != 0);
     PumpFor(100);
-    CHECK(message_box.find("connection to the debugger was lost") != std::string::npos);
+    CHECK(message_box == "The connection to the debugger was lost.");  // Not followed by the same words
     CHECK(terminated);  // µVision is asked to end the session
     CHECK_EQ(ReadWord(kRam, &error), 0u);
     CHECK_EQ(error, AG_NOACCESS);

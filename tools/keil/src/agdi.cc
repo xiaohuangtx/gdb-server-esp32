@@ -17,7 +17,6 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
-#include <ctime>
 #include <atomic>
 #include <mutex>
 #include <set>
@@ -142,7 +141,10 @@ void SetPlayDead(const std::string& message) {
 
 void CheckConnection() {
     if (session != nullptr && session->IsBroken()) {
-        SetPlayDead(i18n::Format(i18n::kConnectionLost, {session->LastError()}));
+        // The plain "connection lost" said once, not as its own detail
+        const std::string error = session->LastError();
+        SetPlayDead(error == i18n::Get(i18n::kErrConnectionLost) ? std::string(i18n::Get(i18n::kConnectionLostNoDetail))
+                                                                 : i18n::Format(i18n::kConnectionLost, {error}));
     }
 }
 
@@ -675,14 +677,6 @@ void ProgressStop() {
     callback(AG_CB_PROGRESS, &progress_bar);
 }
 
-void PrintFlashTime() {
-    time_t now = time(nullptr);
-    struct tm* local = localtime(&now);
-    char clock[16];
-    snprintf(clock, sizeof(clock), "%02d:%02d:%02d", local->tm_hour, local->tm_min, local->tm_sec);
-    PrintText(i18n::Format(i18n::kFlashLoadFinished, {clock}));
-}
-
 // Blocks come in any order and may overlap (a later one wins): each block
 // of the image is contiguous and apart from the others
 void AddToImage(DebugSession::Image* image, uint32_t start, const uint8_t* data, uint32_t length) {
@@ -774,7 +768,7 @@ DWORD FlashLoad() {
             PrintText(i18n::Format(i18n::kResetFailedWarning, {session->LastError()}));
         }
     }
-    PrintFlashTime();
+    // µVision prints "Flash Load finished at ..." itself
     return 0;
 }
 
@@ -867,7 +861,8 @@ void Flush() {
     if (text.empty() || main_window == nullptr || pio == nullptr) {
         return;
     }
-    // One line per message; the build window takes lines without the newline
+    // One line per message, each with its newline. The build window shows each
+    // message as a line anyway, but the log of "UV4 -f/-b -o" runs them together without it
     size_t pos = 0;
     while (pos < text.size()) {
         size_t end = text.find('\n', pos);
@@ -876,10 +871,10 @@ void Flush() {
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
+        line += "\n";
         if (pio->FlashLoad) {
             SendMessage(main_window, uv_message, MSG_UV2_TRNLINE, reinterpret_cast<LPARAM>(line.c_str()));
         } else {
-            line += "\n";
             SendMessage(main_window, uv_message, MSG_UV2_CMDLINE, reinterpret_cast<LPARAM>(line.c_str()));
         }
     }
@@ -1176,7 +1171,7 @@ U32 _EXPO_ AG_MemAcc(U16 nCode, UC8* pB, GADR* pA, UL32 nMany) {
                     PrintText(i18n::Format(i18n::kFlashEraseFailed, {text}));
                     error = AG_WRFAILED;
                 }
-                PrintFlashTime();
+                // µVision prints "Flash Erase finished ..." itself
             }
             break;
         default:
@@ -1575,6 +1570,13 @@ U32 _EXPO_ AG_MemAccX(ACCMEMX* pIn) {
         case ACCMX_WRITE:
             ok = session->WriteMemory(address, pIn->pB8, bytes, &failed);
             break;
+        case ACCMX_QUERY_ACC:
+            // Asked before each "E" command (nothing in it): any size goes. Not
+            // answering makes µVision print "unsupported interface function"
+            if (pIn->pB8 != nullptr && pIn->nMany > 0) {
+                memset(pIn->pB8, ACCMX_U8 | ACCMX_U16 | ACCMX_U32, pIn->nMany);
+            }
+            return ACCMX_DONE;
         default:
             return ACCMX_NOTSUPP;
     }

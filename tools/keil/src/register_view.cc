@@ -156,6 +156,10 @@ void RegGet(RITEM* vp, int nR) {
     const uint8_t control = static_cast<uint8_t>(shadow.r[DebugSession::kControl]);
     bool changed;
     U16 n = vp->nItem;
+    // µVision starts each item at 0 with no text: a register that is 0 at once
+    // is no change, but its text still has to be drawn
+    char shown[sizeof(vp->szVal)];
+    memcpy(shown, vp->szVal, sizeof(shown));
 
     if (n <= 0x0F || n == kMsp || n == kPsp) {
         v.u32 = shadow.r[n <= 0x0F ? static_cast<int>(n) : (n == kMsp ? DebugSession::kMsp : DebugSession::kPsp)];
@@ -237,6 +241,9 @@ void RegGet(RITEM* vp, int nR) {
     if (!changed) {
         if (vp->iHigh) {
             vp->iHigh = 0;
+            vp->iDraw = 1;
+        }
+        if (memcmp(shown, vp->szVal, sizeof(shown)) != 0) {
             vp->iDraw = 1;
         }
     } else {

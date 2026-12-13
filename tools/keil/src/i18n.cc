@@ -119,6 +119,7 @@ const Entry kEnglish[] = {
     {kFlmBadFlashDevice, "its FlashDevice gives no size or no sectors"},
 
     {kConnectionLost, "The connection to the debugger was lost:\n{0}"},
+    {kConnectionLostNoDetail, "The connection to the debugger was lost."},
     {kConditionalBreakpoints,
      "Conditional breakpoints (checked after every instruction) are not supported.\n"
      "Please remove them and start again."},
@@ -143,7 +144,6 @@ const Entry kEnglish[] = {
     {kApplicationRunning, "Application running ..."},
     {kResetFailedWarning, "Warning: reset failed - {0}"},
     {kResetFailed, "Reset failed: {0}"},
-    {kFlashLoadFinished, "Flash Load finished at {0}"},
     {kAddressNotSet,
      "The address of the ESP32 debugger is not set.\n"
      "Options for Target > Debug > Settings: enter gdb-xxxxxx.local or its IP address."},
@@ -279,6 +279,7 @@ const Entry kChinese[] = {
     {kFlmBadFlashDevice, "FlashDevice 中没有大小或扇区表"},
 
     {kConnectionLost, "与调试器的连接已断开：\n{0}"},
+    {kConnectionLostNoDetail, "与调试器的连接已断开。"},
     {kConditionalBreakpoints, "不支持条件断点（每条指令执行后检查）。\n请删除这些断点后重新开始。"},
     {kConditionalBreakpointsLine, "不支持条件断点（每条指令执行后检查）"},
     {kNoFreeBreakpoint, "无法在 {0} 设置断点：{1} 个硬件断点已全部占用。\n请减少断点数量后重新开始。"},
@@ -297,7 +298,6 @@ const Entry kChinese[] = {
     {kApplicationRunning, "应用程序已运行 ..."},
     {kResetFailedWarning, "警告：复位失败 - {0}"},
     {kResetFailed, "复位失败：{0}"},
-    {kFlashLoadFinished, "Flash 下载完成于 {0}"},
     {kAddressNotSet,
      "尚未设置 ESP32 调试器的地址。\n"
      "请在 Options for Target > Debug > Settings 中填写 gdb-xxxxxx.local 或它的 IP 地址。"},

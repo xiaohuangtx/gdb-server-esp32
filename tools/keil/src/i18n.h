@@ -98,6 +98,7 @@ enum Text {
 
     // Driver messages (message boxes, Build Output, progress bar)
     kConnectionLost,  // {0} error
+    kConnectionLostNoDetail,
     kConditionalBreakpoints,
     kConditionalBreakpointsLine,
     kNoFreeBreakpoint,   // {0} address, {1} count
@@ -116,7 +117,6 @@ enum Text {
     kApplicationRunning,
     kResetFailedWarning,  // {0} error
     kResetFailed,         // {0} error
-    kFlashLoadFinished,   // {0} time
     kAddressNotSet,
     kCannotConnectDebugger,  // {0} host:port, {1} error
     kConnectedTo,            // {0} host:port, {1} core, {2} breakpoints, {3} watchpoints
