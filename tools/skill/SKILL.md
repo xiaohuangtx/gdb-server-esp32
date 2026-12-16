@@ -25,7 +25,7 @@ description: Debug, flash and test ARM Cortex-M firmware through the user's SWD 
 
 ## 红线
 
-1. **哪些命令会停核**（网络、没有 IDE 连着时）：`read`、`write`、`verify`、`status` 和只由它们组成的 `batch` **不停核**；`regs`、`reset`、`fault`、`flash`、`monitor`（只查看的 `info`/`rtt` 除外）和含这些步骤的 `batch` 会让目标暂停，命令结束才继续。调试器固件太旧时读内存也会停核，脚本会提示升级。探测可达性只用 `ping`，不用 `nc` 连 3333。电机等停核危险的目标，只用不停核的命令（见 [memory.md](references/memory.md)）。
+1. **哪些命令会停核**（网络、没有 IDE 连着时）：`read`、`write`、`verify`、`status` 和只由它们组成的 `batch` **不停核**；`regs`、`reset`、`fault`、`flash`、`monitor`（不带参数的 `info`、`rtt`、`speed` 等只查看的命令除外）和含这些步骤的 `batch` 会让目标暂停，命令结束才继续。调试器固件太旧时读内存也会停核，脚本会提示升级。探测可达性只用 `ping`，不用 `nc` 连 3333。电机等停核危险的目标，只用不停核的命令（见 [memory.md](references/memory.md)）。
 2. **不踢用户的 IDE**：退出码 6 表示 GDB 控制连接被占着，请用户断开 IDE；只有用户同意后才加 `--takeover`。
 3. **烧录检查不过就停下**：读保护（退出码 4）**绝不解除**，解除就是整片擦除，交给用户决定；产品标识不同（退出码 5）要用户确认后才加 `--force`；有 bootloader 或参数区的项目要带 `--keep` / `--stamp`，只烧应用的固件（见 [flash.md](references/flash.md)）。
    **编译生成了 .hex 就烧 .hex**，不自己解析 .elf/.axf/.out；给了 ELF 时脚本也会自动换成同目录同名、同一次编译生成的 .hex，只有没有 hex 时才解析 ELF。

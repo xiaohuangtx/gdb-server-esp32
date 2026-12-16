@@ -2,7 +2,7 @@
 """mcu-debug skill 的离线测试：不需要调试器、目标板，也不需要 arm-none-eabi 工具链，只要 Python 3。
 改了 scripts/ 下的脚本之后跑一遍：
 
-  python3 run_all.py            # 全部(约 1 分钟)
+  python3 run_all.py            # 全部(约 40 秒)
   python3 run_all.py -k elf     # 只跑名字里带 elf 的
   python3 run_all.py -v         # 每项都列出来
 

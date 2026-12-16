@@ -45,7 +45,7 @@ python3 tools/skill/scripts/gdbs.py -h
 
 ## 测试
 
-改了 `scripts/` 下的脚本之后跑一遍离线测试（不需要调试器、目标板和 arm-none-eabi 工具链，约 20 秒）：
+改了 `scripts/` 下的脚本之后跑一遍离线测试（不需要调试器、目标板和 arm-none-eabi 工具链，约 40 秒）：
 
 ```sh
 python3 tools/skill/tests/run_all.py            # 全部
