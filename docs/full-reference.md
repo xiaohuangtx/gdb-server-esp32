@@ -33,7 +33,7 @@
 - 网络：GDB、RTT 和串口有活动时保持 Wi-Fi 常开；连续空闲达到配置的超时时间后，连接路由器时可进入 modem sleep（热点不会省电）。用 mDNS 发布 `gdb-xxxxxx.local`（IPv4 + IPv6，所有服务双栈监听），不用记 IP；名称可以在管理后台改
 - Wi-Fi：保存多个 SSID，没有配置时开启配网热点；已保存的 Wi-Fi 都连不上时开启设备热点，电脑直接连设备调试，见[没有 Wi-Fi 时](#没有-wi-fi-时)
 - 多个 GDB 连接：第一个连接控制目标；之后的连接是只读监视连接，不暂停目标，目标运行中也能读写内存，可用于 Cortex-Debug 的 Live Watch。客户端也可以在第一个包 `qSupported` 里带上 `gdbs-watch+`，即使没有控制连接也作为监视连接、不暂停目标（`tools/skill` 的脚本读写内存时就这样用）。监视连接一旦发出运行控制、断点、写寄存器、烧录或 `monitor` 命令（只查看的 `help`、`info`、不带参数的 `rtt` / `speed` / `incremental` / `faultcatch` 除外），就接管为控制连接，替换掉旧的（例如 Wi-Fi 断线后残留的旧连接）
-- 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟、RTT 搜索范围和 mDNS 名称，烧录 hex / bin 文件，上传 FLM 烧录算法，管理 Wi-Fi，升级本设备固件（OTA，4MB 版本没有），查看运行日志和 RTT 输出，设置谁能连接调试端口
+- 管理后台：`http://gdb-xxxxxx.local/` 查看目标状态（IDCODE、内核、Flash、运行 / 暂停）、GDB 和 RTT 的连接情况，复位目标，设置 SWD 时钟、RTT 搜索范围和 mDNS 名称，烧录 hex / bin 文件，上传 FLM 烧录算法，管理 Wi-Fi，升级本设备固件（OTA，4MB 版本没有），查看运行日志和 RTT 输出，设置谁能连接调试端口。这些功能也都能通过 HTTP 接口调用，见 [HTTP API](http-api.md)
 - 访问控制：设置管理密码后，调试端口（GDB、RTT、串口透传、elaphureLink）只接受白名单里的电脑和最近登录过管理后台的电脑（默认放行 8 小时）；不用的服务可以在后台关闭。没设密码时不拦截，见[访问控制](#访问控制)
 - BOOT 按键：长按进入 Wi-Fi 配网
 - AI Agent 调试：附带一个 skill（`tools/skill/`），让 AI Agent 通过本设备烧录、读写内存、看 RTT / 串口日志、分析故障，见[用 AI Agent 调试](#用-ai-agent-调试)
