@@ -16,11 +16,11 @@ DEFAULT_VIDPID = (0x303A, 0x4010)  # 调试器固件默认的 USB VID/PID(固件
 
 
 def setup_console():
-    """输出被管道接走时(Agent 调用)Windows 上默认是 ANSI 代码页，中文会报 UnicodeEncodeError：统一 UTF-8"""
+    """输出被管道接走时(Agent 调用)Windows 上默认是 ANSI 代码页，中文会报 UnicodeEncodeError：统一 UTF-8。
+    换行也统一为 \\n：Windows 默认写成 \\r\\n，调用方按行匹配(正则的 $)时会多一个 \\r"""
     for s in (sys.stdout, sys.stderr):
         try:
-            if (s.encoding or "").lower().replace("-", "") != "utf8":
-                s.reconfigure(encoding="utf-8", errors="replace")
+            s.reconfigure(encoding="utf-8", errors="replace", newline="\n")
         except (AttributeError, ValueError):
             pass
 
