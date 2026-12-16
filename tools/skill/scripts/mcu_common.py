@@ -63,9 +63,7 @@ _mdns_cache = {}
 def mdns_query(name, timeout=1.5):
     """一次性 mDNS 查询(RFC 6762 §5.1)：向 224.0.0.251:5353 问 A 记录，响应方单播回到我们的端口。
     不依赖系统的 mDNS 支持(Linux 没装 avahi/nss-mdns、部分 Windows 解析不了 .local)"""
-    labels = name.rstrip(".").split(".")
-    q = struct.pack(">HHHHHH", 0, 0, 1, 0, 0, 0) + b"".join(
-        bytes([len(x)]) + x.encode() for x in labels) + b"\0" + struct.pack(">HH", 1, 0x8001)  # A, IN + 要单播回复
+    q = _mdns_question(name, 1)  # A, IN + 要单播回复
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
@@ -106,11 +104,13 @@ def _dns_name(data, off):
         off += 1 + n
 
 
-def _mdns_answer(data, name):
+def _dns_records(data):
+    """应答包 -> [(名字(小写，不带末尾的点), 类型, rdata 的偏移, rdata 长度)]；不是应答或包坏了 -> 已解析出的部分"""
+    out = []
     try:
         _, flags, qd, an, ns, ar = struct.unpack_from(">HHHHHH", data)
         if not flags & 0x8000:  # 不是应答
-            return None
+            return out
         off = 12
         for _ in range(qd):
             _, off = _dns_name(data, off)
@@ -119,12 +119,125 @@ def _mdns_answer(data, name):
             rname, off = _dns_name(data, off)
             rtype, _, _, rdlen = struct.unpack_from(">HHIH", data, off)
             off += 10
-            if rtype == 1 and rdlen == 4 and rname.lower().rstrip(".") == name.lower().rstrip("."):
-                return socket.inet_ntoa(data[off:off + 4])
+            if off + rdlen > len(data):
+                break
+            out.append((rname.lower().rstrip("."), rtype, off, rdlen))
             off += rdlen
     except (struct.error, IndexError, ValueError):
         pass
+    return out
+
+
+def _mdns_answer(data, name):
+    name = name.lower().rstrip(".")
+    for rname, rtype, off, rdlen in _dns_records(data):
+        if rtype == 1 and rdlen == 4 and rname == name:
+            return socket.inet_ntoa(data[off:off + 4])
     return None
+
+
+def _mdns_question(name, qtype):
+    return struct.pack(">HHHHHH", 0, 0, 1, 0, 0, 0) + b"".join(
+        bytes([len(x)]) + x.encode() for x in name.rstrip(".").split(".")) + b"\0" + struct.pack(">HH", qtype, 0x8001)
+
+
+def _local_ipv4():
+    """本机各网卡的 IPv4(不含回环)：mDNS 组播只从一张网卡发出去，多网卡(网线 + Wi-Fi、虚拟网卡)时要每张都发"""
+    ips = set()
+    try:
+        for i in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(i[4][0])
+    except OSError:
+        pass
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("224.0.0.251", 5353))  # UDP connect 不发包，只选出默认的出口网卡
+        ips.add(s.getsockname()[0])
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return sorted(ip for ip in ips if not ip.startswith("127.") and ip != "0.0.0.0")
+
+
+def _mdns_collect(queries, timeout):
+    """从每张网卡把 queries 组播出去，收 timeout 秒内的全部应答包。源端口不是 5353，按 RFC 6762 §6.7
+    应答单播回到我们的端口(和 mdns_query 一样不用加入组播组、不占 5353)"""
+    import select
+    socks = []
+    for ip in _local_ipv4() or [None]:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+            if ip:
+                s.bind((ip, 0))
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+            socks.append(s)
+        except OSError:
+            s.close()
+    packets = []
+    try:
+        deadline = time.time() + timeout
+        for rnd in range(2):  # 发两轮：组播 UDP 可能丢
+            for s in socks:
+                for q in queries:
+                    try:
+                        s.sendto(q, ("224.0.0.251", 5353))
+                    except OSError:
+                        pass
+            end = deadline if rnd else time.time() + timeout / 2
+            while socks:
+                left = end - time.time()
+                if left <= 0:
+                    break
+                ready = select.select(socks, [], [], left)[0]
+                for s in ready:
+                    try:
+                        packets.append(s.recvfrom(4096)[0])
+                    except OSError:
+                        pass
+    finally:
+        for s in socks:
+            s.close()
+    return packets
+
+
+def _mdns_services(packets, service):
+    """应答包 -> {实例全名: {"host", "port", "ip"}}，没出现的字段为 None"""
+    service = service.lower().rstrip(".")
+    found, srv, addr = {}, {}, {}
+    for data in packets:
+        for rname, rtype, off, rdlen in _dns_records(data):
+            try:
+                if rtype == 12 and rname == service:  # PTR -> 实例
+                    found.setdefault(_dns_name(data, off)[0].rstrip("."), None)
+                elif rtype == 33 and rdlen > 6:        # SRV -> 主机名 + 端口
+                    port = struct.unpack_from(">H", data, off + 4)[0]
+                    srv[rname] = (_dns_name(data, off + 6)[0].rstrip("."), port)
+                elif rtype == 1 and rdlen == 4:        # A
+                    addr.setdefault(rname, socket.inet_ntoa(data[off:off + 4]))
+            except (struct.error, IndexError, ValueError):
+                pass
+    out = {}
+    for inst in found:
+        host, port = srv.get(inst.lower(), (None, None))
+        out[inst] = {"host": host, "port": port, "ip": addr.get(host.lower()) if host else None}
+    return out
+
+
+def mdns_browse(service, timeout=2.0):
+    """局域网里提供 service(例如 _gdbserver._tcp.local)的设备 -> {实例全名: {"host", "port", "ip"}}。
+    应答里没带 SRV / A 时再单独问一次"""
+    packets = _mdns_collect([_mdns_question(service, 12)], timeout)
+    out = _mdns_services(packets, service)
+    missing = [i for i, v in out.items() if not v["host"]]
+    if missing:  # 和第一轮的包合在一起解析(PTR 在第一轮里)
+        packets += _mdns_collect([_mdns_question(i, 33) for i in missing], min(timeout, 1.0))
+        out = _mdns_services(packets, service)
+    for v in out.values():
+        if v["host"] and not v["ip"]:
+            v["ip"] = mdns_query(v["host"], timeout=1.0)
+    return out
 
 
 def resolve(host, port):

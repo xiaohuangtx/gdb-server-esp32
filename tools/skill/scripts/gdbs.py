@@ -17,6 +17,7 @@
   GDBS_KEEP       烧录保护范围 "0x08000000-0x08005000,..."；GDBS_STAMP_ADDR 产品标识字地址
 
 子命令(各自 -h 看参数)：
+  discover            局域网里的调试器(mDNS)：名字、IP、连着什么芯片、GDB 是否被占着。不连调试端口、不停核
   ping                可达性(网络：只连 HTTP 端口，不停核、不踢人；USB：usb-server 在不在)
   status              目标、Flash、RTT、谁占着 GDB
   read ADDR|SYMBOL    读内存(不停核；网络方式要调试器固件支持 gdbs-watch，旧固件会短暂停核)
@@ -71,7 +72,7 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I 不会自动加脚本目录
 import flm  # noqa: E402
 from mcu_common import (Elf, ElfError, Serial, connect_tcp, find_serial, hex_bytes, is_elf,  # noqa: E402
-                        list_serial_ports, resolve, resolve_ip, setup_console)
+                        list_serial_ports, mdns_browse, resolve, resolve_ip, setup_console)
 
 READ_CHUNK = 2046  # 'm' 包一次最多读的字节数(调试器包长 4096：(4096 - 4) / 2)
 
@@ -994,6 +995,56 @@ def cmd_ping(p, a):
         print("mDNS 解析慢：之后可以直接用 IP，GDBS_HOST=%s" % addr[0])
 
 
+def discover_status(ip):
+    """不带密码取 /api/status -> (状态 dict, 说明)。不发 GDBS_PASSWORD：扫到的设备不一定是用户的"""
+    port = env_port("GDBS_HTTP_PORT", "80")
+    url = "http://%s%s/api/status" % (ip, "" if port == 80 else ":%d" % port)
+    try:
+        with urllib.request.urlopen(url, timeout=3) as r:
+            return json.loads(r.read().decode("utf-8", "replace")), ""
+    except urllib.error.HTTPError as e:
+        return None, "设了管理密码，看不到目标" if e.code == 401 else "HTTP %d" % e.code
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return None, "HTTP 连不上(%s)" % getattr(e, "reason", e)
+
+
+def discover_text(st):
+    """/api/status -> 一行说明：目标、谁在用"""
+    t = st.get("target", {})
+    if t.get("external"):
+        tgt = "目标被 USB/elaphureLink 占着%s" % ("(%s)" % t["external_host"] if t.get("external_host") else "")
+    elif t.get("attached"):
+        tgt = "%s %s，%s" % (t.get("core") or "?", (t.get("flash") or "Flash: no driver"), t.get("state") or "?")
+    else:
+        tgt = "目标未连接" + ("(%s)" % t["error"] if t.get("error") else "")
+    parts = [st.get("version") or "?", tgt]
+    if st.get("gdb", {}).get("connected"):
+        parts.append("GDB 被 %s 占着" % (st["gdb"].get("client") or "别人"))
+    return "  ".join(parts)
+
+
+def cmd_discover(p, a):
+    """局域网里的调试器：mDNS 找 _gdbserver._tcp 服务，不连调试端口、不停核"""
+    found = mdns_browse("_gdbserver._tcp.local", timeout=a.t)
+    if not found:
+        raise Fail("局域网里没找到调试器(mDNS 没有应答)：调试器没上电、和电脑不在同一网络(路由器开了 AP 隔离、"
+                   "访客网络)，或防火墙拦了 UDP 5353 的应答。知道地址就直接 --host 名字或 IP", 2)
+    gdb_port = env_port("GDBS_GDB_PORT", "3333")
+    rows = []
+    for inst, v in sorted(found.items(), key=lambda x: (x[1]["host"] or x[0]).lower()):
+        host = v["host"] or inst
+        st, why = discover_status(v["ip"]) if v["ip"] and not a.no_status else (None, "")
+        line = "%-22s %-15s" % (host, v["ip"] or "(没有 IPv4 地址)")
+        if v["port"] and v["port"] != gdb_port:
+            line += " GDB 端口 %d" % v["port"]
+        line += "  " + (discover_text(st) if st else why)
+        rows.append(line.rstrip())
+    print("找到 %d 个调试器(没连调试端口，目标没停)：" % len(rows))
+    for r in rows:
+        print("  " + r)
+    print("之后的命令用 --host <名字>(mDNS 慢或不通时用 IP)")
+
+
 def symbol_or_addr(a):
     try:
         return num(a.what), None
@@ -1645,7 +1696,7 @@ def flm_remove(a):
     print("已删除 #%d；Flash 驱动：%s" % (a.id, flm_driver_text(api.call("GET", "/api/status").get("target", {}))))
 
 
-NO_PROBE = {"ping", "image", "usb_server", "logs", "dump", "config", "flm"}  # 不连调试端口(flm add 自己连)
+NO_PROBE = {"ping", "discover", "image", "usb_server", "logs", "dump", "config", "flm"}  # 不连调试端口(flm add 自己连)
 SELF_OPEN = {"gdb", "send", "flash"}                               # 自己管理连接
 
 
@@ -1665,6 +1716,9 @@ def build_parser():
         return subs.add_parser(name, parents=[common])
 
     sub("ping")
+    p = sub("discover")
+    p.add_argument("-t", type=float, default=2.0, help="等 mDNS 应答多少秒，默认 2")
+    p.add_argument("--no-status", action="store_true", help="只列名字和 IP，不取各调试器的状态(HTTP)")
     sub("status")
     p = sub("read")
     p.add_argument("what", help="地址或符号名(要 --elf)")

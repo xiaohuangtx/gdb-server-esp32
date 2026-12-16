@@ -18,7 +18,7 @@ description: Debug, flash and test ARM Cortex-M firmware through the user's SWD 
 
 ## 开始之前
 
-- **选方式**：用户给了调试器地址（`gdb-a1b2c3.local`、IP）就走网络；调试器用 USB 线接在电脑上、网络不通时走 USB；不清楚就问用户（也可以看 `.vscode/launch.json` 的 `gdbTarget`）。
+- **选方式**：用户给了调试器地址（`gdb-a1b2c3.local`、IP）就走网络；调试器用 USB 线接在电脑上、网络不通时走 USB。没给地址时先看项目说明、长期记忆和 `.vscode/launch.json` 的 `gdbTarget`，再 `$G discover` 找局域网里的调试器：只有一台就用它，有几台按连着的芯片挑，挑不出来就列给用户选；一台都没有就问用户。
 - **先 `$G ping`，再 `$G status`**：`ping` 只连 HTTP 端口，不停核，会显示解析出的 IP（系统解析不了 `.local` 时脚本自己发 mDNS 查询）；`status` 显示目标、Flash 驱动、RTT 控制块、GDB 控制连接是不是被 IDE 占着、是否卡在 HardFault 里。
 - 依赖：网络方式只要 Python 3（标准库），烧 elf、按符号读写、源码行定位都由脚本自己解析 ELF。可选：`arm-none-eabi-gdb`（只在回溯调用栈、按类型打印变量时用）；USB 方式要 OpenOCD。
 - 用户第一次给外设手册、模组说明时，把路径记进项目说明或长期记忆，下次不用再要。
@@ -36,6 +36,7 @@ description: Debug, flash and test ARM Cortex-M firmware through the user's SWD 
 ## 命令
 
 ```sh
+$G discover                                  # 局域网里的调试器(mDNS)：名字、IP、芯片、GDB 是否被占着；不停核
 $G ping                                      # 可达性：只连 HTTP 端口，不停核
 $G status
 $G flash build/app.hex                       # 优先用 hex。检查 → 烧录(网络：增量) → CRC 校验 → 复位运行；成功输出 FLASH OK

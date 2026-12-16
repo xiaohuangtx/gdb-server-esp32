@@ -15,7 +15,7 @@
   test_usb      USB 方式(假 OpenOCD)：regs/halt/resume、交给 OpenOCD 的是检查过的 hex、usb-server --stop
   test_rtt      RTT/串口采集：收发、十六进制、断线重连、停止、拒绝重复启动、残留控制文件
   test_serial   串口：POSIX 用伪终端实测；Windows 的代码用模拟的 kernel32 和注册表跑一遍
-  test_mdns     mDNS 查询包的构造和应答解析
+  test_mdns     mDNS 查询包的构造和应答解析、找局域网里的调试器(discover)
   test_flm      FLM 算法：解析和组装(和管理后台的 JS 逐字节对比，要 node)、.pdsc 选型号、pack 来源(含按范围下载)、
                 查找、flm add 上传绑定(假调试器)
 
