@@ -9,6 +9,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { findKeilSvd, listPackSvds, packRoots, parseKeilSvd } from './core/svd';
 import { launchConfigurations, substitute } from './firmware';
 import { t } from './util';
 
@@ -54,12 +55,23 @@ async function find(pattern: string, folder: vscode.WorkspaceFolder | undefined)
     return out.sort((a, b) => b.mtime - a.mtime);
 }
 
-/** ${workspaceFolder}/… for a file in the folder: launch.json then works on other computers too */
+/**
+ * ${workspaceFolder}/… for a file in the folder, ${env:LOCALAPPDATA}/… or
+ * ${userHome}/… for one of this user's (installed packs): launch.json then
+ * works on other computers too
+ */
 export function configPath(file: string, folder: vscode.WorkspaceFolder | undefined): string {
-    if (folder) {
-        const relative = path.relative(folder.uri.fsPath, file);
-        if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
-            return '${workspaceFolder}/' + relative.split(path.sep).join('/');
+    const bases: Array<[string | undefined, string]> = [
+        [folder?.uri.fsPath, '${workspaceFolder}'],
+        [process.env.LOCALAPPDATA, '${env:LOCALAPPDATA}'],
+        [process.env.USERPROFILE ?? process.env.HOME, '${userHome}'],
+    ];
+    for (const [base, variable] of bases) {
+        if (base) {
+            const relative = path.relative(base, file);
+            if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+                return variable + '/' + relative.split(path.sep).join('/');
+            }
         }
     }
     return file;
@@ -85,7 +97,10 @@ async function pickFile(options: {
     found: Found[];
     folder: vscode.WorkspaceFolder | undefined;
     current?: string;
-    top?: FileItem;
+    /** Before the files found: "none", recommendations */
+    top?: FileItem[];
+    /** After them, under a separator of this label */
+    extra?: { label: string; items: FileItem[] };
     filters: Record<string, string[]>;
     enterPrompt: string;
     enterValue: string;
@@ -94,15 +109,27 @@ async function pickFile(options: {
     const base = folder?.uri.fsPath;
     const current = options.current ? substitute(options.current, folder) : undefined;
     const found = [...options.found];
-    if (current && !found.some(f => samePath(f.file, current))) {
-        found.unshift({ file: current, mtime: -1 });
+    const top = (options.top ?? []).map(item => {
+        const isCurrent = current !== undefined && item.file !== undefined && samePath(item.file, current);
+        return isCurrent ? { ...item, label: item.label.replace(/^\$\([\w-]+\)/, '$(check)'), detail: `${item.detail ?? ''} · ${t('current choice')}` } : item;
+    });
+    const listed = (file: string) => top.some(i => i.file && samePath(i.file, file));
+    const extra = (options.extra?.items ?? []).filter(i => !i.file || !listed(i.file));
+    if (current && !listed(current) && !found.some(f => samePath(f.file, current)) && !extra.some(i => i.file && samePath(i.file, current))) {
+        let mtime = -1;
+        try {
+            mtime = fs.statSync(current).mtimeMs;
+        } catch {
+            // Not there (not built yet)
+        }
+        found.unshift({ file: current, mtime });
     }
     if (current) {
         // The current choice first
         found.sort((a, b) => (samePath(a.file, current) ? -1 : samePath(b.file, current) ? 1 : 0));
     }
-    const items: FileItem[] = options.top ? [options.top] : [];
-    for (const f of found) {
+    const items: FileItem[] = [...top];
+    for (const f of found.filter(x => !listed(x.file))) {
         const isCurrent = current !== undefined && samePath(f.file, current);
         const when = f.mtime >= 0 ? new Date(f.mtime).toLocaleString() : t('not found (not built yet?)');
         items.push({
@@ -111,6 +138,10 @@ async function pickFile(options: {
             detail: when + (isCurrent ? ' · ' + t('current choice') : ''),
             file: f.file,
         });
+    }
+    if (extra.length) {
+        items.push({ label: options.extra!.label, kind: vscode.QuickPickItemKind.Separator });
+        items.push(...extra.map(i => (current && i.file && samePath(i.file, current) ? { ...i, label: `$(check) ${i.label}`, detail: t('current choice') } : i)));
     }
     items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
     items.push({ label: '$(folder-opened) ' + t('Browse…'), browse: true, alwaysShow: true });
@@ -178,15 +209,65 @@ export async function pickLoadFile(folder: vscode.WorkspaceFolder | undefined, e
         found,
         folder,
         current: current || undefined,
-        top: {
+        top: [{
             label: `${current ? '$(file-binary)' : '$(check)'} ${t('The ELF / AXF itself (default)')}`,
             description: path.basename(elf),
             detail: t('GDB loads the debug file. Keil .axf files may not load right this way: choose the hex then.') + (current ? '' : ' · ' + t('current choice')),
             useElf: true,
-        },
+        }],
         filters: { 'Intel HEX': ['hex', 'ihex'] },
         enterPrompt: t('Path of the hex file; ${workspaceFolder} may be used. It need not exist yet.'),
         enterValue: '${workspaceFolder}/build/firmware.hex',
+    });
+}
+
+/**
+ * The SVD file for the peripheral registers view: '' = none. Offered: the
+ * one each Keil project (.uvprojx) names, the project's .svd files, those
+ * of the installed CMSIS packs (Keil's, CMSIS-Toolbox's).
+ */
+export async function pickSvdFile(folder: vscode.WorkspaceFolder | undefined, current?: string): Promise<string | undefined> {
+    const roots = packRoots();
+    const base = folder?.uri.fsPath;
+    const recommended: FileItem[] = [];
+    const projects = await vscode.workspace.findFiles(folder ? new vscode.RelativePattern(folder, '**/*.uvprojx') : '**/*.uvprojx', EXCLUDE, 10);
+    for (const uri of projects) {
+        try {
+            const svd = parseKeilSvd(fs.readFileSync(uri.fsPath, 'utf8'));
+            const file = svd && findKeilSvd(svd, roots);
+            if (file && !recommended.some(r => r.file && samePath(r.file, file))) {
+                recommended.push({
+                    label: `$(star-full) ${path.basename(file)}`,
+                    description: svd!.device,
+                    detail: t('Named by the Keil project {0}', base ? path.relative(base, uri.fsPath) : path.basename(uri.fsPath)),
+                    file,
+                });
+            }
+        } catch {
+            // Not readable: not offered
+        }
+    }
+    const found = await find('**/*.{svd,SVD}', folder);
+    const packs = listPackSvds(roots).sort((a, b) => path.basename(a.file).localeCompare(path.basename(b.file)));
+    return pickFile({
+        title: t('SVD file (peripheral registers view)'),
+        placeHolder: recommended.length ? t('The one named by the Keil project comes first; type to search the chip, e.g. F103')
+            : t('Type to search the chip, e.g. F103'),
+        found,
+        folder,
+        current: current || undefined,
+        top: [{
+            label: `${current ? '$(circle-slash)' : '$(check)'} ${t('No SVD file')}`,
+            detail: t('The peripheral registers view stays empty') + (current ? '' : ' · ' + t('current choice')),
+            useElf: true,
+        }, ...recommended],
+        extra: {
+            label: t('Installed CMSIS packs'),
+            items: packs.map(p => ({ label: `$(file) ${path.basename(p.file)}`, description: p.pack, file: p.file })),
+        },
+        filters: { SVD: ['svd'] },
+        enterPrompt: t('Path of the SVD file; ${workspaceFolder} and ${env:NAME} may be used.'),
+        enterValue: '${workspaceFolder}/chip.svd',
     });
 }
 
@@ -296,43 +377,88 @@ export function describeDebugFiles(): string {
     return path.basename(executable) + (loadFile ? ` → ${path.basename(loadFile)}` : '');
 }
 
+/** For the actions view: the SVD file of the first gdb-esp32 configuration */
+export function describeSvd(): string {
+    const found = launchConfigurations().find(c => c.config.type === 'gdb-esp32');
+    const svd = text(found?.config.svdFile);
+    return svd ? path.basename(svd) : t('not chosen yet');
+}
+
 /**
- * The command: picks the files of a gdb-esp32 configuration (which one, when
- * there are several) and writes them to launch.json; makes one when there is none
+ * The project and the gdb-esp32 configuration of its launch.json to change
+ * (asked when there are several); cfg undefined when there is none yet
  */
-export async function selectDebugFiles(): Promise<void> {
+async function chooseConfiguration(): Promise<{ folder: vscode.WorkspaceFolder; cfg?: vscode.DebugConfiguration } | undefined> {
     const folders = vscode.workspace.workspaceFolders ?? [];
     const folder = folders.length > 1 ? await vscode.window.showWorkspaceFolderPick({ placeHolder: t('Project of the debug configuration') }) : folders[0];
     if (!folder) {
         if (!folders.length) {
             void vscode.window.showErrorMessage(t('Open the project folder first: the choice is kept in its .vscode/launch.json.'));
         }
-        return;
+        return undefined;
     }
-    const ours = folderConfigurations(folder).filter(c => c?.type === 'gdb-esp32' && typeof c.name === 'string');
-    let cfg: vscode.DebugConfiguration | undefined = ours[0];
-    if (ours.length > 1) {
-        const choice = await vscode.window.showQuickPick(ours.map(c => ({
-            label: c.name as string,
-            description: [text(c.executable), text(c.loadFile)].filter(Boolean).map(f => path.basename(f)).join(' → '),
-            cfg: c,
-        })), { title: t('Debug configuration to change'), ignoreFocusOut: true });
-        if (!choice) {
-            return;
-        }
-        cfg = choice.cfg;
+    const ours = folderConfigurations(folder).filter(c => c?.type === 'gdb-esp32' && typeof c.name === 'string' && !c[PICK_KEY]);
+    if (ours.length <= 1) {
+        return { folder, cfg: ours[0] };
     }
-    const files = await pickDebugFiles(folder, cfg);
-    if (!files) {
-        return;
-    }
-    const updated = cfg ? withFiles(cfg, files) : newConfiguration(files);
+    const choice = await vscode.window.showQuickPick(ours.map(c => ({
+        label: c.name as string,
+        description: [text(c.executable), text(c.loadFile)].filter(Boolean).map(f => path.basename(f)).join(' → '),
+        cfg: c as vscode.DebugConfiguration,
+    })), { title: t('Debug configuration to change'), ignoreFocusOut: true });
+    return choice ? { folder, cfg: choice.cfg } : undefined;
+}
+
+async function save(folder: vscode.WorkspaceFolder, cfg: vscode.DebugConfiguration, what: string): Promise<void> {
     try {
-        await saveConfiguration(folder, updated);
+        await saveConfiguration(folder, cfg);
     } catch (error) {
         void vscode.window.showErrorMessage(t('Cannot write .vscode/launch.json: {0}', error instanceof Error ? error.message : String(error)));
         return;
     }
-    const what = path.basename(files.executable) + (files.loadFile ? ` → ${path.basename(files.loadFile)}` : '');
-    void vscode.window.showInformationMessage(t('Debug configuration "{0}" in .vscode/launch.json: {1}', updated.name, what));
+    void vscode.window.showInformationMessage(t('Debug configuration "{0}" in .vscode/launch.json: {1}', cfg.name, what));
+}
+
+/** The command: picks the SVD file of a gdb-esp32 configuration (its debug files first when there is none) */
+export async function selectSvdFile(): Promise<void> {
+    const chosen = await chooseConfiguration();
+    if (!chosen) {
+        return;
+    }
+    let cfg = chosen.cfg;
+    if (!cfg) {
+        const files = await pickDebugFiles(chosen.folder);
+        if (!files) {
+            return;
+        }
+        cfg = newConfiguration(files);
+    }
+    const svd = await pickSvdFile(chosen.folder, text(cfg.svdFile) || undefined);
+    if (svd === undefined) {
+        return;
+    }
+    const updated: vscode.DebugConfiguration = { ...cfg };
+    if (svd) {
+        updated.svdFile = svd;
+    } else {
+        delete updated.svdFile;
+    }
+    await save(chosen.folder, updated, svd ? 'SVD ' + path.basename(svd) : t('No SVD file'));
+}
+
+/**
+ * The command: picks the files of a gdb-esp32 configuration (which one, when
+ * there are several) and writes them to launch.json; makes one when there is none
+ */
+export async function selectDebugFiles(): Promise<void> {
+    const chosen = await chooseConfiguration();
+    if (!chosen) {
+        return;
+    }
+    const files = await pickDebugFiles(chosen.folder, chosen.cfg);
+    if (!files) {
+        return;
+    }
+    const updated = chosen.cfg ? withFiles(chosen.cfg, files) : newConfiguration(files);
+    await save(chosen.folder, updated, path.basename(files.executable) + (files.loadFile ? ` → ${path.basename(files.loadFile)}` : ''));
 }

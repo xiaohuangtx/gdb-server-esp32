@@ -92,8 +92,8 @@ it('status bar and views show the debugger and its target', async api => {
     assert.ok(rows.some(r => String(r.description).includes('IDCODE 0x2BA01477')));
 
     const actions = api.actionsView.getChildren().map(a => api.actionsView.getTreeItem(a).command!.command);
-    assert.deepStrictEqual(actions, ['gdbEsp32.flash', 'gdbEsp32.selectDebugFiles', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.openRtt',
-        'gdbEsp32.openUart', 'gdbEsp32.analyzeFault', 'gdbEsp32.openAdmin']);
+    assert.deepStrictEqual(actions, ['gdbEsp32.flash', 'gdbEsp32.selectDebugFiles', 'gdbEsp32.selectSvdFile', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.openRtt',
+        'gdbEsp32.openUart', 'gdbEsp32.analyzeFault', 'gdbEsp32.openAdmin', 'gdbEsp32.openSettings']);
 
     // Held by CMSIS-DAP: yellow
     await fake('POST', '/test/set', { target: { external: true, external_host: 'Keil' } });
@@ -419,7 +419,7 @@ it('USB: chosen, the status bar and views say so', async api => {
     const rows = api.devicesView.getChildren(roots[0]).map(n => api.devicesView.getTreeItem(n));
     assert.ok(rows.some(r => r.description === 'target/stm32f4x.cfg'));
     const actions = api.actionsView.getChildren().map(a => api.actionsView.getTreeItem(a).command!.command);
-    assert.deepStrictEqual(actions, ['gdbEsp32.flash', 'gdbEsp32.selectDebugFiles', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectUsbTarget']);
+    assert.deepStrictEqual(actions, ['gdbEsp32.flash', 'gdbEsp32.selectDebugFiles', 'gdbEsp32.selectSvdFile', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectUsbTarget', 'gdbEsp32.openSettings']);
 });
 
 it('USB: a gdb-esp32 configuration becomes a cortex-debug one for OpenOCD', async () => {

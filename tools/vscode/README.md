@@ -57,7 +57,7 @@
 | `device` | 用哪台调试器（主机名或 IP，可带 `:端口`）。不写时用状态栏里选中的 |
 | `load` | 开始调试时烧录，默认 `true` |
 | `runToEntryPoint` | 启动后运行到这个函数 |
-| `svdFile` | 外设寄存器视图的 SVD 文件 |
+| `svdFile` | 外设寄存器视图的 SVD 文件。用「操作 → SVD 文件…」选：Keil 工程（`.uvprojx`）指定的排在最前，还列出项目里的 `.svd` 和已安装芯片包（Keil / CMSIS-Toolbox 的 CMSIS Pack）里的，输入芯片型号可以搜索。芯片包里的文件写成 `${env:LOCALAPPDATA}/…` 或 `${userHome}/…`，换台电脑也能用 |
 | `liveWatch` | 目标运行时读变量（Live Watch），默认 `true`。调试器把第二个 GDB 连接当作只读监视连接 |
 | `openRtt` | 开始调试时打开 RTT 终端，默认按设置 `gdbEsp32.rtt.openOnDebug` |
 | `request` | `launch`（复位、烧录）或 `attach`（不复位、不烧录，调试正在运行的固件） |
@@ -134,7 +134,7 @@ ESP32-S2 / S3 / S31 的原生 USB 口接到电脑上时，调试器就是一个 
 ### 活动栏「GDB-ESP32」
 
 - **调试器**：扫描到的、手动添加的调试器。当前使用的那台展开显示目标、Flash 驱动、SWD 时钟、GDB / RTT / 串口的状态。标题栏按钮：重新扫描、按地址添加；右键：使用、复制 GDB 地址、打开管理后台、移除（手动添加的）。
-- **操作**：烧录、调试文件（调试用的 ELF / AXF 和烧录用的 hex）、复位、复位并暂停、打开 RTT、打开串口、故障分析、打开管理后台。标题栏按钮「烧录指定文件…」每次都让你选文件。
+- **操作**：烧录、调试文件（调试用的 ELF / AXF 和烧录用的 hex）、SVD 文件、复位、复位并暂停、打开 RTT、打开串口、故障分析、打开管理后台、设置。标题栏按钮：「烧录指定文件…」每次都让你选文件；齿轮打开设置页面（只列出本插件的设置）。
 
 Wi-Fi、OTA、FLM 算法、访问控制等不常用的设置不在插件里重做，用「打开管理后台」在浏览器里改。
 
@@ -214,7 +214,7 @@ npm run package        # 生成 dist/gdb-esp32.vsix
 | `src/core/` | 不依赖 VS Code 的部分（单元测试覆盖）：mDNS、HTTP、WebSocket、GDB 远程协议、hex / ELF 解析、烧录流程、故障说明、终端输出格式 |
 | `src/device.ts` | 调试器的选择、地址解析、状态（WebSocket 推送）、密码 |
 | `src/debug.ts` | `gdb-esp32` 调试配置 → Cortex-Debug 配置 |
-| `src/debugFiles.ts` | 选调试用的 ELF / AXF 和烧录用的 hex，写进 `launch.json` |
+| `src/debugFiles.ts`、`src/core/svd.ts` | 选调试用的 ELF / AXF、烧录用的 hex 和 SVD 文件，写进 `launch.json` |
 | `src/flashing.ts`、`src/firmware.ts` | 烧录、复位、选固件文件 |
 | `src/fault.ts` | 故障分析、源码定位 |
 | `src/usb.ts`、`src/core/openocd.ts` | USB：OpenOCD 的参数、启动、目标配置选择 |

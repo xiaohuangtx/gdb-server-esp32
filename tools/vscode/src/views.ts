@@ -2,7 +2,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { DEFAULT_GDB_PORT, DeviceManager, Discovered } from './device';
-import { describeDebugFiles } from './debugFiles';
+import { describeDebugFiles, describeSvd } from './debugFiles';
 import { describeListed, detailRows, summarize } from './present';
 import { config, t } from './util';
 
@@ -117,7 +117,7 @@ export class DevicesView implements vscode.TreeDataProvider<DeviceNode>, vscode.
     }
 }
 
-const USB_ACTIONS = ['gdbEsp32.flash', 'gdbEsp32.selectDebugFiles', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectUsbTarget'];
+const USB_ACTIONS = ['gdbEsp32.flash', 'gdbEsp32.selectDebugFiles', 'gdbEsp32.selectSvdFile', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectUsbTarget', 'gdbEsp32.openSettings'];
 
 interface Action {
     command: string;
@@ -157,6 +157,10 @@ export class ActionsView implements vscode.TreeDataProvider<Action>, vscode.Disp
                 command: 'gdbEsp32.selectDebugFiles', label: t('Debug files…'), icon: 'file-binary',
                 description: () => describeDebugFiles(),
             },
+            {
+                command: 'gdbEsp32.selectSvdFile', label: t('SVD file…'), icon: 'circuit-board',
+                description: () => describeSvd(),
+            },
             { command: 'gdbEsp32.reset', label: t('Reset'), icon: 'debug-restart' },
             { command: 'gdbEsp32.resetHalt', label: t('Reset and halt'), icon: 'debug-pause' },
             {
@@ -182,6 +186,7 @@ export class ActionsView implements vscode.TreeDataProvider<Action>, vscode.Disp
                 command: 'gdbEsp32.selectUsbTarget', label: t('OpenOCD target config…'), icon: 'settings-gear',
                 description: () => config().get<string>('usb.target', '') || undefined,
             },
+            { command: 'gdbEsp32.openSettings', label: t('Settings'), icon: 'gear' },
         ];
     }
 

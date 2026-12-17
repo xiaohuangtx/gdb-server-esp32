@@ -9,6 +9,7 @@ import { elfLoadSegments, loadImage, parseIntelHex, preferHex } from '../../src/
 import { buildQuery, parseResponse } from '../../src/core/mdns';
 import { escapeBinary, gdbCrc32, parseFlashRegions } from '../../src/core/rsp';
 import { OutputFormatter, parseHexBytes, timestamp } from '../../src/core/stream';
+import { findKeilSvd, listPackSvds, parseKeilSvd } from '../../src/core/svd';
 import { parseDeviceRef } from '../../src/deviceRef';
 import { ROOT } from './helpers';
 
@@ -234,4 +235,44 @@ test('device addresses as typed', () => {
     assert.strictEqual(parseDeviceRef('a b'), undefined);
     assert.strictEqual(parseDeviceRef('host:99999'), undefined);
     assert.strictEqual(parseDeviceRef(''), undefined);
+});
+
+// ---------------------------------------------------------------- SVD files
+
+test('SVD: the one a Keil project names, found in the installed packs', () => {
+    const uvprojx = `<Targets><Target><TargetOption><TargetCommonOption>
+          <Device>STM32F072CBTx</Device>
+          <Vendor>STMicroelectronics</Vendor>
+          <PackID>Keil.STM32F0xx_DFP.2.1.0</PackID>
+          <SFDFile>$$Device:STM32F072CBTx$CMSIS\\SVD\\STM32F0x2.svd</SFDFile>
+        </TargetCommonOption></TargetOption></Target></Targets>`;
+    const svd = parseKeilSvd(uvprojx)!;
+    assert.deepStrictEqual(svd, { device: 'STM32F072CBTx', vendor: 'Keil', pack: 'STM32F0xx_DFP', version: '2.1.0', file: 'CMSIS/SVD/STM32F0x2.svd' });
+    assert.strictEqual(parseKeilSvd('<SFDFile></SFDFile><PackID>Keil.X.1.0.0</PackID>'), undefined);
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'packs-'));
+    try {
+        const put = (rel: string) => {
+            const file = path.join(root, ...rel.split('/'));
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file, '<device/>');
+            return file;
+        };
+        assert.strictEqual(findKeilSvd(svd, [root]), undefined);
+        // Another version only: the newest installed
+        put('Keil/STM32F0xx_DFP/2.0.0/CMSIS/SVD/STM32F0x2.svd');
+        const newer = put('Keil/STM32F0xx_DFP/2.0.10/CMSIS/SVD/STM32F0x2.svd');
+        assert.strictEqual(findKeilSvd(svd, [root]), newer);
+        // The project's version when there
+        const exact = put('Keil/STM32F0xx_DFP/2.1.0/CMSIS/SVD/STM32F0x2.svd');
+        assert.strictEqual(findKeilSvd(svd, [root]), exact);
+
+        put('Keil/STM32F0xx_DFP/.Web/ignored.svd');
+        put('.Download/ignored.svd');
+        const listed = listPackSvds([root]).map(p => `${p.pack} ${path.basename(p.file)}`).sort();
+        assert.deepStrictEqual(listed, ['Keil/STM32F0xx_DFP/2.0.0 STM32F0x2.svd', 'Keil/STM32F0xx_DFP/2.0.10 STM32F0x2.svd',
+            'Keil/STM32F0xx_DFP/2.1.0 STM32F0x2.svd']);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
 });

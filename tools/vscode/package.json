@@ -129,10 +129,22 @@
         "icon": "$(file-binary)"
       },
       {
+        "command": "gdbEsp32.selectSvdFile",
+        "title": "%cmd.selectSvdFile%",
+        "category": "GDB-ESP32",
+        "icon": "$(circuit-board)"
+      },
+      {
         "command": "gdbEsp32.flashFile",
         "title": "%cmd.flashFile%",
         "category": "GDB-ESP32",
         "icon": "$(file-binary)"
+      },
+      {
+        "command": "gdbEsp32.openSettings",
+        "title": "%cmd.openSettings%",
+        "category": "GDB-ESP32",
+        "icon": "$(gear)"
       },
       {
         "command": "gdbEsp32.showLog",
@@ -267,6 +279,11 @@
           "command": "gdbEsp32.flashFile",
           "when": "view == gdbEsp32.actions",
           "group": "navigation@1"
+        },
+        {
+          "command": "gdbEsp32.openSettings",
+          "when": "view == gdbEsp32.actions",
+          "group": "navigation@2"
         },
         {
           "command": "gdbEsp32.showLog",

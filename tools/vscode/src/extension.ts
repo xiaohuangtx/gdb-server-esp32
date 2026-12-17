@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { DebugSupport } from './debug';
-import { selectDebugFiles } from './debugFiles';
+import { selectDebugFiles, selectSvdFile } from './debugFiles';
 import { Device, DeviceManager, Discovered } from './device';
 import { FaultSupport } from './fault';
 import { Firmware } from './firmware';
@@ -125,6 +125,9 @@ export function activate(context: vscode.ExtensionContext): Api {
     register('gdbEsp32.flash', (uri?: vscode.Uri) => flashing.flash({ uri: uri instanceof vscode.Uri ? uri : undefined }));
     register('gdbEsp32.flashFile', () => flashing.flash({ pick: true }));
     register('gdbEsp32.selectDebugFiles', () => selectDebugFiles());
+    register('gdbEsp32.selectSvdFile', () => selectSvdFile());
+    // The settings page with only this extension's settings
+    register('gdbEsp32.openSettings', () => vscode.commands.executeCommand('workbench.action.openSettings', '@ext:xiaohuangtx.gdb-esp32'));
     register('gdbEsp32.reset', () => flashing.reset(false));
     register('gdbEsp32.resetHalt', () => flashing.reset(true));
     register('gdbEsp32.openRtt', withDevice(device => terminals.show('rtt', device)));

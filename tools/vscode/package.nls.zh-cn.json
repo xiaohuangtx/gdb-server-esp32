@@ -33,7 +33,7 @@
   "debug.device": "使用的调试器（主机名或 IP，可带 :端口）。默认用状态栏里选中的。",
   "debug.load": "开始调试时烧录固件（GDB `load`，增量烧录）。默认 true。",
   "debug.runToEntryPoint": "启动后运行到这个函数，例如 `main`。",
-  "debug.svdFile": "外设寄存器视图用的 SVD 文件。",
+  "debug.svdFile": "外设寄存器视图用的 SVD 文件。可用 **GDB-ESP32: 选择 SVD 文件** 来选。",
   "debug.liveWatch": "目标运行时读取变量（Cortex-Debug 的 Live Watch，走第二个 GDB 连接）。默认 true。",
   "debug.openRtt": "开始调试时打开 RTT 终端。默认按设置 gdbEsp32.rtt.openOnDebug。",
   "debug.cwd": "工作目录（源码路径）。默认是工作区文件夹。",
@@ -82,5 +82,7 @@
   "config.language": "插件提示、视图和状态栏的语言，修改后立即生效。命令标题和设置说明跟随 VS Code 的显示语言。",
   "config.language.zh": "简体中文",
   "config.language.en": "English",
-  "config.language.auto": "跟随 VS Code 的显示语言"
+  "config.language.auto": "跟随 VS Code 的显示语言",
+  "cmd.openSettings": "打开设置",
+  "cmd.selectSvdFile": "选择 SVD 文件…"
 }
