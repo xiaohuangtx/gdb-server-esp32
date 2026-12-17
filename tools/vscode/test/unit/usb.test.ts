@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { programFlash } from '../../src/core/flash';
 import { elfHasSymbol, parseIntelHex } from '../../src/core/image';
 import {
-    OpenOcdCommand, OpenOcdError, adapterCommands, diagnose, getVersion, parseVersion, runCommands, startGdbServer,
+    OpenOcdCommand, OpenOcdError, adapterCommands, diagnose, getVersion, parseVersion, runCommands, serverPorts, startGdbServer,
     targetForFlashDriver, versionOk,
 } from '../../src/core/openocd';
 import { RspClient } from '../../src/core/rsp';
@@ -39,6 +39,9 @@ test('OpenOCD adapter commands: CMSIS-DAP over USB bulk, this probe, SWD', () =>
     ]);
     assert.ok(!adapterCommands({ target: 'x', speed: 1000 }).some(c => c.includes('vid_pid')), 'no VID:PID: any probe');
     assert.strictEqual(adapterCommands({ target: 'x', speed: 1000, serial: 'a b{c}' })[2], 'adapter serial {a bc}');
+    // The 0.12.0 release has only gdb_port; newer ones "gdb port"
+    assert.deepStrictEqual(serverPorts('3333'), ['-c', 'if {[catch {gdb port 3333}]} {gdb_port 3333}',
+        '-c', 'if {[catch {tcl port disabled}]} {tcl_port disabled}', '-c', 'if {[catch {telnet port disabled}]} {telnet_port disabled}']);
 });
 
 test('OpenOCD versions, failures, targets by chip, ELF symbols', () => {
@@ -110,8 +113,8 @@ test('real OpenOCD takes the adapter commands (no probe plugged in)', { skip: re
     assert.ok(version && versionOk(version), `version ${version}`);
     await assert.rejects(startGdbServer(command, { ...options, vidpid: 'ffff:fffe' }, { timeoutMs: 20000 }), (e: unknown) => {
         assert.ok(e instanceof OpenOcdError);
-        // Syntax errors would show before the probe search
-        assert.ok(!/invalid command name|wrong # args/.test(e.output), e.output);
+        // Getting as far as looking for the probe: every command before it was taken
+        // (a command OpenOCD does not know ends it before, as "gdb port" did on 0.12.0)
         assert.strictEqual(diagnose(e.output).code, 'no-probe', e.output);
         return true;
     });

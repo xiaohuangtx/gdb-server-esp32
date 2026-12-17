@@ -2,7 +2,7 @@
 extension's tests (the extension runs it as: python fake_openocd.py <args>).
 
   --version                  prints a version line, as OpenOCD does
-  -c "gdb port N" ... (init) serves the fake GDB server of tools/keil/tests on
+  -c "gdb port N" (gdb_port) serves the fake GDB server of tools/keil/tests on
                              port N (OpenOCD's GDB server: memory map, vFlash,
                              qCRC, monitor) and says it listens, as OpenOCD
   -c "gdb port disabled"     runs the commands and exits (reset, shutdown)
@@ -14,6 +14,7 @@ FAKE_OPENOCD_FAIL=no-probe: fails as OpenOCD does without the probe.
 
 import json
 import os
+import re
 import sys
 import time
 
@@ -42,7 +43,8 @@ def main(args):
         sys.stderr.write("Error: unable to find a matching CMSIS-DAP device\n")
         sys.stderr.flush()
         return 1
-    port = next((c.split()[2] for c in commands if c.startswith("gdb port ")), "3333")
+    # "gdb port N", or as the extension sends it: "if {[catch {gdb port N}]} {gdb_port N}"
+    port = next((m.group(1) for m in (re.search(r"gdb[ _]port (\w+)", c) for c in commands) if m), "3333")
     if port == "disabled":
         for c in commands:
             if c.startswith("reset"):

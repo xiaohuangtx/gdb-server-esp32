@@ -64,6 +64,16 @@ export function targetFile(target: string): string {
 /** After the target config: GDB detaching lets the target run (as the network GDB server does) */
 export const DETACH_RESUMES = '[target current] configure -event gdb-detach { catch resume }';
 
+/**
+ * The servers' ports as -c options: the GDB port (a number or "disabled"),
+ * Tcl and telnet off. "gdb port" is newer than the 0.12.0 release (which has
+ * only gdb_port, and newer ones call gdb_port deprecated): the new name, else the old.
+ */
+export function serverPorts(gdb: string): string[] {
+    const set = (name: string, value: string) => `if {[catch {${name} port ${value}}]} {${name}_port ${value}}`;
+    return ['-c', set('gdb', gdb), '-c', set('tcl', 'disabled'), '-c', set('telnet', 'disabled')];
+}
+
 /** "0.12.0" from "Open On-Chip Debugger 0.12.0+dev-01234 (2024-...)"; undefined if none */
 export function parseVersion(text: string): string | undefined {
     return /Open On-Chip Debugger\s+v?(\d+\.\d+\.\d+)/.exec(text)?.[1];
@@ -138,7 +148,7 @@ export async function startGdbServer(command: OpenOcdCommand, o: UsbOptions, opt
         args.push('-c', c);
     }
     args.push('-f', targetFile(o.target),
-        '-c', 'bindto 127.0.0.1', '-c', `gdb port ${port}`, '-c', 'tcl port disabled', '-c', 'telnet port disabled');
+        '-c', 'bindto 127.0.0.1', ...serverPorts(String(port)));
     const child: ChildProcess = spawn(command.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     let exited = false;
@@ -196,7 +206,7 @@ export function runCommands(command: OpenOcdCommand, o: UsbOptions, commands: st
     for (const c of adapterCommands(o)) {
         args.push('-c', c);
     }
-    args.push('-f', targetFile(o.target), '-c', 'gdb port disabled', '-c', 'tcl port disabled', '-c', 'telnet port disabled', '-c', 'init');
+    args.push('-f', targetFile(o.target), ...serverPorts('disabled'), '-c', 'init');
     for (const c of commands) {
         args.push('-c', c);
     }
