@@ -1,0 +1,10 @@
+**
+!out/src/**/*.js
+!media/**
+!l10n/**
+!package.json
+!package.nls.json
+!package.nls.*.json
+!README.md
+!CHANGELOG.md
+!LICENSE

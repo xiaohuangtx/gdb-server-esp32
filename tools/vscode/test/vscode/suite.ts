@@ -1,0 +1,316 @@
+/**
+ * Runs in VS Code's extension host (see run.ts): the extension against the
+ * fake device, end to end. A plain runner: tests in order, the first failure
+ * ends the run.
+ */
+import * as assert from 'assert';
+import * as http from 'http';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import type { Api } from '../../src/extension';
+
+const ports = JSON.parse(process.env.GDBESP32_FAKE ?? '{}');
+
+function fake(method: string, urlPath: string, body?: object): Promise<any> {
+    return new Promise((resolve, reject) => {
+        const data = body ? Buffer.from(JSON.stringify(body)) : undefined;
+        const req = http.request({
+            host: '127.0.0.1', port: ports.http, path: urlPath, method, agent: false,
+            headers: data ? { 'Content-Type': 'application/json', 'Content-Length': data.length } : {},
+        }, res => {
+            const chunks: Buffer[] = [];
+            res.on('data', c => chunks.push(c));
+            res.on('end', () => {
+                const text = Buffer.concat(chunks).toString();
+                try {
+                    resolve(JSON.parse(text));
+                } catch {
+                    resolve(text);
+                }
+            });
+        });
+        req.on('error', reject);
+        req.end(data);
+    });
+}
+
+async function waitFor<T>(what: string, check: () => Promise<T | undefined> | T | undefined, timeoutMs = 10000): Promise<T> {
+    const end = Date.now() + timeoutMs;
+    for (;;) {
+        const value = await check();
+        if (value) {
+            return value;
+        }
+        if (Date.now() > end) {
+            throw new Error(`timed out waiting for ${what}`);
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+}
+
+const tests: Array<[string, (api: Api) => Promise<void>]> = [];
+const it = (name: string, run: (api: Api) => Promise<void>) => tests.push([name, run]);
+
+it('activates, takes the pinned debugger and goes live', async api => {
+    const device = await waitFor('the device', () => api.manager.current);
+    assert.strictEqual(device.host, '127.0.0.1');
+    assert.strictEqual(device.gdbPort, ports.gdb);
+    await waitFor('its status', () => device.status);
+    await waitFor('the WebSocket', () => device.live);
+    assert.strictEqual(device.status!.target.core, 'Cortex-M4');
+    const commands = await vscode.commands.getCommands(true);
+    for (const id of ['gdbEsp32.flash', 'gdbEsp32.openRtt', 'gdbEsp32.analyzeFault', 'gdbEsp32.selectDevice']) {
+        assert.ok(commands.includes(id), id);
+    }
+});
+
+it('applies the project\'s serial settings to the debugger', async () => {
+    await waitFor('uart_baud 9600', async () => (await fake('GET', '/test/state')).config.uart_baud === 9600);
+});
+
+it('status bar and views show the debugger and its target', async api => {
+    const item = api.statusBar.item;
+    await waitFor('the status bar text', () => item.text.includes('STM32F4') || undefined);
+    assert.match(item.text, /^\$\(radio-tower\) 127\.0\.0\.1 · STM32F4 · (running|运行中)$/);
+    assert.strictEqual(item.backgroundColor, undefined);
+
+    const roots = api.devicesView.getChildren();
+    assert.strictEqual(roots.length, 1);
+    const root = api.devicesView.getTreeItem(roots[0]);
+    assert.strictEqual(root.contextValue, 'device.current');
+    assert.strictEqual(root.collapsibleState, vscode.TreeItemCollapsibleState.Expanded);
+    assert.match(String(root.description), /STM32F4/);
+    const rows = api.devicesView.getChildren(roots[0]).map(n => api.devicesView.getTreeItem(n));
+    const labels = rows.map(r => String(r.label));
+    assert.ok(labels.includes('SWD') && labels.includes('GDB') && labels.includes('RTT'), labels.join(','));
+    assert.ok(rows.some(r => String(r.description).includes('IDCODE 0x2BA01477')));
+
+    const actions = api.actionsView.getChildren().map(a => api.actionsView.getTreeItem(a).command!.command);
+    assert.deepStrictEqual(actions, ['gdbEsp32.flash', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.openRtt',
+        'gdbEsp32.openUart', 'gdbEsp32.analyzeFault', 'gdbEsp32.openAdmin']);
+
+    // Held by CMSIS-DAP: yellow
+    await fake('POST', '/test/set', { target: { external: true, external_host: 'Keil' } });
+    await waitFor('the warning', () => item.backgroundColor !== undefined || undefined);
+    assert.match(item.text, /^\$\(lock\) .*Keil/);
+    await fake('POST', '/test/set', { target: { external: false } });
+    await waitFor('back to normal', () => item.backgroundColor === undefined || undefined);
+});
+
+it('status changes arrive over the WebSocket', async api => {
+    await fake('POST', '/test/set', { target: { state: 'halted' } });
+    await waitFor('halted', () => api.manager.current!.status!.target.state === 'halted');
+    await fake('POST', '/test/set', { target: { state: 'running' } });
+    await waitFor('running', () => api.manager.current!.status!.target.state === 'running');
+});
+
+it('${command:gdbEsp32.gdbTarget} gives ip:port', async () => {
+    assert.strictEqual(await vscode.commands.executeCommand('gdbEsp32.gdbTarget'), `127.0.0.1:${ports.gdb}`);
+});
+
+it('a gdb-esp32 launch configuration becomes a cortex-debug one', async () => {
+    let captured: vscode.DebugConfiguration | undefined;
+    const capture = vscode.debug.registerDebugConfigurationProvider('cortex-debug', {
+        resolveDebugConfiguration(_folder, cfg) {
+            captured = cfg;
+            return undefined;  // Abort: no GDB here
+        },
+    });
+    try {
+        const folder = vscode.workspace.workspaceFolders![0];
+        await vscode.debug.startDebugging(folder, {
+            type: 'gdb-esp32', request: 'launch', name: 'test', executable: '${workspaceFolder}/build/app.elf', runToEntryPoint: 'main',
+        });
+        await waitFor('the resolved configuration', () => captured);
+    } finally {
+        capture.dispose();
+    }
+    assert.strictEqual(captured!.type, 'cortex-debug');
+    assert.strictEqual(captured!.servertype, 'external');
+    assert.strictEqual(captured!.gdbTarget, `127.0.0.1:${ports.gdb}`);
+    assert.deepStrictEqual(captured!.overrideLaunchCommands, ['monitor reset halt', 'load']);
+    assert.deepStrictEqual(captured!.liveWatch, { enabled: true, samplesPerSecond: 4 });
+    assert.strictEqual(captured!.runToEntryPoint, 'main');
+    assert.strictEqual(captured!.gdbEsp32.host, '127.0.0.1');
+    assert.strictEqual(captured!.device, undefined);
+});
+
+it('a cortex-debug configuration aimed at a .local name gets the address', async () => {
+    let captured: vscode.DebugConfiguration | undefined;
+    const capture = vscode.debug.registerDebugConfigurationProvider('cortex-debug', {
+        resolveDebugConfiguration(_folder, cfg) {
+            captured = cfg;
+            return undefined;
+        },
+    });
+    try {
+        await vscode.debug.startDebugging(vscode.workspace.workspaceFolders![0], {
+            type: 'cortex-debug', request: 'launch', name: 'plain', servertype: 'external',
+            gdbTarget: `gdb-test01.local:${ports.gdb}`, executable: '${workspaceFolder}/build/app.elf',
+        });
+        await waitFor('the resolved configuration', () => captured);
+    } finally {
+        capture.dispose();
+    }
+    assert.strictEqual(captured!.gdbTarget, `127.0.0.1:${ports.gdb}`, 'resolved by the extension\'s mDNS');
+});
+
+it('scan finds the debugger (mDNS)', async api => {
+    await vscode.commands.executeCommand('gdbEsp32.scan');
+    const found = api.manager.discovered.get('gdb-test01.local');
+    assert.ok(found, 'listed');
+    assert.strictEqual(found!.address, '127.0.0.1');
+    assert.strictEqual(found!.status?.hostname, 'gdb-test01');
+});
+
+it('flashes a hex from the explorer, verified on the target', async () => {
+    const folder = vscode.workspace.workspaceFolders![0].uri.fsPath;
+    await vscode.commands.executeCommand('gdbEsp32.flash', vscode.Uri.file(path.join(folder, 'build', 'app.hex')));
+    const state = await fake('GET', '/test/state');
+    assert.ok(state.gdb_packets.includes('vFlashDone'), 'programmed');
+    assert.ok(state.gdb_packets.some((p: string) => p.startsWith('qCRC:')), 'verified');
+    const flash = await fake('GET', '/test/flash?addr=0x08000000&size=16');
+    assert.notStrictEqual(flash.hex, 'ff'.repeat(16));
+});
+
+it('resets through the admin API', async () => {
+    await vscode.commands.executeCommand('gdbEsp32.resetHalt');
+    await waitFor('the reset', async () => (await fake('GET', '/test/state')).requests.includes('POST /api/target/reset'));
+});
+
+it('a real debug session: Cortex-Debug and GDB load through the debugger, RTT opens, GDB lets go at the end', async api => {
+    if (!process.env.GDBESP32_REAL_GDB) {
+        console.log('        (skipped: no GDB)');
+        return;
+    }
+    await fake('POST', '/test/set', { gdb_log_clear: true });
+    const started = new Promise<vscode.DebugSession>(resolve => {
+        const listener = vscode.debug.onDidStartDebugSession(session => {
+            listener.dispose();
+            resolve(session);
+        });
+    });
+    const ok = await vscode.debug.startDebugging(vscode.workspace.workspaceFolders![0], {
+        type: 'gdb-esp32', request: 'launch', name: 'real', executable: '${workspaceFolder}/build/app.elf', openRtt: true,
+    });
+    assert.ok(ok, 'started');
+    const session = await started;
+    assert.strictEqual(session.type, 'cortex-debug');
+    await waitFor('GDB load to finish', async () => (await fake('GET', '/test/state')).gdb_packets.includes('vFlashDone'), 60000);
+    await waitFor('the RTT terminal', () => vscode.window.terminals.find(t => t.name.startsWith('RTT')), 10000);
+    await waitFor('GDB on the status', () => api.manager.current!.status?.gdb?.connected || undefined, 10000);
+    const ended = new Promise<void>(resolve => {
+        const listener = vscode.debug.onDidTerminateDebugSession(() => {
+            listener.dispose();
+            resolve();
+        });
+    });
+    await vscode.debug.stopDebugging(session);
+    await ended;
+    await waitFor('GDB gone', async () => {
+        const status = await api.manager.refreshStatus();
+        return status && !status.gdb?.connected;
+    }, 15000);
+});
+
+it('RTT terminal: shows the output, sends a typed line', async api => {
+    await vscode.commands.executeCommand('gdbEsp32.openRtt');
+    await waitFor('the RTT connection', async () => (await fake('GET', '/test/state')).rtt_connections > 0);
+    const terminal = await waitFor('the terminal', () => vscode.window.terminals.find(t => t.name.startsWith('RTT')));
+    await new Promise(resolve => setTimeout(resolve, 300));
+    terminal.sendText('help', true);
+    await waitFor('the line', async () => (await fake('GET', '/test/state')).rtt_received === 'help\n');
+    assert.ok(api.terminals.active(), 'the active terminal is ours');
+});
+
+it('serial terminal: hex mode sends bytes', async api => {
+    await vscode.commands.executeCommand('gdbEsp32.openUart');
+    await waitFor('the serial connection', async () => (await fake('GET', '/test/state')).uart_connections > 0);
+    const terminal = await waitFor('the terminal', () => vscode.window.terminals.find(t => t.name.includes('127.0.0.1') && t !== vscode.window.terminals.find(x => x.name.startsWith('RTT'))));
+    terminal.show();
+    await waitFor('active', () => api.terminals.active());
+    await vscode.commands.executeCommand('gdbEsp32.toggleHex');
+    terminal.sendText('41 42 0d', true);
+    await waitFor('the bytes', async () => (await fake('GET', '/test/state')).uart_received === 'AB\r');
+});
+
+it('another RTT client taking over: the terminal waits, Enter takes it back', async () => {
+    const before = (await fake('GET', '/test/state')).rtt_connections;
+    await fake('POST', '/test/set', { rtt_taken: true });
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    assert.strictEqual((await fake('GET', '/test/state')).rtt_connections, before, 'no reconnect by itself');
+    await fake('POST', '/test/set', { rtt_taken: false });
+    await vscode.commands.executeCommand('workbench.action.terminal.focus');
+    const rtt = vscode.window.terminals.find(t => t.name.startsWith('RTT'))!;
+    rtt.show();
+    rtt.sendText('', true);
+    await waitFor('the new connection', async () => (await fake('GET', '/test/state')).rtt_connections > before);
+});
+
+it('a fault: notified, analyzed, the line marked in the source', async api => {
+    let notified = false;
+    const listener = api.manager.onFault(() => {
+        notified = true;
+    });
+    // PC in compute() (src/a.c:8), LR after a call in helper()
+    const report = {
+        fault: true, exception: 3, exception_name: 'HardFault', lockup: false, at_entry: true, source: 'gdb', age: 0,
+        frame: { r0: 0, r1: 0, r2: 0, r3: 0, r12: 0, lr: 0x08000021, pc: 0x08000078, xpsr: 0x61000000, sp: 0x20001000, psp: false, exception: 0 },
+        status: { cfsr: 0x8200, hfsr: 0x40000000, mmfar: 0, bfar: 0x30000000 },
+        findings: [{ code: 'forced', extra: 0 }, { code: 'preciserr', address: 0x30000000, extra: 0 }],
+    };
+    try {
+        await fake('POST', '/test/set', { fault: report, target: { fault: 3, fault_seq: 1 } });
+        await waitFor('the fault event', () => notified);
+    } finally {
+        listener.dispose();
+    }
+    await waitFor('a red status bar', () => /HardFault/.test(api.statusBar.item.text) || undefined);
+    assert.ok(api.statusBar.item.backgroundColor, 'error background');
+    assert.strictEqual((api.statusBar.item.command as string), 'gdbEsp32.analyzeFault');
+    await vscode.commands.executeCommand('gdbEsp32.analyzeFault');
+    const marked = await waitFor('a diagnostic', () => vscode.languages.getDiagnostics()
+        .find(([uri, list]) => uri.fsPath.endsWith('a.c') && list.some(d => d.source === 'GDB-ESP32')));
+    const diagnostic = marked[1].find(d => d.severity === vscode.DiagnosticSeverity.Error)!;
+    assert.strictEqual(diagnostic.range.start.line, 7, 'a.c:8');
+    assert.match(diagnostic.message, /HardFault/);
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.from({ scheme: 'gdb-esp32-fault', path: '/fault-report.md' }));
+    assert.match(doc.getText(), /# HardFault/);
+    assert.match(doc.getText(), /`compute`/);
+    assert.match(doc.getText(), /\[a\.c:8\]\(file:/);
+    await fake('POST', '/test/set', { fault: null, target: { fault: 0 } });
+});
+
+it('admin password: the status says so, a saved password lets it in', async api => {
+    const device = api.manager.current!;
+    await fake('POST', '/test/set', { password: 'pw' });
+    await api.manager.refreshStatus(device).catch(() => undefined);
+    assert.strictEqual(device.problem, 'auth');
+    await api.manager.setPassword(device.key, 'pw');
+    await api.manager.refreshStatus(device);
+    assert.strictEqual(device.problem, undefined);
+    await fake('POST', '/test/set', { password: '' });
+    await api.manager.setPassword(device.key, undefined);
+});
+
+export async function run(): Promise<void> {
+    const extension = vscode.extensions.getExtension<Api>('xiaohuangtx.gdb-esp32');
+    assert.ok(extension, 'extension installed');
+    const api = await extension!.activate();
+    let failed = 0;
+    for (const [name, test] of tests) {
+        const start = Date.now();
+        try {
+            await test(api);
+            console.log(`  ok    ${name} (${Date.now() - start} ms)`);
+        } catch (error) {
+            failed++;
+            console.log(`  FAIL  ${name}\n${(error as Error).stack}`);
+            break;
+        }
+    }
+    if (failed) {
+        throw new Error(`${failed} test(s) failed`);
+    }
+    console.log(`${tests.length} VS Code tests passed`);
+}

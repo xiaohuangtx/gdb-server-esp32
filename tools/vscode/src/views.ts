@@ -1,0 +1,155 @@
+/** The activity bar's two views: the debuggers, and what can be done with the current one */
+import * as path from 'path';
+import * as vscode from 'vscode';
+import { DEFAULT_GDB_PORT, DeviceManager, Discovered } from './device';
+import { describeListed, detailRows, summarize } from './present';
+import { t } from './util';
+
+type DeviceNode = { kind: 'device'; item: Discovered; current: boolean } | { kind: 'detail'; label: string; value: string };
+
+export class DevicesView implements vscode.TreeDataProvider<DeviceNode>, vscode.Disposable {
+    private readonly emitter = new vscode.EventEmitter<DeviceNode | undefined>();
+    readonly onDidChangeTreeData = this.emitter.event;
+    private readonly listener: vscode.Disposable;
+
+    constructor(private readonly manager: DeviceManager) {
+        this.listener = manager.onDidChange(() => this.emitter.fire(undefined));
+    }
+
+    dispose(): void {
+        this.listener.dispose();
+        this.emitter.dispose();
+    }
+
+    getChildren(node?: DeviceNode): DeviceNode[] {
+        if (!node) {
+            const current = this.manager.current;
+            const list = [...this.manager.discovered.values()];
+            if (current && !this.manager.discovered.has(current.key)) {
+                list.push({ key: current.key, host: current.host, port: current.gdbPort, manual: false, address: current.address, status: current.status });
+            }
+            list.sort((a, b) => (a.key === current?.key ? -1 : b.key === current?.key ? 1 : a.host.localeCompare(b.host)));
+            return list.map(item => ({ kind: 'device', item, current: item.key === current?.key }));
+        }
+        if (node.kind === 'device' && node.current && this.manager.current) {
+            return detailRows(this.manager.current).map(([label, value]) => ({ kind: 'detail', label, value }));
+        }
+        return [];
+    }
+
+    getTreeItem(node: DeviceNode): vscode.TreeItem {
+        if (node.kind === 'detail') {
+            const item = new vscode.TreeItem(node.label);
+            item.description = node.value;
+            item.tooltip = `${node.label}: ${node.value}`;
+            return item;
+        }
+        const device = node.item;
+        const current = node.current ? this.manager.current : undefined;
+        const status = current?.status ?? device.status;
+        const item = new vscode.TreeItem(device.host.replace(/\.local\.?$/i, ''),
+            node.current ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
+        item.id = 'device:' + device.key + (node.current ? ':current' : '');
+        if (current?.problem === 'auth') {
+            item.description = t('password needed');
+        } else if (current?.problem === 'unreachable') {
+            item.description = t('not reachable');
+        } else {
+            item.description = describeListed({ ...device, status });
+        }
+        const s = status ? summarize(status) : undefined;
+        if (node.current) {
+            item.iconPath = new vscode.ThemeIcon(s?.severity === 'error' ? 'error' : 'pass-filled',
+                new vscode.ThemeColor(s?.severity === 'error' ? 'errorForeground' : 'charts.green'));
+        } else {
+            item.iconPath = new vscode.ThemeIcon(s?.severity === 'error' ? 'error' : 'circle-large-outline');
+        }
+        const lines = [device.host];
+        if (device.address && device.address !== device.host) {
+            lines.push(device.address);
+        }
+        if (device.port !== DEFAULT_GDB_PORT) {
+            lines.push(`GDB :${device.port}`);
+        }
+        if (device.manual) {
+            lines.push(t('added by hand'));
+        }
+        item.tooltip = lines.join('\n');
+        item.contextValue = 'device' + (node.current ? '.current' : '') + (device.manual ? '.manual' : '');
+        if (!node.current) {
+            item.command = { command: 'gdbEsp32.useDevice', title: t('Use This Debugger'), arguments: [node] };
+        }
+        return item;
+    }
+}
+
+interface Action {
+    command: string;
+    label: string;
+    icon: string;
+    description?: () => string | undefined;
+}
+
+export class ActionsView implements vscode.TreeDataProvider<Action>, vscode.Disposable {
+    private readonly emitter = new vscode.EventEmitter<Action | undefined>();
+    readonly onDidChangeTreeData = this.emitter.event;
+    private readonly listener: vscode.Disposable;
+    private readonly actions: Action[];
+
+    constructor(private readonly manager: DeviceManager, lastFirmware: () => string | undefined) {
+        this.listener = manager.onDidChange(() => this.emitter.fire(undefined));
+        this.actions = [
+            {
+                command: 'gdbEsp32.flash', label: t('Flash…'), icon: 'zap',
+                description: () => {
+                    const file = lastFirmware();
+                    return file ? path.basename(file) : undefined;
+                },
+            },
+            { command: 'gdbEsp32.reset', label: t('Reset'), icon: 'debug-restart' },
+            { command: 'gdbEsp32.resetHalt', label: t('Reset and halt'), icon: 'debug-pause' },
+            {
+                command: 'gdbEsp32.openRtt', label: t('Open RTT'), icon: 'terminal',
+                description: () => this.manager.current?.status?.rtt?.found === false ? t('control block not found yet') : undefined,
+            },
+            {
+                command: 'gdbEsp32.openUart', label: t('Open serial port'), icon: 'plug',
+                description: () => {
+                    const uart = this.manager.current?.status?.uart;
+                    return uart ? (uart.enabled ? `${uart.baud ?? ''} ${uart.format ?? ''}`.trim() : t('disabled in the firmware')) : undefined;
+                },
+            },
+            {
+                command: 'gdbEsp32.analyzeFault', label: t('Fault analysis'), icon: 'bug',
+                description: () => {
+                    const status = this.manager.current?.status;
+                    return status && summarize(status).severity === 'error' ? summarize(status).state : undefined;
+                },
+            },
+            { command: 'gdbEsp32.openAdmin', label: t('Open admin page'), icon: 'globe' },
+        ];
+    }
+
+    refresh(): void {
+        this.emitter.fire(undefined);
+    }
+
+    dispose(): void {
+        this.listener.dispose();
+        this.emitter.dispose();
+    }
+
+    getChildren(node?: Action): Action[] {
+        // Empty without a debugger: the view shows its welcome text
+        return node || !this.manager.current ? [] : this.actions;
+    }
+
+    getTreeItem(action: Action): vscode.TreeItem {
+        const item = new vscode.TreeItem(action.label);
+        item.iconPath = new vscode.ThemeIcon(action.icon,
+            action.command === 'gdbEsp32.analyzeFault' && action.description?.() ? new vscode.ThemeColor('errorForeground') : undefined);
+        item.description = action.description?.();
+        item.command = { command: action.command, title: action.label };
+        return item;
+    }
+}

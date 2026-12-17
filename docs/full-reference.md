@@ -215,6 +215,8 @@ nc gdb-a1b2c3.local 19022
 
    `liveWatch` 让 Cortex-Debug 再开一个 GDB 连到同一端口，作为只读监视连接，在目标运行时读取「Live Watch」视图里的变量。Cortex-Debug 会提示 external 类型未正式支持 Live Watch，可以忽略。
 
+   装了 [VS Code 插件](../tools/vscode/README.md) 时，`launch.json` 里写 `"type": "gdb-esp32"` 即可，插件会换成上面这样的配置并填好调试器的地址；烧录、RTT / 串口终端、故障分析也在插件里。
+
 ### USB CMSIS-DAP
 
 把开发板的原生 USB 口（ESP32-S3 / S2 为 GPIO19 / GPIO20，ESP32-S31 为专用的高速 USB OTG 引脚）接到电脑，会识别为 `GDB-XXXXXX CMSIS-DAP`：

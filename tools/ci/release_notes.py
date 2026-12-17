@@ -4,8 +4,9 @@
 File names come from tools/ci/package.sh:
   gdb-server-esp32-<version>-<target>-<full|ota>-<size>[-quad|-octal].bin
 Whether a firmware has the flm partition and OTA partitions is read from
-partitions/<size>.csv. The Keil driver (GdbEsp32-keil.zip) and the skill
-(mcu-debug-skill.zip) in <dist> are listed in a table of tools. With --download-url the file names link to
+partitions/<size>.csv. The Keil driver (GdbEsp32-keil.zip), the skill
+(mcu-debug-skill.zip) and the VS Code extension (gdb-esp32.vsix) in <dist>
+are listed in a table of tools. With --download-url the file names link to
 <url>/<file name>, e.g. the release assets
 https://github.com/<owner>/<repo>/releases/download/<tag>.
 """
@@ -29,6 +30,10 @@ TOOLS = {
                             "给 AI Agent（Claude Code、Codex CLI 等）用的调试 skill，只需要 Python 3。"
                             "解压到 `~/.claude/skills/` 或 `~/.codex/skills/`（得到 `mcu-debug` 目录），"
                             "重启 CLI 生效，用法见压缩包里的 README.md"),
+    # VS Code extension from tools/vscode (npm run package)
+    "gdb-esp32.vsix": ("VS Code 插件",
+                       "在 VS Code 里扫描调试器、用 Cortex-Debug 调试、烧录、看 RTT 和串口、分析 HardFault。"
+                       "`code --install-extension gdb-esp32.vsix` 安装，用法见仓库的 tools/vscode/README.md"),
 }
 
 TARGETS = {

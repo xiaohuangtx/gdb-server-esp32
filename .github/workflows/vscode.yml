@@ -1,0 +1,79 @@
+name: VS Code extension
+
+# The VS Code extension in tools/vscode is not part of the firmware, so its
+# changes only run its tests and package here, not the firmware builds of
+# ci.yml. The release (build.yml) packages it again for the tag. Its tests use
+# the Keil driver's fake GDB server and mDNS responder, and the skill's ELF
+# fixtures, so those run it too.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/vscode/**"
+      - "tools/keil/tests/fake_gdb_server.py"
+      - "tools/keil/tests/fake_mdns.py"
+      - "tools/skill/tests/fixtures/**"
+      - "docs/http-api.md"
+      - ".github/workflows/vscode.yml"
+  pull_request:
+    paths:
+      - "tools/vscode/**"
+      - "tools/keil/tests/fake_gdb_server.py"
+      - "tools/keil/tests/fake_mdns.py"
+      - "tools/skill/tests/fixtures/**"
+      - "docs/http-api.md"
+      - ".github/workflows/vscode.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vscode-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test and package
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: tools/vscode
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      # addr2line and objdump for the fault analysis and Cortex-Debug, a GDB
+      # for the real debug session test, Xvfb for VS Code
+      - name: Install ARM binutils, GDB and Xvfb
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y -qq --no-install-recommends binutils-arm-none-eabi gdb-multiarch xvfb xauth
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests
+        run: npm test
+
+      # Downloads VS Code (stable) and installs Cortex-Debug from the marketplace
+      - name: VS Code tests
+        env:
+          GDBESP32_TEST_GDB: gdb-multiarch
+        run: xvfb-run -a npm run test:vscode
+
+      - name: Package
+        run: npm run package
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: vscode-extension
+          retention-days: 7
+          path: tools/vscode/dist/gdb-esp32.vsix
+          if-no-files-found: error

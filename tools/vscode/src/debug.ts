@@ -1,0 +1,198 @@
+/**
+ * Debugging goes through Cortex-Debug: a "gdb-esp32" configuration becomes a
+ * cortex-debug one (servertype external) aimed at the debugger's address.
+ * Plain cortex-debug configurations aimed at a ".local" name get the address
+ * resolved here (Windows may resolve it slowly or not at all).
+ */
+import * as vscode from 'vscode';
+import { isLocalName } from './core/mdns';
+import { DEFAULT_GDB_PORT, Device, DeviceManager, deviceKey, parseDeviceRef } from './device';
+import { Firmware } from './firmware';
+import { pickDevice } from './picker';
+import { Terminals } from './terminals';
+import { config, t } from './util';
+
+/** Our mark on a session's configuration: which debugger it uses */
+export interface SessionMark {
+    host: string;
+    port: number;
+    address: string;
+}
+
+const OWN_KEYS = ['device', 'load', 'openRtt'];
+
+export class DebugSupport implements vscode.Disposable {
+    private readonly sessions = new Map<string, vscode.DebugSession>();
+    private readonly disposables: vscode.Disposable[] = [];
+
+    constructor(private readonly manager: DeviceManager, private readonly firmware: Firmware, private readonly terminals: Terminals) {
+        this.disposables.push(
+            vscode.debug.registerDebugConfigurationProvider('gdb-esp32', {
+                provideDebugConfigurations: () => [{
+                    type: 'gdb-esp32', request: 'launch', name: 'GDB-ESP32',
+                    executable: '${workspaceFolder}/build/firmware.elf', runToEntryPoint: 'main',
+                }],
+                resolveDebugConfiguration: (folder, cfg, token) => this.resolve(folder, cfg, token),
+            }),
+            vscode.debug.registerDebugConfigurationProvider('cortex-debug', {
+                resolveDebugConfiguration: (_folder, cfg) => this.resolveCortexDebug(cfg),
+            }),
+            vscode.debug.onDidStartDebugSession(session => this.onStart(session)),
+            vscode.debug.onDidTerminateDebugSession(session => {
+                if (this.sessions.delete(session.id)) {
+                    const mark = session.configuration.gdbEsp32 as SessionMark;
+                    const device = this.manager.current;
+                    if (device && deviceKey(mark.host) === device.key) {
+                        // GDB let go of the target: it runs again
+                        setTimeout(() => void this.manager.refreshStatus(device).catch(() => undefined), 500);
+                    }
+                }
+            }),
+        );
+    }
+
+    dispose(): void {
+        this.disposables.forEach(d => d.dispose());
+    }
+
+    /** Our running debug session on this debugger, if any */
+    sessionFor(device: Device): vscode.DebugSession | undefined {
+        for (const session of this.sessions.values()) {
+            const mark = session.configuration.gdbEsp32 as SessionMark;
+            if (deviceKey(mark.host) === device.key || (device.address && mark.address === device.address)) {
+                return session;
+            }
+        }
+        return undefined;
+    }
+
+    private onStart(session: vscode.DebugSession): void {
+        const mark = session.configuration.gdbEsp32 as SessionMark | undefined;
+        if (session.type !== 'cortex-debug' || !mark) {
+            return;
+        }
+        this.sessions.set(session.id, session);
+        const open = session.configuration.gdbEsp32OpenRtt ?? config(session.workspaceFolder).get<boolean>('rtt.openOnDebug', true);
+        if (open) {
+            const current = this.manager.current;
+            const device = current && current.key === deviceKey(mark.host) ? current : new Device(mark.host, mark.port);
+            device.address ??= mark.address;
+            this.terminals.show('rtt', device, true);
+        }
+    }
+
+    private async resolve(folder: vscode.WorkspaceFolder | undefined, cfg: vscode.DebugConfiguration,
+        token?: vscode.CancellationToken): Promise<vscode.DebugConfiguration | undefined | null> {
+        if (!cfg.type && !cfg.request && !cfg.name) {
+            // F5 without a launch.json
+            const elf = await this.firmware.findElf();
+            if (!elf) {
+                void vscode.window.showErrorMessage(t('No ELF found to debug: build the firmware, or add a "gdb-esp32" configuration to launch.json'));
+                return undefined;
+            }
+            cfg = { type: 'gdb-esp32', request: 'launch', name: 'GDB-ESP32', executable: elf };
+        }
+        let device: Device | undefined;
+        if (typeof cfg.device === 'string' && cfg.device.trim()) {
+            const ref = parseDeviceRef(cfg.device);
+            if (!ref) {
+                void vscode.window.showErrorMessage(t('"device" in the debug configuration is not a host name or address: {0}', cfg.device));
+                return undefined;
+            }
+            device = await this.manager.use(ref, { remember: false });
+        } else {
+            device = await this.manager.ensureDevice(() => pickDevice(this.manager, { auto: true }));
+        }
+        if (!device || token?.isCancellationRequested) {
+            return undefined;
+        }
+        if (!await this.checkFree(device)) {
+            return undefined;
+        }
+        const address = await this.manager.gdbAddress(device);
+        const load = cfg.request !== 'attach' && cfg.load !== false;
+        const out: vscode.DebugConfiguration = { ...cfg, type: 'cortex-debug', servertype: 'external', gdbTarget: address };
+        for (const key of OWN_KEYS) {
+            delete out[key];
+        }
+        out.cwd ??= folder?.uri.fsPath;
+        if (cfg.request !== 'attach') {
+            out.overrideLaunchCommands ??= load ? ['monitor reset halt', 'load'] : ['monitor reset halt'];
+        }
+        out.overrideRestartCommands ??= ['monitor reset halt'];
+        out.overrideResetCommands ??= ['monitor reset halt'];
+        if (cfg.liveWatch === undefined || cfg.liveWatch === true) {
+            // A second GDB connection: the debugger serves it as a watch connection
+            out.liveWatch = { enabled: true, samplesPerSecond: 4 };
+        } else if (cfg.liveWatch === false) {
+            delete out.liveWatch;
+        }
+        out.gdbEsp32 = { host: device.host, port: device.gdbPort, address: device.address } as SessionMark;
+        if (typeof cfg.openRtt === 'boolean') {
+            out.gdbEsp32OpenRtt = cfg.openRtt;
+        }
+        return out;
+    }
+
+    /**
+     * Before debugging: the password (it also opens the GDB port to this
+     * computer), the target not used over CMSIS-DAP, GDB not held by another
+     * client (taking over would drop it: ask)
+     */
+    private async checkFree(device: Device): Promise<boolean> {
+        let status;
+        try {
+            status = await this.manager.refreshStatus(device, true);
+        } catch (error) {
+            void vscode.window.showErrorMessage(t('Cannot debug through {0}: {1}', device.shortName, this.manager.describeError(error)));
+            return false;
+        }
+        if (!status) {
+            return false;
+        }
+        if (status.target.external) {
+            void vscode.window.showErrorMessage(t('The target is in use by {0} over CMSIS-DAP: end that session first', status.target.external_host || 'CMSIS-DAP'));
+            return false;
+        }
+        if (status.gdb?.connected && !this.sessionFor(device)) {
+            const go = t('Debug anyway');
+            const choice = await vscode.window.showWarningMessage(
+                t('GDB on {0} is in use by {1}.', device.shortName, status.gdb.client || t('another client')),
+                { modal: true, detail: t('Starting to debug takes the target over: the other client is disconnected.') }, go);
+            return choice === go;
+        }
+        return true;
+    }
+
+    /** cortex-debug configurations of our debuggers: a ".local" target resolved, the session marked */
+    private async resolveCortexDebug(cfg: vscode.DebugConfiguration): Promise<vscode.DebugConfiguration> {
+        if (cfg.gdbEsp32 || cfg.servertype !== 'external' || typeof cfg.gdbTarget !== 'string' || cfg.gdbTarget.includes('${')) {
+            return cfg;
+        }
+        const ref = parseDeviceRef(cfg.gdbTarget);
+        if (!ref) {
+            return cfg;
+        }
+        const key = deviceKey(ref.host);
+        const known = this.manager.current?.key === key || this.manager.discovered.has(key)
+            || [...this.manager.discovered.values()].some(d => d.address === ref.host)
+            || this.manager.current?.address === ref.host;
+        if (!known && !isLocalName(ref.host)) {
+            return cfg;
+        }
+        try {
+            const address = await this.manager.resolveHost(ref.host);
+            const port = ref.port ?? DEFAULT_GDB_PORT;
+            if (isLocalName(ref.host) && config().get<boolean>('resolveCortexDebugTargets', true)) {
+                cfg.gdbTarget = `${address}:${port}`;
+            }
+            cfg.gdbEsp32 = { host: ref.host, port, address } as SessionMark;
+            // The password, if any, opens the GDB port to this computer
+            const device = this.manager.current?.key === key ? this.manager.current : new Device(ref.host, port);
+            await this.manager.refreshStatus(device, true).catch(() => undefined);
+        } catch {
+            // Left as it is: GDB reports what fails
+        }
+        return cfg;
+    }
+}

@@ -7,6 +7,7 @@
 - **烧录更省事**：内置 STM32F0 / F1 / F2 / F3 / F4 / F7 / L4 / G0 / G4 / C0 驱动；其他芯片上传 CMSIS-Pack 中的 FLM 算法即可，GDB `load` 默认增量烧录。
 - **调试信息完整**：支持断点、观察点、寄存器/内存读写、RTT、串口透传和 HardFault 分析。
 - **适合自动化**：附带只依赖 Python 3 的 MCU 调试 skill，可被 AI Agent 或脚本直接调用。
+- **IDE 集成**：[VS Code 插件](tools/vscode/README.md)（扫描调试器、调试、烧录、RTT / 串口终端、故障定位）和 [Keil µVision 驱动](tools/keil/README.md)。
 
 完整功能说明、配置细节、已知限制和实测记录见[文档索引](docs/README.md)。
 
@@ -156,7 +157,21 @@ nc gdb-a1b2c3.local 19022
 
 默认配置为 115200 8N1，可在管理后台修改。不要使用 `telnet`，因为它会插入协议协商字节。启用 USB 虚拟串口后，也可以直接使用电脑上的 `/dev/cu.usbmodemXXXX`、`/dev/ttyACMx` 或 COM 口。
 
-### VS Code / Cortex-Debug
+### VS Code
+
+推荐安装 [VS Code 插件](tools/vscode/README.md)（Releases 里的 `gdb-esp32.vsix`）：在状态栏选择调试器，`launch.json` 写成下面这样就能按 F5 调试，地址由插件填写；还可以烧录、在终端里看 RTT 和串口、分析 HardFault 并定位到源码行。
+
+```json
+{
+  "type": "gdb-esp32",
+  "request": "launch",
+  "name": "GDB-ESP32",
+  "executable": "${workspaceFolder}/build/firmware.elf",
+  "runToEntryPoint": "main"
+}
+```
+
+不装插件时，直接用 Cortex-Debug：
 
 ```json
 {

@@ -1,0 +1,207 @@
+/** Which firmware file to flash, and which ELF has the symbols */
+import * as fs from 'fs';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import { ELF_EXTENSIONS, elfOf, preferHex } from './core/image';
+import { config, t } from './util';
+
+const LAST_FIRMWARE = 'gdbEsp32.lastFirmware';
+const PATTERN = '**/*.{hex,ihex,elf,axf,out,bin}';
+const EXCLUDE = '**/{node_modules,.git,.vscode-test,CMakeFiles}/**';
+
+function folder(): vscode.WorkspaceFolder | undefined {
+    return vscode.workspace.workspaceFolders?.[0];
+}
+
+/** ${workspaceFolder} and friends in a path from settings or launch.json */
+export function substitute(value: string, base?: vscode.WorkspaceFolder): string {
+    const root = (base ?? folder())?.uri.fsPath ?? '';
+    let out = value
+        .replace(/\$\{workspaceFolder\}|\$\{workspaceRoot\}/g, root)
+        .replace(/\$\{workspaceFolderBasename\}/g, path.basename(root))
+        .replace(/\$\{userHome\}/g, process.env.USERPROFILE ?? process.env.HOME ?? '')
+        .replace(/\$\{env:([^}]+)\}/g, (_, name: string) => process.env[name] ?? '');
+    if (out && !path.isAbsolute(out) && root) {
+        out = path.join(root, out);
+    }
+    return out;
+}
+
+/** This workspace's gdb-esp32 / cortex-debug launch configurations, with their folder */
+export function launchConfigurations(): Array<{ config: any; folder: vscode.WorkspaceFolder }> {
+    const out: Array<{ config: any; folder: vscode.WorkspaceFolder }> = [];
+    for (const folder of vscode.workspace.workspaceFolders ?? []) {
+        const configs = vscode.workspace.getConfiguration('launch', folder).get<any[]>('configurations', []);
+        for (const config of configs) {
+            if (config?.type === 'gdb-esp32' || config?.type === 'cortex-debug') {
+                out.push({ config, folder });
+            }
+        }
+    }
+    return out;
+}
+
+/** The executables of those configurations that exist */
+export function launchExecutables(): string[] {
+    const out: string[] = [];
+    for (const { config, folder } of launchConfigurations()) {
+        if (typeof config.executable === 'string' && !config.executable.includes('${command:')) {
+            const file = substitute(config.executable, folder);
+            if (fs.existsSync(file) && !out.includes(file)) {
+                out.push(file);
+            }
+        }
+    }
+    return out;
+}
+
+export class Firmware {
+    constructor(private readonly context: vscode.ExtensionContext) {}
+
+    last(): string | undefined {
+        return this.context.workspaceState.get<string>(LAST_FIRMWARE);
+    }
+
+    async remember(file: string): Promise<void> {
+        await this.context.workspaceState.update(LAST_FIRMWARE, file);
+    }
+
+    /** The configured firmware: gdbEsp32.firmware (a path or a glob, newest match) */
+    private async configured(): Promise<string | undefined> {
+        const value = config().get<string>('firmware', '').trim();
+        if (!value) {
+            return undefined;
+        }
+        if (/[*?{[]/.test(value)) {
+            const base = folder();
+            if (!base) {
+                return undefined;
+            }
+            const relative = path.isAbsolute(value) ? path.relative(base.uri.fsPath, value) : value.replace(/\$\{workspaceFolder\}[\\/]?/, '');
+            const files = await vscode.workspace.findFiles(new vscode.RelativePattern(base, relative.replace(/\\/g, '/')), EXCLUDE, 50);
+            return newest(files.map(f => f.fsPath));
+        }
+        const file = substitute(value);
+        if (!fs.existsSync(file)) {
+            throw new Error(t('gdbEsp32.firmware points to {0}, which does not exist (not built yet?)', file));
+        }
+        return file;
+    }
+
+    /**
+     * The file to flash: the setting, else the launch configuration's
+     * executable, else the user picks among the newest images in the workspace.
+     * An ELF becomes the hex built with it when there is one.
+     */
+    async choose(ask: boolean): Promise<string | undefined> {
+        let file: string | undefined;
+        if (!ask) {
+            file = await this.configured() ?? launchExecutables()[0];
+        }
+        if (!file) {
+            file = await this.pick();
+        }
+        if (!file) {
+            return undefined;
+        }
+        await this.remember(file);
+        return preferHex(file);
+    }
+
+    async pick(): Promise<string | undefined> {
+        const found = await vscode.workspace.findFiles(PATTERN, EXCLUDE, 500);
+        const files = found.map(f => f.fsPath).filter(f => !/[\\/](CMakeFiles|\.git)[\\/]/.test(f));
+        const stats = new Map<string, number>();
+        for (const f of files) {
+            try {
+                stats.set(f, fs.statSync(f).mtimeMs);
+            } catch {
+                // Gone meanwhile
+            }
+        }
+        const sorted = [...stats.keys()].sort((a, b) => stats.get(b)! - stats.get(a)!).slice(0, 30);
+        const last = this.last();
+        if (last && sorted.includes(last)) {
+            sorted.splice(sorted.indexOf(last), 1);
+            sorted.unshift(last);
+        }
+        const base = folder()?.uri.fsPath;
+        interface FileItem extends vscode.QuickPickItem { file?: string; browse?: boolean }
+        const items: FileItem[] = sorted.map(f => ({
+            label: path.basename(f),
+            description: base ? path.relative(base, path.dirname(f)) || '.' : path.dirname(f),
+            detail: new Date(stats.get(f)!).toLocaleString() + (f === last ? ' · ' + t('used last') : ''),
+            file: f,
+        }));
+        items.push({ label: '$(folder-opened) ' + t('Browse…'), browse: true, alwaysShow: true });
+        const choice = await vscode.window.showQuickPick(items, {
+            title: t('Firmware to flash'),
+            placeHolder: t('Newest first. Set gdbEsp32.firmware to skip this question.'),
+            matchOnDescription: true,
+        });
+        if (!choice) {
+            return undefined;
+        }
+        if (choice.browse) {
+            const picked = await vscode.window.showOpenDialog({
+                canSelectMany: false,
+                filters: { [t('Firmware')]: ['hex', 'ihex', 'elf', 'axf', 'out', 'bin'], [t('All files')]: ['*'] },
+                defaultUri: folder()?.uri,
+            });
+            return picked?.[0]?.fsPath;
+        }
+        return choice.file;
+    }
+
+    /**
+     * The ELF for source lines: the running debug session's, the launch
+     * configuration's, the one next to the last flashed file, the setting's.
+     * Never asks.
+     */
+    async findElf(): Promise<string | undefined> {
+        const session = vscode.debug.activeDebugSession;
+        const executable = session?.configuration?.executable;
+        const candidates: string[] = [];
+        if (typeof executable === 'string') {
+            candidates.push(substitute(executable, session?.workspaceFolder));
+        }
+        candidates.push(...launchExecutables());
+        const last = this.last();
+        if (last) {
+            candidates.push(last);
+        }
+        try {
+            const configured = await this.configured();
+            if (configured) {
+                candidates.push(configured);
+            }
+        } catch {
+            // Not built yet
+        }
+        for (const c of candidates) {
+            const elf = elfOf(c);
+            if (elf && fs.existsSync(elf) && ELF_EXTENSIONS.includes(path.extname(elf).toLowerCase())) {
+                return elf;
+            }
+        }
+        const found = await vscode.workspace.findFiles('**/*.{elf,axf}', EXCLUDE, 100);
+        return newest(found.map(f => f.fsPath));
+    }
+}
+
+function newest(files: string[]): string | undefined {
+    let best: string | undefined;
+    let time = -1;
+    for (const f of files) {
+        try {
+            const m = fs.statSync(f).mtimeMs;
+            if (m > time) {
+                time = m;
+                best = f;
+            }
+        } catch {
+            // Gone meanwhile
+        }
+    }
+    return best;
+}
