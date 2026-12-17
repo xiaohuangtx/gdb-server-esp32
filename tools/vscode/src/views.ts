@@ -2,6 +2,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { DEFAULT_GDB_PORT, DeviceManager, Discovered } from './device';
+import { describeDebugFiles } from './debugFiles';
 import { describeListed, detailRows, summarize } from './present';
 import { config, t } from './util';
 
@@ -116,7 +117,7 @@ export class DevicesView implements vscode.TreeDataProvider<DeviceNode>, vscode.
     }
 }
 
-const USB_ACTIONS = ['gdbEsp32.flash', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectUsbTarget'];
+const USB_ACTIONS = ['gdbEsp32.flash', 'gdbEsp32.selectDebugFiles', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectUsbTarget'];
 
 interface Action {
     command: string;
@@ -128,18 +129,33 @@ interface Action {
 export class ActionsView implements vscode.TreeDataProvider<Action>, vscode.Disposable {
     private readonly emitter = new vscode.EventEmitter<Action | undefined>();
     readonly onDidChangeTreeData = this.emitter.event;
-    private readonly listener: vscode.Disposable;
-    private readonly actions: Action[];
+    private readonly listeners: vscode.Disposable[];
 
-    constructor(private readonly manager: DeviceManager, lastFirmware: () => string | undefined) {
-        this.listener = manager.onDidChange(() => this.emitter.fire(undefined));
-        this.actions = [
+    constructor(private readonly manager: DeviceManager, private readonly lastFirmware: () => string | undefined) {
+        this.listeners = [
+            manager.onDidChange(() => this.emitter.fire(undefined)),
+            vscode.workspace.onDidChangeConfiguration(e => {
+                if (e.affectsConfiguration('launch')) {
+                    this.emitter.fire(undefined);
+                }
+            }),
+        ];
+    }
+
+    /** Made on each refresh: the labels follow the language setting */
+    private actions(): Action[] {
+        const lastFirmware = this.lastFirmware;
+        return [
             {
                 command: 'gdbEsp32.flash', label: t('Flash…'), icon: 'zap',
                 description: () => {
                     const file = lastFirmware();
                     return file ? path.basename(file) : undefined;
                 },
+            },
+            {
+                command: 'gdbEsp32.selectDebugFiles', label: t('Debug files…'), icon: 'file-binary',
+                description: () => describeDebugFiles(),
             },
             { command: 'gdbEsp32.reset', label: t('Reset'), icon: 'debug-restart' },
             { command: 'gdbEsp32.resetHalt', label: t('Reset and halt'), icon: 'debug-pause' },
@@ -174,7 +190,7 @@ export class ActionsView implements vscode.TreeDataProvider<Action>, vscode.Disp
     }
 
     dispose(): void {
-        this.listener.dispose();
+        this.listeners.forEach(l => l.dispose());
         this.emitter.dispose();
     }
 
@@ -185,9 +201,9 @@ export class ActionsView implements vscode.TreeDataProvider<Action>, vscode.Disp
         }
         if (this.manager.transport === 'usb') {
             // OpenOCD runs for the moment it takes: flashing and resetting; RTT is in debug sessions
-            return this.actions.filter(a => USB_ACTIONS.includes(a.command));
+            return this.actions().filter(a => USB_ACTIONS.includes(a.command));
         }
-        return this.manager.current ? this.actions.filter(a => a.command !== 'gdbEsp32.selectUsbTarget') : [];
+        return this.manager.current ? this.actions().filter(a => a.command !== 'gdbEsp32.selectUsbTarget') : [];
     }
 
     getTreeItem(action: Action): vscode.TreeItem {

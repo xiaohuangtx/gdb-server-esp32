@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { DebugSupport } from './debug';
+import { selectDebugFiles } from './debugFiles';
 import { Device, DeviceManager, Discovered } from './device';
 import { FaultSupport } from './fault';
 import { Firmware } from './firmware';
@@ -8,7 +9,7 @@ import { askAddress, pickDevice } from './picker';
 import { StatusBar } from './statusBar';
 import { Terminals } from './terminals';
 import { UsbSupport } from './usb';
-import { config, t } from './util';
+import { config, onDidChangeLanguage, t } from './util';
 import { ActionsView, DevicesView } from './views';
 
 /** For the tests: what activate() set up */
@@ -27,7 +28,7 @@ export function activate(context: vscode.ExtensionContext): Api {
     const terminals = new Terminals(manager);
     const output = vscode.window.createOutputChannel('GDB-ESP32');
     const usb = new UsbSupport(manager, output);
-    const debug = new DebugSupport(manager, firmware, terminals, usb);
+    const debug = new DebugSupport(manager, terminals, usb);
     const devicesView = new DevicesView(manager);
     const actionsView = new ActionsView(manager, () => firmware.last());
     const statusBar = new StatusBar(manager);
@@ -49,6 +50,8 @@ export function activate(context: vscode.ExtensionContext): Api {
         manager, terminals, output, debug, devicesView, actionsView, fault, devicesTree, statusBar,
         vscode.window.registerTreeDataProvider('gdbEsp32.actions', actionsView),
         devicesTree.onDidChangeVisibility(scanIfEmpty),
+        // gdbEsp32.language: what is shown switches at once
+        onDidChangeLanguage(() => manager.changed()),
     );
     scanIfEmpty();
 
@@ -121,6 +124,7 @@ export function activate(context: vscode.ExtensionContext): Api {
     });
     register('gdbEsp32.flash', (uri?: vscode.Uri) => flashing.flash({ uri: uri instanceof vscode.Uri ? uri : undefined }));
     register('gdbEsp32.flashFile', () => flashing.flash({ pick: true }));
+    register('gdbEsp32.selectDebugFiles', () => selectDebugFiles());
     register('gdbEsp32.reset', () => flashing.reset(false));
     register('gdbEsp32.resetHalt', () => flashing.reset(true));
     register('gdbEsp32.openRtt', withDevice(device => terminals.show('rtt', device)));

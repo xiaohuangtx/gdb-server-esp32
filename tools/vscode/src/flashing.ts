@@ -2,7 +2,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { Device, DeviceManager } from './device';
-import { DebugSupport } from './debug';
+import { DebugSupport, sessionLoads } from './debug';
 import { FaultSupport } from './fault';
 import { Firmware } from './firmware';
 import { FlashError, FlashProgress, FlashResult, parseNumber, parseRanges, programFlash, unchangedSectors } from './core/flash';
@@ -133,8 +133,7 @@ export class FlashSupport {
             const session = this.debug.sessionFor(device);
             if (session) {
                 // Restarting flashes only when the session loads (not attach, not "load": false)
-                const commands = session.configuration.overrideLaunchCommands;
-                const loads = session.configuration.request !== 'attach' && Array.isArray(commands) && commands.includes('load');
+                const loads = sessionLoads(session.configuration);
                 const restart = t('Restart debugging (flashes again)');
                 const stop = t('Stop debugging and flash');
                 const choice = await vscode.window.showWarningMessage(t('The debug session is using {0}.', device.shortName),
@@ -235,8 +234,7 @@ export class FlashSupport {
         const session = this.debug.usbSession();
         if (session) {
             // OpenOCD of the session holds the probe
-            const commands = session.configuration.overrideLaunchCommands;
-            const loads = session.configuration.request !== 'attach' && Array.isArray(commands) && commands.includes('load');
+            const loads = sessionLoads(session.configuration);
             const restart = t('Restart debugging (flashes again)');
             const stop = t('Stop debugging and flash');
             const choice = await vscode.window.showWarningMessage(t('The debug session is using the USB debugger.'),

@@ -92,7 +92,7 @@ it('status bar and views show the debugger and its target', async api => {
     assert.ok(rows.some(r => String(r.description).includes('IDCODE 0x2BA01477')));
 
     const actions = api.actionsView.getChildren().map(a => api.actionsView.getTreeItem(a).command!.command);
-    assert.deepStrictEqual(actions, ['gdbEsp32.flash', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.openRtt',
+    assert.deepStrictEqual(actions, ['gdbEsp32.flash', 'gdbEsp32.selectDebugFiles', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.openRtt',
         'gdbEsp32.openUart', 'gdbEsp32.analyzeFault', 'gdbEsp32.openAdmin']);
 
     // Held by CMSIS-DAP: yellow
@@ -102,6 +102,23 @@ it('status bar and views show the debugger and its target', async api => {
     assert.match(barLabel(item), /Keil/);
     await fake('POST', '/test/set', { target: { external: false } });
     await waitFor('back to normal', () => item.backgroundColor === undefined || undefined);
+});
+
+it('gdbEsp32.language: Chinese by default, switched at once', async api => {
+    const label = (command: string) => {
+        const action = api.actionsView.getChildren().find(a => api.actionsView.getTreeItem(a).command!.command === command)!;
+        return String(api.actionsView.getTreeItem(action).label);
+    };
+    assert.strictEqual(label('gdbEsp32.reset'), '复位');
+    const settings = vscode.workspace.getConfiguration('gdbEsp32');
+    await settings.update('language', 'en', vscode.ConfigurationTarget.Workspace);
+    try {
+        await waitFor('English', () => label('gdbEsp32.reset') === 'Reset' || undefined);
+        await waitFor('the status bar in English', () => /running$/.test(barLabel(api.statusBar.item)) || undefined);
+    } finally {
+        await settings.update('language', undefined, vscode.ConfigurationTarget.Workspace);
+    }
+    await waitFor('Chinese again', () => label('gdbEsp32.reset') === '复位' || undefined);
 });
 
 it('status changes arrive over the WebSocket', async api => {
@@ -140,6 +157,59 @@ it('a gdb-esp32 launch configuration becomes a cortex-debug one', async () => {
     assert.strictEqual(captured!.runToEntryPoint, 'main');
     assert.strictEqual(captured!.gdbEsp32.host, '127.0.0.1');
     assert.strictEqual(captured!.device, undefined);
+});
+
+it('loadFile: the load before debugging programs the hex', async () => {
+    let captured: vscode.DebugConfiguration | undefined;
+    const capture = vscode.debug.registerDebugConfigurationProvider('cortex-debug', {
+        resolveDebugConfiguration(_folder, cfg) {
+            captured = cfg;
+            return undefined;
+        },
+    });
+    const folder = vscode.workspace.workspaceFolders![0];
+    try {
+        await vscode.debug.startDebugging(folder, {
+            type: 'gdb-esp32', request: 'launch', name: 'hex', executable: '${workspaceFolder}/build/app.elf', loadFile: '${workspaceFolder}/build/app.hex',
+        });
+        await waitFor('the resolved configuration', () => captured);
+    } finally {
+        capture.dispose();
+    }
+    const hex = path.join(folder.uri.fsPath, 'build', 'app.hex').replace(/\\/g, '/');
+    assert.deepStrictEqual(captured!.overrideLaunchCommands, ['monitor reset halt', `load "${hex}"`]);
+    assert.strictEqual(captured!.loadFile, undefined);
+    assert.strictEqual(captured!.executable, '${workspaceFolder}/build/app.elf');
+});
+
+it('an ELF from the Run and Debug list: the file to program comes from launch.json when it has one', async () => {
+    let captured: vscode.DebugConfiguration | undefined;
+    const capture = vscode.debug.registerDebugConfigurationProvider('cortex-debug', {
+        resolveDebugConfiguration(_folder, cfg) {
+            captured = cfg;
+            return undefined;
+        },
+    });
+    const folder = vscode.workspace.workspaceFolders![0];
+    const launch = vscode.workspace.getConfiguration('launch', folder.uri);
+    await launch.update('configurations', [{
+        type: 'gdb-esp32', request: 'launch', name: 'saved', executable: '${workspaceFolder}/build/app.elf',
+        loadFile: '${workspaceFolder}/build/app.hex', svdFile: 'chip.svd',
+    }], vscode.ConfigurationTarget.WorkspaceFolder);
+    try {
+        // As the dynamic provider makes it
+        await vscode.debug.startDebugging(folder, {
+            type: 'gdb-esp32', request: 'launch', name: 'Debug build/app.elf', executable: '${workspaceFolder}/build/app.elf', __gdbEsp32Pick: 'loadFile',
+        });
+        await waitFor('the resolved configuration', () => captured);
+    } finally {
+        capture.dispose();
+        await launch.update('configurations', undefined, vscode.ConfigurationTarget.WorkspaceFolder);
+    }
+    const hex = path.join(folder.uri.fsPath, 'build', 'app.hex').replace(/\\/g, '/');
+    assert.deepStrictEqual(captured!.overrideLaunchCommands, ['monitor reset halt', `load "${hex}"`]);
+    assert.strictEqual(captured!.svdFile, 'chip.svd');
+    assert.strictEqual(captured!.__gdbEsp32Pick, undefined);
 });
 
 it('a cortex-debug configuration aimed at a .local name gets the address', async () => {
@@ -197,8 +267,10 @@ it('a real debug session: Cortex-Debug and GDB load through the debugger, RTT op
             resolve(session);
         });
     });
+    // Programmed from the hex (loadFile), as for a Keil project
     const ok = await vscode.debug.startDebugging(vscode.workspace.workspaceFolders![0], {
-        type: 'gdb-esp32', request: 'launch', name: 'real', executable: '${workspaceFolder}/build/app.elf', openRtt: true,
+        type: 'gdb-esp32', request: 'launch', name: 'real', executable: '${workspaceFolder}/build/app.elf',
+        loadFile: '${workspaceFolder}/build/app.hex', openRtt: true,
     });
     assert.ok(ok, 'started');
     const session = await started;
@@ -218,6 +290,34 @@ it('a real debug session: Cortex-Debug and GDB load through the debugger, RTT op
         const status = await api.manager.refreshStatus();
         return status && !status.gdb?.connected;
     }, 15000);
+    // gdbEsp32.rtt.closeOnDebugStop (default): the session's RTT terminal went with it
+    await waitFor('the RTT terminal closed', () => !vscode.window.terminals.some(t => t.name.startsWith('RTT')) || undefined, 5000);
+});
+
+it('Flash programs the launch configuration\'s file: the ELF, or the loadFile when set', async api => {
+    const folder = vscode.workspace.workspaceFolders![0];
+    const launch = vscode.workspace.getConfiguration('launch', folder.uri);
+    const description = (command: string) => {
+        const action = api.actionsView.getChildren().find(a => api.actionsView.getTreeItem(a).command!.command === command)!;
+        return String(api.actionsView.getTreeItem(action).description);
+    };
+    const configuration = { type: 'gdb-esp32', request: 'launch', name: 'GDB-ESP32', executable: '${workspaceFolder}/build/app.elf' };
+    try {
+        // No loadFile: the ELF itself, though a hex of the same build is next to it
+        await launch.update('configurations', [configuration], vscode.ConfigurationTarget.WorkspaceFolder);
+        await waitFor('the debug files in the actions view', () => description('gdbEsp32.selectDebugFiles') === 'app.elf' || undefined);
+        await vscode.commands.executeCommand('gdbEsp32.flash');
+        assert.strictEqual(description('gdbEsp32.flash'), 'app.elf');
+
+        await launch.update('configurations', [{ ...configuration, loadFile: '${workspaceFolder}/build/app.hex' }], vscode.ConfigurationTarget.WorkspaceFolder);
+        await waitFor('the hex in the actions view', () => description('gdbEsp32.selectDebugFiles') === 'app.elf → app.hex' || undefined);
+        await fake('POST', '/test/set', { gdb_log_clear: true });
+        await vscode.commands.executeCommand('gdbEsp32.flash');
+        assert.strictEqual(description('gdbEsp32.flash'), 'app.hex');
+        assert.ok((await fake('GET', '/test/state')).gdb_packets.includes('vFlashDone'), 'programmed');
+    } finally {
+        await launch.update('configurations', undefined, vscode.ConfigurationTarget.WorkspaceFolder);
+    }
 });
 
 it('RTT terminal: shows the output, sends a typed line', async api => {
@@ -299,6 +399,8 @@ it('admin password: the status says so, a saved password lets it in', async api 
     assert.strictEqual(device.problem, undefined);
     await fake('POST', '/test/set', { password: '' });
     await api.manager.setPassword(device.key, undefined);
+    // The live connection may have asked for it meanwhile
+    await vscode.commands.executeCommand('workbench.action.closeQuickOpen');
 });
 
 // ---------------------------------------------------------------- USB (a fake OpenOCD, see run.ts)
@@ -317,7 +419,7 @@ it('USB: chosen, the status bar and views say so', async api => {
     const rows = api.devicesView.getChildren(roots[0]).map(n => api.devicesView.getTreeItem(n));
     assert.ok(rows.some(r => r.description === 'target/stm32f4x.cfg'));
     const actions = api.actionsView.getChildren().map(a => api.actionsView.getTreeItem(a).command!.command);
-    assert.deepStrictEqual(actions, ['gdbEsp32.flash', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectUsbTarget']);
+    assert.deepStrictEqual(actions, ['gdbEsp32.flash', 'gdbEsp32.selectDebugFiles', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectUsbTarget']);
 });
 
 it('USB: a gdb-esp32 configuration becomes a cortex-debug one for OpenOCD', async () => {

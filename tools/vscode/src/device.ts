@@ -126,6 +126,8 @@ export class DeviceManager implements vscode.Disposable {
 
     private addressCache = new Map<string, string>();
     private passwordPrompt: Promise<string | undefined> | undefined;
+    /** Devices whose password was asked for on connecting (once, until picked again) */
+    private passwordAsked = new Set<string>();
     private disposables: vscode.Disposable[] = [];
 
     // The live connection to the current device
@@ -211,7 +213,8 @@ export class DeviceManager implements vscode.Disposable {
         this.changed();
     }
 
-    private changed(): void {
+    /** Views and status bar render again (the language changed) */
+    changed(): void {
         this.changeEmitter.fire();
     }
 
@@ -259,6 +262,8 @@ export class DeviceManager implements vscode.Disposable {
             }
         }
         if (options.remember !== false) {
+            // Picked by the user: ask for its password again if it needs one
+            this.passwordAsked.delete(this.currentDevice!.key);
             await this.context.workspaceState.update(TRANSPORT, 'network');
             const stored: DeviceRef = { host: ref.host, port: port === DEFAULT_GDB_PORT ? undefined : port };
             await this.context.workspaceState.update(WORKSPACE_DEVICE, stored);
@@ -451,6 +456,24 @@ export class DeviceManager implements vscode.Disposable {
             });
         }
         return this.passwordPrompt;
+    }
+
+    /**
+     * Connecting found an admin password set: asks for it right away (once;
+     * cancelled, the status bar's key icon asks again). Does not wait for the
+     * answer: setPassword() wakes the connection up.
+     */
+    private askPasswordOnConnect(device: Device): void {
+        if (this.passwordAsked.has(device.key)) {
+            return;
+        }
+        this.passwordAsked.add(device.key);
+        void (async () => {
+            const saved = await this.getPassword(device.key);
+            if (device === this.currentDevice) {
+                await this.promptPassword(device, saved !== undefined);
+            }
+        })().catch(() => undefined);
     }
 
     /** An HTTP client for the device, with its saved password */
@@ -723,6 +746,7 @@ export class DeviceManager implements vscode.Disposable {
                     backoff = 1000;
                 } catch (error) {
                     if (error instanceof AuthRequired) {
+                        this.askPasswordOnConnect(device);
                         // Waits for the password (setPassword wakes it up)
                         await this.sleep(60000);
                     } else {
@@ -745,6 +769,7 @@ export class DeviceManager implements vscode.Disposable {
                     if (error instanceof HandshakeError && error.status === 401) {
                         device.problem = 'auth';
                         this.changed();
+                        this.askPasswordOnConnect(device);
                         await this.sleep(60000);
                     } else {
                         wsRetryAt = Date.now() + 30000;

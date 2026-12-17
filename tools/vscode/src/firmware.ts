@@ -55,6 +55,28 @@ export function launchExecutables(): string[] {
     return out;
 }
 
+/**
+ * What the launch configurations program, in order: a gdb-esp32 one's
+ * loadFile, else its executable, as GDB loads them before debugging (exact);
+ * a cortex-debug one's executable (its hex used instead when as new)
+ */
+export function launchFirmware(): Array<{ file: string; exact: boolean }> {
+    const out: Array<{ file: string; exact: boolean }> = [];
+    for (const { config, folder } of launchConfigurations()) {
+        const ours = config.type === 'gdb-esp32';
+        const loadFile = ours && typeof config.loadFile === 'string' ? config.loadFile.trim() : '';
+        const value = loadFile || (typeof config.executable === 'string' ? config.executable.trim() : '');
+        if (!value || value.includes('${command:')) {
+            continue;
+        }
+        const file = substitute(value, folder);
+        if (fs.existsSync(file) && !out.some(f => f.file === file)) {
+            out.push({ file, exact: ours });
+        }
+    }
+    return out;
+}
+
 export class Firmware {
     constructor(private readonly context: vscode.ExtensionContext) {}
 
@@ -90,13 +112,20 @@ export class Firmware {
 
     /**
      * The file to flash: the setting, else the launch configuration's
-     * executable, else the user picks among the newest images in the workspace.
-     * An ELF becomes the hex built with it when there is one.
+     * (loadFile or executable), else the user picks among the newest images
+     * in the workspace. An ELF becomes the hex built with it when there is
+     * one, unless a gdb-esp32 configuration names it.
      */
     async choose(ask: boolean): Promise<string | undefined> {
         let file: string | undefined;
+        let exact = false;
         if (!ask) {
-            file = await this.configured() ?? launchExecutables()[0];
+            file = await this.configured();
+            if (!file) {
+                const launch = launchFirmware()[0];
+                file = launch?.file;
+                exact = launch?.exact ?? false;
+            }
         }
         if (!file) {
             file = await this.pick();
@@ -105,7 +134,8 @@ export class Firmware {
             return undefined;
         }
         await this.remember(file);
-        return preferHex(file);
+        // A gdb-esp32 configuration says what to program: its loadFile, or the ELF itself
+        return exact ? file : preferHex(file);
     }
 
     async pick(): Promise<string | undefined> {

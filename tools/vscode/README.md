@@ -31,25 +31,29 @@
 ## 快速开始
 
 1. 打开固件项目，点状态栏左下角的 **GDB-ESP32**（或活动栏的 GDB-ESP32 图标），从扫描结果里选一台调试器。只扫到一台时，第一次调试或烧录会直接用它。
-2. 在 `.vscode/launch.json` 里加一个配置（在「运行和调试」里点「添加配置」，选「GDB-ESP32: 烧录并调试」也能生成）：
+2. 按 F5，在调试器列表里选「GDB-ESP32」。插件列出项目里所有的 `.elf` / `.axf`（最新的在前），选一个要调试的（也可以浏览或手动输入路径）；接着选烧录用的文件：默认用 ELF / AXF 本身，Keil 工程建议选它生成的 `.hex`。选完保存到 `.vscode/launch.json`，以后按 F5 不再询问：
 
    ```json
    {
        "type": "gdb-esp32",
        "request": "launch",
        "name": "GDB-ESP32",
-       "executable": "${workspaceFolder}/build/firmware.elf",
+       "executable": "${workspaceFolder}/Objects/app.axf",
+       "loadFile": "${workspaceFolder}/Objects/app.hex",
        "runToEntryPoint": "main"
    }
    ```
 
-3. 按 F5：插件把它换成 Cortex-Debug 的配置（`servertype: external`，`gdbTarget` 是调试器的 IP 和端口），烧录（增量）后停在 `main`，同时打开 RTT 终端。
+   「运行和调试」面板的配置下拉框里选「GDB-ESP32…」：列出项目里的 ELF / AXF，选一个后再选烧录用的文件（`launch.json` 里已经有这个 ELF 的配置时直接用它，不再问），同样保存到 `launch.json`；最后一项「选择调试文件…」可以浏览或手动输入。点「创建 launch.json 文件」也是同样的选择流程。之后要换文件，用「操作 → 调试文件…」或命令「GDB-ESP32: 选择调试文件（ELF / HEX）」，不用手改 `launch.json`。
+
+3. 插件把配置换成 Cortex-Debug 的配置（`servertype: external`，`gdbTarget` 是调试器的 IP 和端口），烧录（增量）后停在 `main`，同时打开 RTT 终端；调试结束时 RTT 终端一起关闭（设置 `gdbEsp32.rtt.closeOnDebugStop`）。
 
 `gdb-esp32` 配置支持的字段：
 
 | 字段 | 说明 |
 |---|---|
-| `executable` | 带符号的 ELF（`.elf` / `.axf`），必填 |
+| `executable` | 带符号的 ELF（`.elf` / `.axf`），必填。没填或文件不存在时，启动调试会让你重新选 |
+| `loadFile` | 烧录用的 hex：调试前的 `load` 和「烧录」都用它。不写时用 `executable` 本身。Keil 的 `.axf` 经 GDB `load` 可能烧错，这时填 Keil 生成的 hex |
 | `device` | 用哪台调试器（主机名或 IP，可带 `:端口`）。不写时用状态栏里选中的 |
 | `load` | 开始调试时烧录，默认 `true` |
 | `runToEntryPoint` | 启动后运行到这个函数 |
@@ -130,7 +134,7 @@ ESP32-S2 / S3 / S31 的原生 USB 口接到电脑上时，调试器就是一个 
 ### 活动栏「GDB-ESP32」
 
 - **调试器**：扫描到的、手动添加的调试器。当前使用的那台展开显示目标、Flash 驱动、SWD 时钟、GDB / RTT / 串口的状态。标题栏按钮：重新扫描、按地址添加；右键：使用、复制 GDB 地址、打开管理后台、移除（手动添加的）。
-- **操作**：烧录、复位、复位并暂停、打开 RTT、打开串口、故障分析、打开管理后台。标题栏按钮「烧录指定文件…」每次都让你选文件。
+- **操作**：烧录、调试文件（调试用的 ELF / AXF 和烧录用的 hex）、复位、复位并暂停、打开 RTT、打开串口、故障分析、打开管理后台。标题栏按钮「烧录指定文件…」每次都让你选文件。
 
 Wi-Fi、OTA、FLM 算法、访问控制等不常用的设置不在插件里重做，用「打开管理后台」在浏览器里改。
 
@@ -148,7 +152,8 @@ Wi-Fi、OTA、FLM 算法、访问控制等不常用的设置不在插件里重�
 
 「操作 → 烧录」、命令面板「GDB-ESP32: 烧录固件」，或在资源管理器里右键 `.hex` / `.elf` / `.axf` / `.bin` 文件。
 
-- 烧哪个文件：设置 `gdbEsp32.firmware` → 调试配置里的 `executable` → 都没有时列出工作区里最新的镜像让你选。给的是 ELF 并且旁边有同一次编译生成的 hex 时，烧 hex（和 `gdbs.py` 一样）；`.bin` 会问烧到哪个地址
+- 烧哪个文件：设置 `gdbEsp32.firmware` → 调试配置里的 `loadFile`（没有则 `executable`）→ 都没有时列出工作区里最新的镜像让你选。`gdb-esp32` 调试配置里写的文件照原样烧，和调试前的 `load` 一致；其他来源给的是 ELF 并且旁边有同一次编译生成的 hex 时，烧 hex（和 `gdbs.py` 一样）；`.bin` 会问烧到哪个地址
+- 插件自己解析镜像（hex，或 ELF / AXF 的加载段，Keil 的 AXF 按 armlink 的加载区处理），不经过 GDB 的 `load`
 - 走 GDB 的 `vFlash` 协议，调试器做增量烧录，没变的扇区不擦不写；烧完逐段 CRC 校验，然后复位运行。完成提示里有用时和跳过的扇区数
 - 烧录前检查：镜像是否都在 Flash 里、是否会擦到 `gdbEsp32.flash.keepRanges` 里的保护范围（按整扇区算）、芯片是否开了读保护（读保护不会自动解除，解除会整片擦除）
 - 正在调试时，会问你是重新启动调试（重新启动会再烧一次）还是结束调试再烧录；GDB 被别人占着时，确认后才接管
@@ -164,7 +169,7 @@ ELF 按这个顺序找：正在调试的会话、调试配置、上次烧录的�
 
 ### 管理密码
 
-调试器设了管理密码时，第一次用到会弹出输入框（用户名固定为 `admin`）。密码保存在系统密钥库（Windows 凭据管理器、macOS 钥匙串等），不写进任何文件。带密码的请求同时会让调试器放行这台电脑的调试端口（GDB、RTT、串口），所以设了密码后不用再先登录管理后台。命令「清除保存的管理密码」可以删掉保存的密码。
+调试器设了管理密码时，连接（选中它、或打开带它的工作区）时就会弹出输入框（用户名固定为 `admin`）；取消后状态栏显示黄底钥匙，点击再输入。密码保存在系统密钥库（Windows 凭据管理器、macOS 钥匙串等），不写进任何文件。带密码的请求同时会让调试器放行这台电脑的调试端口（GDB、RTT、串口），所以设了密码后不用再先登录管理后台。命令「清除保存的管理密码」可以删掉保存的密码。
 
 ## 设置放在哪里
 
@@ -177,7 +182,8 @@ ELF 按这个顺序找：正在调试的会话、调试配置、上次烧录的�
 | `gdbEsp32.flash.keepRanges` | 仓库 | 烧录绝不能擦除的范围，例如 `["0x0800F800-0x08010000"]` |
 | `gdbEsp32.rtt.searchRange` | 仓库 | RTT 控制块的搜索范围，例如 `"0x20000000 0x10000"`。设了才下发给调试器 |
 | `gdbEsp32.uart.baud`、`gdbEsp32.uart.format` | 仓库 | 目标串口的波特率和格式（`8N1`）。设了才下发给调试器，切换项目时不用去后台改 |
-| `gdbEsp32.rtt.openOnDebug`、`gdbEsp32.terminal.timestamps`、`gdbEsp32.*.lineEnding` | 用户（仓库可覆盖） | 个人习惯 |
+| `gdbEsp32.language` | 用户 | 插件提示、视图、状态栏的语言：`zh-cn`（默认）、`en`、`auto`（跟随 VS Code），改了立即生效。命令标题和设置说明由 VS Code 按它的显示语言显示 |
+| `gdbEsp32.rtt.openOnDebug`、`gdbEsp32.rtt.closeOnDebugStop`、`gdbEsp32.terminal.timestamps`、`gdbEsp32.*.lineEnding` | 用户（仓库可覆盖） | 个人习惯 |
 | `gdbEsp32.ports.*`、`gdbEsp32.scanTimeout`、`gdbEsp32.useMdns`、`gdbEsp32.addr2linePath` | 用户 | 跟这台电脑、这个网络有关 |
 | `gdbEsp32.usb.target`、`gdbEsp32.usb.speed`、`gdbEsp32.usb.cputapid` | 仓库 | 由芯片决定 |
 | `gdbEsp32.usb.serial`、`gdbEsp32.usb.vidpid`、`gdbEsp32.usb.openocdPath` | 用户 | 跟这台电脑、插着的调试器有关 |
@@ -208,11 +214,12 @@ npm run package        # 生成 dist/gdb-esp32.vsix
 | `src/core/` | 不依赖 VS Code 的部分（单元测试覆盖）：mDNS、HTTP、WebSocket、GDB 远程协议、hex / ELF 解析、烧录流程、故障说明、终端输出格式 |
 | `src/device.ts` | 调试器的选择、地址解析、状态（WebSocket 推送）、密码 |
 | `src/debug.ts` | `gdb-esp32` 调试配置 → Cortex-Debug 配置 |
+| `src/debugFiles.ts` | 选调试用的 ELF / AXF 和烧录用的 hex，写进 `launch.json` |
 | `src/flashing.ts`、`src/firmware.ts` | 烧录、复位、选固件文件 |
 | `src/fault.ts` | 故障分析、源码定位 |
 | `src/usb.ts`、`src/core/openocd.ts` | USB：OpenOCD 的参数、启动、目标配置选择 |
 | `src/terminals.ts` | RTT 和串口终端 |
 | `src/views.ts`、`src/statusBar.ts`、`src/picker.ts`、`src/present.ts` | 界面 |
-| `l10n/`、`package.nls*.json` | 中文界面（其他语言显示英文） |
+| `l10n/`、`package.nls*.json` | 中文界面。插件自己的文字由 `src/util.ts` 的 `t()` 按设置 `gdbEsp32.language` 翻译；`package.nls*.json` 由 VS Code 按显示语言选 |
 | `test/fake_device.py` | 模拟调试器：管理后台 API、WebSocket、RTT、串口；GDB 和 mDNS 复用 `tools/keil/tests` 的模拟 |
 | `test/fake_openocd.py` | 模拟 OpenOCD：USB 烧录、复位的测试用它；装了真的 OpenOCD 时，单元测试还会用真的检查命令能否解析 |

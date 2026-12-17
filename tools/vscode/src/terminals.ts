@@ -347,6 +347,17 @@ export class Terminals implements vscode.Disposable {
         this.updateContext();
     }
 
+    /** Closes the terminal of this port of a debugger (by its key), if open */
+    close(kind: TerminalKind, deviceKey: string): void {
+        const key = `${kind}:${deviceKey}`;
+        const entry = this.open.get(key);
+        if (entry) {
+            this.open.delete(key);
+            entry.terminal.dispose();
+            this.updateContext();
+        }
+    }
+
     isOpen(kind: TerminalKind, device: Device): boolean {
         return this.open.has(`${kind}:${device.key}`);
     }

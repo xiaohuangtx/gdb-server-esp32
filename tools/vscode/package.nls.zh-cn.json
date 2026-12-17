@@ -29,7 +29,7 @@
   "cmd.toggleHex": "切换十六进制显示",
   "cmd.reconnectTerminal": "重新连接终端",
   "debugger.label": "GDB-ESP32（通过 Cortex-Debug）",
-  "debug.executable": "带符号的固件 ELF（.elf / .axf）。",
+  "debug.executable": "带符号的固件 ELF（.elf / .axf）。可用 **GDB-ESP32: 选择调试文件** 来选。",
   "debug.device": "使用的调试器（主机名或 IP，可带 :端口）。默认用状态栏里选中的。",
   "debug.load": "开始调试时烧录固件（GDB `load`，增量烧录）。默认 true。",
   "debug.runToEntryPoint": "启动后运行到这个函数，例如 `main`。",
@@ -42,7 +42,7 @@
   "snippet.attach.label": "GDB-ESP32：附加",
   "snippet.attach.description": "不烧录，调试正在运行的固件",
   "config.device": "把这个工作区固定到一个调试器（主机名或 IP，可带 `:端口`），例如 `gdb-a1b2c3.local`。留空：用状态栏里选中的，只按工作区保存在这台电脑上。只有大家都用同一台调试器时才提交这一项。",
-  "config.firmware": "要烧录的固件：路径或通配符，相对于工作区文件夹（`build/*.hex`）。留空：用调试配置里的 `executable`，或者询问。",
+  "config.firmware": "要烧录的固件：路径或通配符，相对于工作区文件夹（`build/*.hex`）。留空：用调试配置里的 `loadFile`（没有则用 `executable`），或者询问。",
   "config.keepRanges": "烧录绝不能擦除的地址范围，格式 `0x0800F800-0x08010000`（不含结束地址）：bootloader、参数、标定数据。按整扇区检查。",
   "config.rttSearchRange": "调试器查找 RTT 控制块的范围：起始地址和大小，例如 `0x20000000 0x10000`。目标的 RAM 不在默认范围时设置。留空：用调试器自己的设置。",
   "config.openOnDebug": "开始调试时打开 RTT 终端。",
@@ -75,5 +75,12 @@
   "config.usbCputapid": "USB：给 OpenOCD 的 CPUTAPID，用于报 `UNEXPECTED idcode` 的兼容芯片（填 OpenOCD 输出里实际的 DPIDR）。",
   "config.usbVidpid": "USB：调试器的 VID:PID（固件默认 `303a:4010`）。留空：任意 CMSIS-DAP 探针。",
   "config.usbSerial": "USB：插了多个调试器时，用哪一个的序列号。",
-  "config.usbOpenocdPath": "USB：`openocd` 的路径（0.12 或更新）。留空：先用 Cortex-Debug 的 `cortex-debug.openocdPath`，再找 PATH。"
+  "config.usbOpenocdPath": "USB：`openocd` 的路径（0.12 或更新）。留空：先用 Cortex-Debug 的 `cortex-debug.openocdPath`，再找 PATH。",
+  "cmd.selectDebugFiles": "选择调试文件（ELF / HEX）…",
+  "debug.loadFile": "调试前（以及“烧录固件”）用来烧录目标的文件：一个 `.hex`，例如 `${workspaceFolder}/Objects/app.hex`。留空：用 `executable` 本身。Keil 的 `.axf` 经 GDB 加载可能出错，请改用 Keil 生成的 hex。可用 **GDB-ESP32: 选择调试文件** 来选。",
+  "config.closeOnDebugStop": "调试会话结束时，关闭它打开的 RTT 终端。",
+  "config.language": "插件提示、视图和状态栏的语言，修改后立即生效。命令标题和设置说明跟随 VS Code 的显示语言。",
+  "config.language.zh": "简体中文",
+  "config.language.en": "English",
+  "config.language.auto": "跟随 VS Code 的显示语言"
 }

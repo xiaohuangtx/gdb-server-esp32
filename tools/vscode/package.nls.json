@@ -29,7 +29,7 @@
   "cmd.toggleHex": "Toggle Hex Display",
   "cmd.reconnectTerminal": "Reconnect Terminal",
   "debugger.label": "GDB-ESP32 (via Cortex-Debug)",
-  "debug.executable": "Firmware ELF with symbols (.elf / .axf).",
+  "debug.executable": "Firmware ELF with symbols (.elf / .axf). Pick it with **GDB-ESP32: Select Debug Files**.",
   "debug.device": "Debugger to use (host name or IP, optional :port). Default: the one selected in the status bar.",
   "debug.load": "Flash the firmware when the session starts (GDB `load`, incremental). Default: true.",
   "debug.runToEntryPoint": "Run to this function after start, e.g. `main`.",
@@ -42,7 +42,7 @@
   "snippet.attach.label": "GDB-ESP32: Attach",
   "snippet.attach.description": "Debug the running firmware without flashing",
   "config.device": "Pins this workspace to a debugger (host name or IP, optional `:port`), e.g. `gdb-a1b2c3.local`. Empty: the one picked in the status bar, kept per workspace on this computer only. Only commit it when everyone uses the same debugger.",
-  "config.firmware": "Firmware to flash: a path or a glob, relative to the workspace folder (`build/*.hex`). Empty: the `executable` of the launch configuration, or ask.",
+  "config.firmware": "Firmware to flash: a path or a glob, relative to the workspace folder (`build/*.hex`). Empty: the `loadFile` (else the `executable`) of the launch configuration, or ask.",
   "config.keepRanges": "Address ranges that flashing must never erase, as `0x0800F800-0x08010000` (end exclusive): bootloader, parameters, calibration. Checked by whole sectors.",
   "config.rttSearchRange": "Where the debugger looks for the RTT control block: start and size, e.g. `0x20000000 0x10000`. Set when the target's RAM is elsewhere. Empty: the debugger's own setting.",
   "config.openOnDebug": "Open the RTT terminal when a debug session starts.",
@@ -75,5 +75,12 @@
   "config.usbCputapid": "USB: CPUTAPID for OpenOCD, for compatible chips reported as `UNEXPECTED idcode` (the DPIDR from OpenOCD's output).",
   "config.usbVidpid": "USB: VID:PID of the debugger (the firmware's default `303a:4010`). Empty: any CMSIS-DAP probe.",
   "config.usbSerial": "USB: serial number of the debugger to use when several are plugged in.",
-  "config.usbOpenocdPath": "USB: path of `openocd` (0.12 or newer). Empty: Cortex-Debug's `cortex-debug.openocdPath`, then the PATH."
+  "config.usbOpenocdPath": "USB: path of `openocd` (0.12 or newer). Empty: Cortex-Debug's `cortex-debug.openocdPath`, then the PATH.",
+  "cmd.selectDebugFiles": "Select Debug Files (ELF / HEX)…",
+  "debug.loadFile": "File that programs the target before debugging (and for Flash): a `.hex`, e.g. `${workspaceFolder}/Objects/app.hex`. Empty: the `executable` itself. Keil `.axf` files may not load right through GDB: use the hex Keil writes. Pick it with **GDB-ESP32: Select Debug Files**.",
+  "config.closeOnDebugStop": "Close the RTT terminal that a debug session opened when the session ends.",
+  "config.language": "Language of the extension's messages, views and status bar. Takes effect at once. Command titles and setting descriptions follow VS Code's display language.",
+  "config.language.zh": "简体中文",
+  "config.language.en": "English",
+  "config.language.auto": "As VS Code's display language"
 }

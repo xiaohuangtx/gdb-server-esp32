@@ -30,7 +30,6 @@
     "marus25.cortex-debug"
   ],
   "main": "./out/src/extension.js",
-  "l10n": "./l10n",
   "activationEvents": [
     "onStartupFinished",
     "onDebugResolve:gdb-esp32",
@@ -122,6 +121,12 @@
         "title": "%cmd.flash%",
         "category": "GDB-ESP32",
         "icon": "$(zap)"
+      },
+      {
+        "command": "gdbEsp32.selectDebugFiles",
+        "title": "%cmd.selectDebugFiles%",
+        "category": "GDB-ESP32",
+        "icon": "$(file-binary)"
       },
       {
         "command": "gdbEsp32.flashFile",
@@ -366,6 +371,10 @@
                 "default": true,
                 "description": "%debug.load%"
               },
+              "loadFile": {
+                "type": "string",
+                "description": "%debug.loadFile%"
+              },
               "runToEntryPoint": {
                 "type": "string",
                 "description": "%debug.runToEntryPoint%"
@@ -454,15 +463,6 @@
             }
           }
         },
-        "initialConfigurations": [
-          {
-            "type": "gdb-esp32",
-            "request": "launch",
-            "name": "GDB-ESP32",
-            "executable": "${workspaceFolder}/build/firmware.elf",
-            "runToEntryPoint": "main"
-          }
-        ],
         "configurationSnippets": [
           {
             "label": "%snippet.launch.label%",
@@ -504,6 +504,22 @@
     "configuration": {
       "title": "GDB-ESP32",
       "properties": {
+        "gdbEsp32.language": {
+          "type": "string",
+          "enum": [
+            "zh-cn",
+            "en",
+            "auto"
+          ],
+          "enumDescriptions": [
+            "%config.language.zh%",
+            "%config.language.en%",
+            "%config.language.auto%"
+          ],
+          "default": "zh-cn",
+          "order": 0,
+          "markdownDescription": "%config.language%"
+        },
         "gdbEsp32.device": {
           "type": "string",
           "default": "",
@@ -538,6 +554,12 @@
           "default": true,
           "scope": "resource",
           "markdownDescription": "%config.openOnDebug%"
+        },
+        "gdbEsp32.rtt.closeOnDebugStop": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "markdownDescription": "%config.closeOnDebugStop%"
         },
         "gdbEsp32.rtt.lineEnding": {
           "type": "string",
