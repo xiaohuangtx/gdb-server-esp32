@@ -45,7 +45,7 @@ test('package.json: commands used in menus, views and code are declared', () => 
         assert.ok(declared.has(m[1]), m[1]);
     }
     // Settings read in the code exist (other than launch.json's and Cortex-Debug's)
-    const foreign = new Set(['configurations', 'armToolchainPrefix', 'armToolchainPath']);
+    const foreign = new Set(['configurations', 'armToolchainPrefix', 'armToolchainPath', 'openocdPath']);
     const settings = new Set(Object.keys(pkg.contributes.configuration.properties));
     for (const m of src.matchAll(/(?:get|update)<[^>]+>\('([\w.]+)'/g)) {
         assert.ok(settings.has('gdbEsp32.' + m[1]) || foreign.has(m[1]), m[1]);

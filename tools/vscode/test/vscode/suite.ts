@@ -4,6 +4,7 @@
  * ends the run.
  */
 import * as assert from 'assert';
+import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -291,6 +292,78 @@ it('admin password: the status says so, a saved password lets it in', async api 
     assert.strictEqual(device.problem, undefined);
     await fake('POST', '/test/set', { password: '' });
     await api.manager.setPassword(device.key, undefined);
+});
+
+// ---------------------------------------------------------------- USB (a fake OpenOCD, see run.ts)
+
+function openocdLog(): any[] {
+    const file = process.env.FAKE_OPENOCD_LOG!;
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
+}
+
+it('USB: chosen, the status bar and views say so', async api => {
+    await api.manager.setTransport('usb');
+    assert.strictEqual(api.statusBar.item.text, '$(plug) USB · stm32f4x');
+    const roots = api.devicesView.getChildren();
+    assert.strictEqual(roots[0].kind, 'usb');
+    const rows = api.devicesView.getChildren(roots[0]).map(n => api.devicesView.getTreeItem(n));
+    assert.ok(rows.some(r => r.description === 'target/stm32f4x.cfg'));
+    const actions = api.actionsView.getChildren().map(a => api.actionsView.getTreeItem(a).command!.command);
+    assert.deepStrictEqual(actions, ['gdbEsp32.flash', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectUsbTarget']);
+});
+
+it('USB: a gdb-esp32 configuration becomes a cortex-debug one for OpenOCD', async () => {
+    let captured: vscode.DebugConfiguration | undefined;
+    const capture = vscode.debug.registerDebugConfigurationProvider('cortex-debug', {
+        resolveDebugConfiguration(_folder, cfg) {
+            captured = cfg;
+            return undefined;
+        },
+    });
+    try {
+        await vscode.debug.startDebugging(vscode.workspace.workspaceFolders![0], {
+            type: 'gdb-esp32', request: 'launch', name: 'usb', executable: '${workspaceFolder}/build/app.elf',
+        });
+        await waitFor('the resolved configuration', () => captured);
+    } finally {
+        capture.dispose();
+    }
+    const c = captured!;
+    assert.strictEqual(c.servertype, 'openocd');
+    assert.deepStrictEqual(c.configFiles, ['target/stm32f4x.cfg']);
+    assert.strictEqual(c.openOCDPreConfigLaunchCommands[0], 'source [find interface/cmsis-dap.cfg]');
+    assert.ok(c.openOCDPreConfigLaunchCommands.includes('adapter speed 4000'));
+    assert.ok(c.openOCDLaunchCommands[0].includes('gdb-detach'));
+    assert.deepStrictEqual(c.overrideLaunchCommands, ['monitor reset halt', 'load']);
+    assert.strictEqual(c.gdbTarget, undefined);
+    assert.ok(!c.rttConfig?.enabled, 'no _SEGGER_RTT in this firmware: no RTT');
+    assert.strictEqual(c.gdbEsp32.transport, 'usb');
+    assert.strictEqual(c.transport, undefined);
+});
+
+it('USB: flashes through OpenOCD\'s GDB server, verified', async () => {
+    const before = openocdLog().length;
+    const folder = vscode.workspace.workspaceFolders![0].uri.fsPath;
+    await vscode.commands.executeCommand('gdbEsp32.flash', vscode.Uri.file(path.join(folder, 'build', 'app.hex')));
+    const entries = openocdLog().slice(before);
+    const args: string[] = entries.find(e => e.args)!.args;
+    assert.ok(args.includes('target/stm32f4x.cfg'));
+    const packets = entries.filter(e => e.packet).map(e => e.packet);
+    assert.ok(packets.includes('vFlashDone'), 'programmed');
+    assert.ok(packets.some((p: string) => p.startsWith('qCRC:')), 'verified');
+});
+
+it('USB: resets through OpenOCD', async () => {
+    const before = openocdLog().length;
+    await vscode.commands.executeCommand('gdbEsp32.reset');
+    const args: string[] = openocdLog().slice(before).find(e => e.args)!.args;
+    assert.ok(args.includes('reset run'));
+});
+
+it('USB: picking a network debugger switches back', async api => {
+    await api.manager.use({ host: '127.0.0.1', port: ports.gdb });
+    assert.strictEqual(api.manager.transport, 'network');
+    await waitFor('the network status bar', () => /STM32F4/.test(api.statusBar.item.text) || undefined);
 });
 
 export async function run(): Promise<void> {

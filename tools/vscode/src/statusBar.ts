@@ -1,8 +1,9 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
 import { DeviceManager } from './device';
 import { launchConfigurations } from './firmware';
 import { summarize, tooltip } from './present';
-import { t } from './util';
+import { config, t } from './util';
 
 /**
  * Left of the status bar: the debugger, its target and state; click to choose
@@ -35,6 +36,20 @@ export class StatusBar implements vscode.Disposable {
         const device = this.manager.current;
         this.item.backgroundColor = undefined;
         this.item.color = undefined;
+        if (this.manager.transport === 'usb') {
+            // No live status over USB: what OpenOCD will be told
+            const target = config().get<string>('usb.target', '');
+            const chip = target ? path.basename(target).replace(/\.cfg$/i, '') : t('no target config');
+            this.item.text = `$(plug) USB · ${chip}`;
+            const md = new vscode.MarkdownString(undefined, true);
+            md.appendMarkdown(`**${t('USB (CMSIS-DAP, through OpenOCD)')}**\n\n`);
+            md.appendMarkdown(`| | |\n|---|---|\n| ${t('Target config')} | ${target || '—'} |\n| SWD | ${config().get<number>('usb.speed', 4000)} kHz |\n\n`);
+            md.appendMarkdown(t('Click to choose another debugger'));
+            this.item.tooltip = md;
+            this.item.command = 'gdbEsp32.selectDevice';
+            this.item.show();
+            return;
+        }
         if (!device) {
             this.item.text = '$(radio-tower) GDB-ESP32';
             this.item.tooltip = t('Select the debugger');

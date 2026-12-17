@@ -196,6 +196,18 @@
         "command": "gdbEsp32.reconnectTerminal",
         "title": "%cmd.reconnectTerminal%",
         "category": "GDB-ESP32"
+      },
+      {
+        "command": "gdbEsp32.useUsb",
+        "title": "%cmd.useUsb%",
+        "category": "GDB-ESP32",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "gdbEsp32.selectUsbTarget",
+        "title": "%cmd.selectUsbTarget%",
+        "category": "GDB-ESP32",
+        "icon": "$(settings-gear)"
       }
     ],
     "menus": {
@@ -255,6 +267,11 @@
           "command": "gdbEsp32.showLog",
           "when": "view == gdbEsp32.actions",
           "group": "more@1"
+        },
+        {
+          "command": "gdbEsp32.useUsb",
+          "when": "view == gdbEsp32.devices",
+          "group": "usb@1"
         }
       ],
       "view/item/context": [
@@ -287,6 +304,11 @@
           "command": "gdbEsp32.removeDevice",
           "when": "view == gdbEsp32.devices && viewItem =~ /manual/",
           "group": "3_remove@1"
+        },
+        {
+          "command": "gdbEsp32.selectUsbTarget",
+          "when": "view == gdbEsp32.devices && viewItem == usb.current",
+          "group": "inline@1"
         }
       ],
       "explorer/context": [
@@ -364,6 +386,22 @@
               "cwd": {
                 "type": "string",
                 "description": "%debug.cwd%"
+              },
+              "transport": {
+                "type": "string",
+                "enum": [
+                  "network",
+                  "usb"
+                ],
+                "enumDescriptions": [
+                  "%debug.transport.network%",
+                  "%debug.transport.usb%"
+                ],
+                "description": "%debug.transport%"
+              },
+              "openocdTarget": {
+                "type": "string",
+                "description": "%debug.openocdTarget%"
               }
             }
           },
@@ -396,6 +434,22 @@
               "cwd": {
                 "type": "string",
                 "description": "%debug.cwd%"
+              },
+              "transport": {
+                "type": "string",
+                "enum": [
+                  "network",
+                  "usb"
+                ],
+                "enumDescriptions": [
+                  "%debug.transport.network%",
+                  "%debug.transport.usb%"
+                ],
+                "description": "%debug.transport%"
+              },
+              "openocdTarget": {
+                "type": "string",
+                "description": "%debug.openocdTarget%"
               }
             }
           }
@@ -429,6 +483,19 @@
               "request": "attach",
               "name": "GDB-ESP32 (attach)",
               "executable": "^\"\\${workspaceFolder}/build/firmware.elf\""
+            }
+          },
+          {
+            "label": "%snippet.usb.label%",
+            "description": "%snippet.usb.description%",
+            "body": {
+              "type": "gdb-esp32",
+              "request": "launch",
+              "name": "GDB-ESP32 (USB)",
+              "transport": "usb",
+              "openocdTarget": "target/stm32f4x.cfg",
+              "executable": "^\"\\${workspaceFolder}/build/firmware.elf\"",
+              "runToEntryPoint": "main"
             }
           }
         ]
@@ -563,6 +630,60 @@
           "default": "",
           "scope": "machine",
           "markdownDescription": "%config.addr2line%"
+        },
+        "gdbEsp32.transport": {
+          "type": "string",
+          "enum": [
+            "",
+            "network",
+            "usb"
+          ],
+          "enumDescriptions": [
+            "%config.transport.auto%",
+            "%config.transport.network%",
+            "%config.transport.usb%"
+          ],
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "%config.transport%"
+        },
+        "gdbEsp32.usb.target": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "%config.usbTarget%"
+        },
+        "gdbEsp32.usb.speed": {
+          "type": "integer",
+          "default": 4000,
+          "minimum": 1,
+          "maximum": 50000,
+          "scope": "resource",
+          "markdownDescription": "%config.usbSpeed%"
+        },
+        "gdbEsp32.usb.cputapid": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "%config.usbCputapid%"
+        },
+        "gdbEsp32.usb.vidpid": {
+          "type": "string",
+          "default": "303a:4010",
+          "scope": "machine-overridable",
+          "markdownDescription": "%config.usbVidpid%"
+        },
+        "gdbEsp32.usb.serial": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "%config.usbSerial%"
+        },
+        "gdbEsp32.usb.openocdPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "%config.usbOpenocdPath%"
         }
       }
     }

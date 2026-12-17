@@ -1,0 +1,118 @@
+import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { spawnSync } from 'child_process';
+import { test } from 'node:test';
+import { programFlash } from '../../src/core/flash';
+import { elfHasSymbol, parseIntelHex } from '../../src/core/image';
+import {
+    OpenOcdCommand, OpenOcdError, adapterCommands, diagnose, getVersion, parseVersion, runCommands, startGdbServer,
+    targetForFlashDriver, versionOk,
+} from '../../src/core/openocd';
+import { RspClient } from '../../src/core/rsp';
+import { ROOT, python } from './helpers';
+
+const FIXTURES = path.join(ROOT, '..', 'skill', 'tests', 'fixtures');
+const fake: OpenOcdCommand = { path: python(), prefixArgs: [path.join(ROOT, 'test', 'fake_openocd.py')] };
+const options = { target: 'target/stm32f4x.cfg', speed: 2000, vidpid: '303a:4010' };
+
+function withLog<T>(run: (read: () => any[]) => Promise<T>): Promise<T> {
+    const file = path.join(os.tmpdir(), `fake-openocd-${process.pid}-${Date.now()}.jsonl`);
+    process.env.FAKE_OPENOCD_LOG = file;
+    const read = () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []);
+    return run(read).finally(() => {
+        delete process.env.FAKE_OPENOCD_LOG;
+        fs.rmSync(file, { force: true });
+    });
+}
+
+test('OpenOCD adapter commands: CMSIS-DAP over USB bulk, this probe, SWD', () => {
+    assert.deepStrictEqual(adapterCommands({ ...options, serial: 'ABC123', cputapid: '0x2ba01477' }), [
+        'source [find interface/cmsis-dap.cfg]',
+        'catch {cmsis-dap backend usb_bulk}',
+        'if {[catch {adapter usb vid_pid 0x303a 0x4010}]} {if {[catch {cmsis-dap vid_pid 0x303a 0x4010}]} {cmsis_dap_vid_pid 0x303a 0x4010}}',
+        'adapter serial ABC123',
+        'transport select swd',
+        'adapter speed 2000',
+        'set CPUTAPID 0x2ba01477',
+    ]);
+    assert.ok(!adapterCommands({ target: 'x', speed: 1000 }).some(c => c.includes('vid_pid')), 'no VID:PID: any probe');
+    assert.strictEqual(adapterCommands({ target: 'x', speed: 1000, serial: 'a b{c}' })[2], 'adapter serial {a bc}');
+});
+
+test('OpenOCD versions, failures, targets by chip, ELF symbols', () => {
+    assert.strictEqual(parseVersion('Open On-Chip Debugger 0.12.0+dev-01850 (2024-12-07)'), '0.12.0');
+    assert.strictEqual(parseVersion('xPack Open On-Chip Debugger 0.11.0'), '0.11.0');
+    assert.strictEqual(parseVersion('nothing'), undefined);
+    assert.ok(versionOk('0.12.0') && versionOk('1.0.0') && !versionOk('0.11.0'));
+    assert.strictEqual(diagnose('Info : x\nError: unable to find a matching CMSIS-DAP device\n').code, 'no-probe');
+    assert.strictEqual(diagnose('Error: unable to find a matching CMSIS-DAP device\n').line, 'Error: unable to find a matching CMSIS-DAP device');
+    assert.strictEqual(diagnose('Warn : UNEXPECTED idcode: 0x2ba01477\nError: expected 1 of 1').code, 'no-target');
+    assert.strictEqual(diagnose('Error: libusb_claim_interface() failed with LIBUSB_ERROR_BUSY').code, 'busy');
+    assert.strictEqual(diagnose("Error: Can't find target/stm32xx.cfg").code, 'no-config');
+    assert.strictEqual(targetForFlashDriver('STM32F4'), 'target/stm32f4x.cfg');
+    assert.strictEqual(targetForFlashDriver('STM32G0 (FLM)'), 'target/stm32g0x.cfg');
+    assert.strictEqual(targetForFlashDriver('GD32F1'), undefined);
+    const elf = fs.readFileSync(path.join(FIXTURES, 'd2_O0.elf'));
+    assert.ok(elfHasSymbol(elf, 'compute'));
+    assert.ok(!elfHasSymbol(elf, 'comp'), 'whole names only');
+    assert.ok(!elfHasSymbol(elf, '_SEGGER_RTT'));
+});
+
+test('USB flash: OpenOCD as GDB server, then programFlash over it (fake OpenOCD)', () => withLog(async read => {
+    assert.strictEqual(await getVersion(fake), '0.12.0');
+    const segments = parseIntelHex(fs.readFileSync(path.join(FIXTURES, 'expected', 'd2_O0.hex'), 'latin1'));
+    const server = await startGdbServer(fake, options);
+    try {
+        const rsp = await RspClient.connect('127.0.0.1', server.port);
+        try {
+            const result = await programFlash(rsp, segments, { reset: true });
+            assert.ok(result.bytes > 0);
+        } finally {
+            await rsp.monitor('shutdown', 3000).catch(() => undefined);
+            rsp.destroy();
+        }
+    } finally {
+        await server.stop();
+    }
+    const entries = read();
+    const args: string[] = entries[0].args;
+    assert.ok(args.includes('source [find interface/cmsis-dap.cfg]'));
+    assert.strictEqual(args[args.indexOf('-f') + 1], 'target/stm32f4x.cfg');
+    assert.ok(args.includes('bindto 127.0.0.1'));
+    const packets = entries.filter(e => e.packet).map(e => e.packet);
+    for (const want of ['vFlashDone', 'qRcmd,72657365742068616c74']) {  // "reset halt"
+        assert.ok(packets.includes(want), want);
+    }
+    assert.ok(packets.some((p: string) => p.startsWith('qCRC:')));
+}));
+
+test('USB: OpenOCD failing to start is reported with its error; one-shot commands', () => withLog(async read => {
+    process.env.FAKE_OPENOCD_FAIL = 'no-probe';
+    try {
+        await assert.rejects(startGdbServer(fake, options), (e: unknown) =>
+            e instanceof OpenOcdError && diagnose(e.output).code === 'no-probe' && /CMSIS-DAP device/.test(e.message));
+    } finally {
+        delete process.env.FAKE_OPENOCD_FAIL;
+    }
+    const output = await runCommands(fake, options, ['reset run']);
+    assert.match(output, /reset run/);
+    const args: string[] = read().pop().args;
+    assert.deepStrictEqual(args.slice(-6), ['-c', 'init', '-c', 'reset run', '-c', 'shutdown']);
+}));
+
+// The real OpenOCD, when installed: the commands must parse; without the probe it stops at finding it
+const realOpenOcd = spawnSync('openocd', ['--version'], { encoding: 'utf8' });
+test('real OpenOCD takes the adapter commands (no probe plugged in)', { skip: realOpenOcd.status !== 0 && !realOpenOcd.stderr ? 'no openocd' : false }, async () => {
+    const command = { path: 'openocd' };
+    const version = await getVersion(command);
+    assert.ok(version && versionOk(version), `version ${version}`);
+    await assert.rejects(startGdbServer(command, { ...options, vidpid: 'ffff:fffe' }, { timeoutMs: 20000 }), (e: unknown) => {
+        assert.ok(e instanceof OpenOcdError);
+        // Syntax errors would show before the probe search
+        assert.ok(!/invalid command name|wrong # args/.test(e.output), e.output);
+        assert.strictEqual(diagnose(e.output).code, 'no-probe', e.output);
+        return true;
+    });
+});

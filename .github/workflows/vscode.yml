@@ -49,11 +49,12 @@ jobs:
           node-version: '22'
 
       # addr2line and objdump for the fault analysis and Cortex-Debug, a GDB
-      # for the real debug session test, Xvfb for VS Code
-      - name: Install ARM binutils, GDB and Xvfb
+      # for the real debug session test, OpenOCD (0.12 on 24.04) to check the
+      # USB adapter commands against the real one, Xvfb for VS Code
+      - name: Install ARM binutils, GDB, OpenOCD and Xvfb
         run: |
           sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo apt-get install -y -qq --no-install-recommends binutils-arm-none-eabi gdb-multiarch xvfb xauth
+          sudo apt-get install -y -qq --no-install-recommends binutils-arm-none-eabi gdb-multiarch openocd xvfb xauth
 
       - name: Install dependencies
         run: npm ci

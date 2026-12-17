@@ -7,6 +7,7 @@ import { t } from './util';
 interface DeviceItem extends vscode.QuickPickItem {
     device?: Discovered;
     manualEntry?: boolean;
+    usb?: boolean;
 }
 
 export async function askAddress(manager: DeviceManager): Promise<Device | undefined> {
@@ -27,9 +28,10 @@ export async function askAddress(manager: DeviceManager): Promise<Device | undef
 
 /**
  * Lets the user pick a debugger. auto: when the scan finds exactly one and
- * nothing else is listed, it is taken without asking.
+ * nothing else is listed, it is taken without asking. onUsb: offers USB
+ * (OpenOCD) too, and runs it when chosen.
  */
-export function pickDevice(manager: DeviceManager, options: { auto?: boolean } = {}): Promise<Device | undefined> {
+export function pickDevice(manager: DeviceManager, options: { auto?: boolean; onUsb?: () => Promise<void> } = {}): Promise<Device | undefined> {
     return new Promise(resolve => {
         const pick = vscode.window.createQuickPick<DeviceItem>();
         pick.title = t('Select the debugger');
@@ -48,7 +50,7 @@ export function pickDevice(manager: DeviceManager, options: { auto?: boolean } =
             }
         };
         const build = () => {
-            const current = manager.current;
+            const current = manager.transport === 'network' ? manager.current : undefined;
             const items: DeviceItem[] = [];
             const listed = [...manager.discovered.values()].sort((a, b) => a.host.localeCompare(b.host));
             for (const device of listed) {
@@ -67,6 +69,14 @@ export function pickDevice(manager: DeviceManager, options: { auto?: boolean } =
             }
             items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
             items.push({ label: '$(edit) ' + t('Enter an address…'), manualEntry: true, alwaysShow: true });
+            if (options.onUsb) {
+                const usb = manager.transport === 'usb';
+                items.push({
+                    label: `${usb ? '$(check)' : '$(plug)'} ${t('USB (CMSIS-DAP, through OpenOCD)')}`,
+                    detail: t('The debugger plugged into this computer by its native USB port (ESP32-S2 / S3 / S31); needs OpenOCD 0.12+'),
+                    usb: true, alwaysShow: true,
+                });
+            }
             const active = pick.activeItems[0];
             pick.items = items;
             if (active?.device) {
@@ -86,6 +96,13 @@ export function pickDevice(manager: DeviceManager, options: { auto?: boolean } =
         pick.onDidAccept(async () => {
             const item = pick.selectedItems[0];
             if (!item) {
+                return;
+            }
+            if (item.usb) {
+                done = true;
+                pick.hide();
+                await options.onUsb?.();
+                resolve(undefined);
                 return;
             }
             if (item.manualEntry) {

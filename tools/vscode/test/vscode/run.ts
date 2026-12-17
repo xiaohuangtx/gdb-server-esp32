@@ -69,6 +69,7 @@ async function main(): Promise<void> {
         'gdbEsp32.ports.uart': device.ports.uart,
         'gdbEsp32.rtt.openOnDebug': false,
         'gdbEsp32.uart.baud': 9600,
+        'gdbEsp32.usb.target': 'target/stm32f4x.cfg',
         ...(hasGdb ? { 'cortex-debug.gdbPath': gdb } : {}),
     }, null, 2));
 
@@ -82,6 +83,9 @@ async function main(): Promise<void> {
             extensionTestsEnv: {
                 GDBESP32_FAKE: JSON.stringify(device.ports), GDBESP32_MDNS: `127.0.0.1:${device.ports.mdns}`,
                 GDBESP32_REAL_GDB: hasGdb ? '1' : '',
+                // USB: a fake OpenOCD (Python) instead of the real one, and where it logs
+                GDBESP32_FAKE_OPENOCD: path.join(ROOT, 'test', 'fake_openocd.py'),
+                FAKE_OPENOCD_LOG: path.join(temp, 'openocd.jsonl'),
             },
         });
     } finally {

@@ -14,6 +14,7 @@
 | 复位、复位并暂停 | 「操作」视图、命令面板 |
 | 故障分析：标出出错的源码行，给出原因 | 出错时右下角提示、「操作」视图 |
 | 管理密码 | 保存在系统密钥库，自动带上 |
+| USB：调试器当作 CMSIS-DAP 探针，用电脑上的 OpenOCD 调试、烧录、复位 | 状态栏选「USB」，或配置里写 `"transport": "usb"` |
 
 ## 安装
 
@@ -56,6 +57,8 @@
 | `liveWatch` | 目标运行时读变量（Live Watch），默认 `true`。调试器把第二个 GDB 连接当作只读监视连接 |
 | `openRtt` | 开始调试时打开 RTT 终端，默认按设置 `gdbEsp32.rtt.openOnDebug` |
 | `request` | `launch`（复位、烧录）或 `attach`（不复位、不烧录，调试正在运行的固件） |
+| `transport` | `network`（走网络）或 `usb`（走 USB，见下文）。不写时按状态栏里的选择 |
+| `openocdTarget` | 仅 USB：OpenOCD 目标配置，不写时用设置 `gdbEsp32.usb.target` |
 
 其他 Cortex-Debug 的字段（`preLaunchTask`、`rtos`、`overrideLaunchCommands` 等）原样传过去。
 
@@ -66,6 +69,45 @@
 ```json
 "gdbTarget": "${command:gdbEsp32.gdbTarget}"
 ```
+
+## 通过 USB
+
+ESP32-S2 / S3 / S31 的原生 USB 口接到电脑上时，调试器就是一个 CMSIS-DAP v2 探针，这时由电脑上的 OpenOCD 当 GDB server。适合没有 Wi-Fi、或者想要 USB 的速度和稳定性的时候。
+
+1. 装 OpenOCD 0.12 或更新的版本（Windows 推荐 xPack OpenOCD；macOS `brew install open-ocd`；Linux 用发行版的包，普通用户访问 USB 要加 udev 规则 `ATTRS{idVendor}=="303a", ATTRS{idProduct}=="4010", MODE="0666"`）。放进 PATH，或设置 `gdbEsp32.usb.openocdPath`（也认 Cortex-Debug 的 `cortex-debug.openocdPath`）。
+2. 点状态栏，选「USB（CMSIS-DAP，通过 OpenOCD）」。第一次会让你选芯片的 OpenOCD 目标配置（`target/stm32f1x.cfg` 等，按芯片系列选；网络那边识别到芯片时会推荐对应的），保存在工作区设置 `gdbEsp32.usb.target` 里，跟项目一起提交。
+3. 之后按 F5 调试、点「烧录」「复位」都走 USB，状态栏显示 `USB · stm32f1x`。在状态栏选回网络上的调试器就切换回网络。
+
+也可以只让某个调试配置走 USB：
+
+```json
+{
+    "type": "gdb-esp32",
+    "request": "launch",
+    "name": "GDB-ESP32 (USB)",
+    "transport": "usb",
+    "openocdTarget": "target/stm32f4x.cfg",
+    "executable": "${workspaceFolder}/build/firmware.elf",
+    "runToEntryPoint": "main"
+}
+```
+
+- **调试**：插件生成 Cortex-Debug 的 `servertype: "openocd"` 配置（CMSIS-DAP 走 USB bulk、SWD、GDB 断开后目标继续运行，和 skill 的 `usb-server` 一样），OpenOCD 由 Cortex-Debug 启动和关闭。固件里有 `_SEGGER_RTT` 时自动打开 Cortex-Debug 的 RTT 终端。
+- **烧录**：插件临时启动 OpenOCD，走它的 GDB server 烧录，检查（Flash 范围、保护范围、读保护）和 CRC 校验与网络方式相同，烧完复位运行，OpenOCD 随即退出。**不是增量烧录**（增量烧录在调试器固件里，只有网络方式有）。
+- **复位**：临时启动 OpenOCD 执行 `reset run` / `reset halt`。
+- USB 方式没有实时状态、故障分析和插件里的 RTT / 串口终端（RTT 在调试会话里看；目标串口在电脑上是一个 COM 口，用串口工具或「Serial Monitor」扩展打开）。
+- USB 和网络不能同时访问目标：OpenOCD 连着时，网络那边的状态栏显示「被 USB 占用」。
+- 出错时（找不到调试器、目标无应答、配置文件找不到）提示会说明原因，OpenOCD 的完整输出在「输出」面板的 GDB-ESP32 里。
+
+| 设置 | 说明 |
+|---|---|
+| `gdbEsp32.transport` | 固定走 `network` 或 `usb`；留空按状态栏里的选择（按工作区保存在本机） |
+| `gdbEsp32.usb.target` | OpenOCD 目标配置，OpenOCD 自带的或项目里的文件（`${workspaceFolder}/openocd.cfg`） |
+| `gdbEsp32.usb.speed` | SWD 时钟，默认 4000 kHz；目标应答不稳定时调低 |
+| `gdbEsp32.usb.cputapid` | 兼容芯片报 `UNEXPECTED idcode` 时，填 OpenOCD 输出里实际的 DPIDR |
+| `gdbEsp32.usb.vidpid` | 调试器的 VID:PID，默认 `303a:4010`（固件 menuconfig 改过时同步修改）；留空表示任意 CMSIS-DAP 探针 |
+| `gdbEsp32.usb.serial` | 插了多个调试器时用哪一个（USB 序列号） |
+| `gdbEsp32.usb.openocdPath` | `openocd` 的路径 |
 
 ## 界面
 
@@ -129,6 +171,8 @@ ELF 按这个顺序找：正在调试的会话、调试配置、上次烧录的�
 | `gdbEsp32.uart.baud`、`gdbEsp32.uart.format` | 仓库 | 目标串口的波特率和格式（`8N1`）。设了才下发给调试器，切换项目时不用去后台改 |
 | `gdbEsp32.rtt.openOnDebug`、`gdbEsp32.terminal.timestamps`、`gdbEsp32.*.lineEnding` | 用户（仓库可覆盖） | 个人习惯 |
 | `gdbEsp32.ports.*`、`gdbEsp32.scanTimeout`、`gdbEsp32.useMdns`、`gdbEsp32.addr2linePath` | 用户 | 跟这台电脑、这个网络有关 |
+| `gdbEsp32.usb.target`、`gdbEsp32.usb.speed`、`gdbEsp32.usb.cputapid` | 仓库 | 由芯片决定 |
+| `gdbEsp32.usb.serial`、`gdbEsp32.usb.vidpid`、`gdbEsp32.usb.openocdPath` | 用户 | 跟这台电脑、插着的调试器有关 |
 
 调试器地址按这个顺序取：调试配置里的 `device`（或 Cortex-Debug 配置里写死的 `gdbTarget`）→ 设置 `gdbEsp32.device` → 这个工作区选过的 → 这台电脑上次用的 → 扫描（只有一台就直接用，有几台让你选）。
 
@@ -158,7 +202,9 @@ npm run package        # 生成 dist/gdb-esp32.vsix
 | `src/debug.ts` | `gdb-esp32` 调试配置 → Cortex-Debug 配置 |
 | `src/flashing.ts`、`src/firmware.ts` | 烧录、复位、选固件文件 |
 | `src/fault.ts` | 故障分析、源码定位 |
+| `src/usb.ts`、`src/core/openocd.ts` | USB：OpenOCD 的参数、启动、目标配置选择 |
 | `src/terminals.ts` | RTT 和串口终端 |
 | `src/views.ts`、`src/statusBar.ts`、`src/picker.ts`、`src/present.ts` | 界面 |
 | `l10n/`、`package.nls*.json` | 中文界面（其他语言显示英文） |
 | `test/fake_device.py` | 模拟调试器：管理后台 API、WebSocket、RTT、串口；GDB 和 mDNS 复用 `tools/keil/tests` 的模拟 |
+| `test/fake_openocd.py` | 模拟 OpenOCD：USB 烧录、复位的测试用它；装了真的 OpenOCD 时，单元测试还会用真的检查命令能否解析 |

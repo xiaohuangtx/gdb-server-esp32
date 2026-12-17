@@ -3,9 +3,28 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { DEFAULT_GDB_PORT, DeviceManager, Discovered } from './device';
 import { describeListed, detailRows, summarize } from './present';
-import { t } from './util';
+import { config, t } from './util';
 
-type DeviceNode = { kind: 'device'; item: Discovered; current: boolean } | { kind: 'detail'; label: string; value: string };
+type DeviceNode = { kind: 'device'; item: Discovered; current: boolean } | { kind: 'detail'; label: string; value: string } | { kind: 'usb' };
+
+/** What USB debugging uses (from the settings): [label, value] */
+function usbRows(): Array<[string, string]> {
+    const cfg = config();
+    const rows: Array<[string, string]> = [
+        [t('Target config'), cfg.get<string>('usb.target', '') || t('not chosen yet')],
+        ['SWD', `${cfg.get<number>('usb.speed', 4000)} kHz`],
+        ['VID:PID', cfg.get<string>('usb.vidpid', '') || t('any CMSIS-DAP')],
+    ];
+    const serial = cfg.get<string>('usb.serial', '');
+    if (serial) {
+        rows.push([t('Serial number'), serial]);
+    }
+    const tapid = cfg.get<string>('usb.cputapid', '');
+    if (tapid) {
+        rows.push(['CPUTAPID', tapid]);
+    }
+    return rows;
+}
 
 export class DevicesView implements vscode.TreeDataProvider<DeviceNode>, vscode.Disposable {
     private readonly emitter = new vscode.EventEmitter<DeviceNode | undefined>();
@@ -23,21 +42,35 @@ export class DevicesView implements vscode.TreeDataProvider<DeviceNode>, vscode.
 
     getChildren(node?: DeviceNode): DeviceNode[] {
         if (!node) {
-            const current = this.manager.current;
+            const usb = this.manager.transport === 'usb';
+            const current = usb ? undefined : this.manager.current;
             const list = [...this.manager.discovered.values()];
             if (current && !this.manager.discovered.has(current.key)) {
                 list.push({ key: current.key, host: current.host, port: current.gdbPort, manual: false, address: current.address, status: current.status });
             }
             list.sort((a, b) => (a.key === current?.key ? -1 : b.key === current?.key ? 1 : a.host.localeCompare(b.host)));
-            return list.map(item => ({ kind: 'device', item, current: item.key === current?.key }));
+            const nodes: DeviceNode[] = list.map(item => ({ kind: 'device', item, current: item.key === current?.key }));
+            return usb ? [{ kind: 'usb' }, ...nodes] : nodes;
         }
-        if (node.kind === 'device' && node.current && this.manager.current) {
+        if (node.kind === 'usb') {
+            return usbRows().map(([label, value]) => ({ kind: 'detail', label, value }));
+        }
+        if (node.kind === 'device' && node.current && this.manager.current && this.manager.transport === 'network') {
             return detailRows(this.manager.current).map(([label, value]) => ({ kind: 'detail', label, value }));
         }
         return [];
     }
 
     getTreeItem(node: DeviceNode): vscode.TreeItem {
+        if (node.kind === 'usb') {
+            const item = new vscode.TreeItem('USB', vscode.TreeItemCollapsibleState.Expanded);
+            item.id = 'usb';
+            item.description = t('CMSIS-DAP, through OpenOCD');
+            item.iconPath = new vscode.ThemeIcon('plug', new vscode.ThemeColor('charts.green'));
+            item.contextValue = 'usb.current';
+            item.tooltip = t('The debugger plugged into this computer by its native USB port (ESP32-S2 / S3 / S31); needs OpenOCD 0.12+');
+            return item;
+        }
         if (node.kind === 'detail') {
             const item = new vscode.TreeItem(node.label);
             item.description = node.value;
@@ -83,6 +116,8 @@ export class DevicesView implements vscode.TreeDataProvider<DeviceNode>, vscode.
     }
 }
 
+const USB_ACTIONS = ['gdbEsp32.flash', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectUsbTarget'];
+
 interface Action {
     command: string;
     label: string;
@@ -127,6 +162,10 @@ export class ActionsView implements vscode.TreeDataProvider<Action>, vscode.Disp
                 },
             },
             { command: 'gdbEsp32.openAdmin', label: t('Open admin page'), icon: 'globe' },
+            {
+                command: 'gdbEsp32.selectUsbTarget', label: t('OpenOCD target config…'), icon: 'settings-gear',
+                description: () => config().get<string>('usb.target', '') || undefined,
+            },
         ];
     }
 
@@ -141,7 +180,14 @@ export class ActionsView implements vscode.TreeDataProvider<Action>, vscode.Disp
 
     getChildren(node?: Action): Action[] {
         // Empty without a debugger: the view shows its welcome text
-        return node || !this.manager.current ? [] : this.actions;
+        if (node) {
+            return [];
+        }
+        if (this.manager.transport === 'usb') {
+            // OpenOCD runs for the moment it takes: flashing and resetting; RTT is in debug sessions
+            return this.actions.filter(a => USB_ACTIONS.includes(a.command));
+        }
+        return this.manager.current ? this.actions.filter(a => a.command !== 'gdbEsp32.selectUsbTarget') : [];
     }
 
     getTreeItem(action: Action): vscode.TreeItem {

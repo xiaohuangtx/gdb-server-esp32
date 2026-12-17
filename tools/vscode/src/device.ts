@@ -99,6 +99,9 @@ const SECRET_PREFIX = 'gdbEsp32.password:';
 const WORKSPACE_DEVICE = 'gdbEsp32.device';
 const LAST_DEVICE = 'gdbEsp32.lastDevice';
 const MANUAL_DEVICES = 'gdbEsp32.manualDevices';
+const TRANSPORT = 'gdbEsp32.transport';
+
+export type Transport = 'network' | 'usb';
 const BACKGROUND_RELEASE_MS = 5 * 60 * 1000;
 const PING_MS = 20000;
 const LIVENESS_MS = 30000;
@@ -161,6 +164,9 @@ export class DeviceManager implements vscode.Disposable {
                         this.use(pin, { remember: false });
                     }
                 }
+                if (e.affectsConfiguration('gdbEsp32.transport') || e.affectsConfiguration('gdbEsp32.usb')) {
+                    this.changed();
+                }
                 if (e.affectsConfiguration('gdbEsp32.rtt.searchRange') || e.affectsConfiguration('gdbEsp32.uart')) {
                     this.configApplied.clear();
                     if (this.currentDevice?.status) {
@@ -185,6 +191,24 @@ export class DeviceManager implements vscode.Disposable {
 
     get current(): Device | undefined {
         return this.currentDevice;
+    }
+
+    /**
+     * Over the network (the GDB server of the ESP32) or USB (the ESP32 as a
+     * CMSIS-DAP probe, OpenOCD here): gdbEsp32.transport, else what was picked
+     * in this workspace
+     */
+    get transport(): Transport {
+        const setting = config().get<string>('transport', '');
+        if (setting === 'usb' || setting === 'network') {
+            return setting;
+        }
+        return this.context.workspaceState.get<Transport>(TRANSPORT) ?? 'network';
+    }
+
+    async setTransport(transport: Transport): Promise<void> {
+        await this.context.workspaceState.update(TRANSPORT, transport);
+        this.changed();
     }
 
     private changed(): void {
@@ -235,6 +259,7 @@ export class DeviceManager implements vscode.Disposable {
             }
         }
         if (options.remember !== false) {
+            await this.context.workspaceState.update(TRANSPORT, 'network');
             const stored: DeviceRef = { host: ref.host, port: port === DEFAULT_GDB_PORT ? undefined : port };
             await this.context.workspaceState.update(WORKSPACE_DEVICE, stored);
             await this.context.globalState.update(LAST_DEVICE, stored);

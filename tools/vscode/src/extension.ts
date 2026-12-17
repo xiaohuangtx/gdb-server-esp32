@@ -7,6 +7,7 @@ import { FlashSupport } from './flashing';
 import { askAddress, pickDevice } from './picker';
 import { StatusBar } from './statusBar';
 import { Terminals } from './terminals';
+import { UsbSupport } from './usb';
 import { config, t } from './util';
 import { ActionsView, DevicesView } from './views';
 
@@ -25,13 +26,14 @@ export function activate(context: vscode.ExtensionContext): Api {
     const firmware = new Firmware(context);
     const terminals = new Terminals(manager);
     const output = vscode.window.createOutputChannel('GDB-ESP32');
-    const debug = new DebugSupport(manager, firmware, terminals);
+    const usb = new UsbSupport(manager, output);
+    const debug = new DebugSupport(manager, firmware, terminals, usb);
     const devicesView = new DevicesView(manager);
     const actionsView = new ActionsView(manager, () => firmware.last());
     const statusBar = new StatusBar(manager);
 
     const ensureDevice = () => manager.ensureDevice(() => pickDevice(manager, { auto: true }));
-    const flashing = new FlashSupport(manager, firmware, debug, output, ensureDevice, () => actionsView.refresh());
+    const flashing = new FlashSupport(manager, firmware, debug, usb, output, ensureDevice, () => actionsView.refresh());
     const fault = new FaultSupport(manager, firmware, halt => flashing.reset(halt));
     flashing.fault = fault;
 
@@ -64,7 +66,16 @@ export function activate(context: vscode.ExtensionContext): Api {
     const register = (id: string, run: (...args: any[]) => unknown) =>
         context.subscriptions.push(vscode.commands.registerCommand(id, run));
 
-    register('gdbEsp32.selectDevice', () => pickDevice(manager));
+    // USB: OpenOCD drives the debugger as a probe; the chip's target config is asked for once
+    const useUsb = async () => {
+        await manager.setTransport('usb');
+        if (!usb.target()) {
+            await usb.pickTarget();
+        }
+    };
+    register('gdbEsp32.selectDevice', () => pickDevice(manager, { onUsb: useUsb }));
+    register('gdbEsp32.useUsb', useUsb);
+    register('gdbEsp32.selectUsbTarget', () => usb.pickTarget());
     register('gdbEsp32.scan', async () => {
         const found = await manager.scan();
         if (!found.some(d => !d.manual)) {

@@ -222,6 +222,39 @@ export function elfLoadSegments(d: Buffer, name = 'elf'): Segment[] {
 
 export const ELF_EXTENSIONS = ['.elf', '.axf', '.out'];
 
+/** Whether a 32-bit little-endian ELF defines this symbol (e.g. _SEGGER_RTT: RTT linked in) */
+export function elfHasSymbol(d: Buffer, name: string): boolean {
+    if (!isElf(d) || d.length < 52 || d[4] !== 1 || d[5] !== 1) {
+        return false;
+    }
+    try {
+        const shoff = d.readUInt32LE(32);
+        const shentsize = d.readUInt16LE(46);
+        const shnum = d.readUInt16LE(48);
+        const wanted = Buffer.from(name + '\0', 'latin1');
+        for (let i = 0; i < shnum; i++) {
+            const o = shoff + i * shentsize;
+            if (d.readUInt32LE(o + 4) !== 2) {
+                continue;  // Not SHT_SYMTAB
+            }
+            const offset = d.readUInt32LE(o + 16);
+            const size = d.readUInt32LE(o + 20);
+            const link = d.readUInt32LE(o + 24);
+            const strtab = d.readUInt32LE(shoff + link * shentsize + 16);
+            for (let s = offset + 16; s + 16 <= offset + size; s += 16) {
+                const nameOffset = d.readUInt32LE(s);
+                const shndx = d.readUInt16LE(s + 14);
+                if (nameOffset && shndx !== 0 && d.compare(wanted, 0, wanted.length, strtab + nameOffset, strtab + nameOffset + wanted.length) === 0) {
+                    return true;
+                }
+            }
+        }
+    } catch {
+        // Damaged: as if not there
+    }
+    return false;
+}
+
 export function needsAddress(file: string): boolean {
     return path.extname(file).toLowerCase() === '.bin';
 }

@@ -1,19 +1,25 @@
 /**
  * Debugging goes through Cortex-Debug: a "gdb-esp32" configuration becomes a
- * cortex-debug one (servertype external) aimed at the debugger's address.
- * Plain cortex-debug configurations aimed at a ".local" name get the address
- * resolved here (Windows may resolve it slowly or not at all).
+ * cortex-debug one, aimed at the debugger's GDB server over the network
+ * (servertype external), or at OpenOCD with the debugger as its USB probe
+ * (servertype openocd). Plain cortex-debug configurations aimed at a ".local"
+ * name get the address resolved here (Windows may resolve it slowly or not at all).
  */
+import * as fs from 'fs';
 import * as vscode from 'vscode';
+import { elfHasSymbol } from './core/image';
 import { isLocalName } from './core/mdns';
+import { DETACH_RESUMES, adapterCommands, targetFile } from './core/openocd';
 import { DEFAULT_GDB_PORT, Device, DeviceManager, deviceKey, parseDeviceRef } from './device';
-import { Firmware } from './firmware';
+import { Firmware, substitute } from './firmware';
 import { pickDevice } from './picker';
 import { Terminals } from './terminals';
+import { UsbSupport } from './usb';
 import { config, t } from './util';
 
-/** Our mark on a session's configuration: which debugger it uses */
+/** Our mark on a session's configuration: which debugger it uses, how */
 export interface SessionMark {
+    transport: 'network' | 'usb';
     host: string;
     port: number;
     address: string;
@@ -25,7 +31,8 @@ export class DebugSupport implements vscode.Disposable {
     private readonly sessions = new Map<string, vscode.DebugSession>();
     private readonly disposables: vscode.Disposable[] = [];
 
-    constructor(private readonly manager: DeviceManager, private readonly firmware: Firmware, private readonly terminals: Terminals) {
+    constructor(private readonly manager: DeviceManager, private readonly firmware: Firmware, private readonly terminals: Terminals,
+        private readonly usb: UsbSupport) {
         this.disposables.push(
             vscode.debug.registerDebugConfigurationProvider('gdb-esp32', {
                 provideDebugConfigurations: () => [{
@@ -59,6 +66,9 @@ export class DebugSupport implements vscode.Disposable {
     sessionFor(device: Device): vscode.DebugSession | undefined {
         for (const session of this.sessions.values()) {
             const mark = session.configuration.gdbEsp32 as SessionMark;
+            if (mark.transport === 'usb') {
+                continue;
+            }
             if (deviceKey(mark.host) === device.key || (device.address && mark.address === device.address)) {
                 return session;
             }
@@ -72,6 +82,9 @@ export class DebugSupport implements vscode.Disposable {
             return;
         }
         this.sessions.set(session.id, session);
+        if (mark.transport === 'usb') {
+            return;  // RTT is Cortex-Debug's own over OpenOCD
+        }
         const open = session.configuration.gdbEsp32OpenRtt ?? config(session.workspaceFolder).get<boolean>('rtt.openOnDebug', true);
         if (open) {
             const current = this.manager.current;
@@ -91,6 +104,10 @@ export class DebugSupport implements vscode.Disposable {
                 return undefined;
             }
             cfg = { type: 'gdb-esp32', request: 'launch', name: 'GDB-ESP32', executable: elf };
+        }
+        const transport = cfg.transport === 'usb' || cfg.transport === 'network' ? cfg.transport : this.manager.transport;
+        if (transport === 'usb') {
+            return this.resolveUsb(folder, cfg);
         }
         let device: Device | undefined;
         if (typeof cfg.device === 'string' && cfg.device.trim()) {
@@ -127,11 +144,76 @@ export class DebugSupport implements vscode.Disposable {
         } else if (cfg.liveWatch === false) {
             delete out.liveWatch;
         }
-        out.gdbEsp32 = { host: device.host, port: device.gdbPort, address: device.address } as SessionMark;
+        out.gdbEsp32 = { transport: 'network', host: device.host, port: device.gdbPort, address: device.address } as SessionMark;
         if (typeof cfg.openRtt === 'boolean') {
             out.gdbEsp32OpenRtt = cfg.openRtt;
         }
         return out;
+    }
+
+    /**
+     * Over USB: Cortex-Debug starts OpenOCD with the debugger as its CMSIS-DAP
+     * probe (the options of gdbs.py usb-server) and shows RTT in its own
+     * terminal when the firmware has it
+     */
+    private async resolveUsb(folder: vscode.WorkspaceFolder | undefined, cfg: vscode.DebugConfiguration): Promise<vscode.DebugConfiguration | undefined> {
+        const command = await this.usb.ensureOpenOcd();
+        if (!command) {
+            return undefined;
+        }
+        const options = await this.usb.ensureOptions({ target: typeof cfg.openocdTarget === 'string' ? cfg.openocdTarget : undefined });
+        if (!options) {
+            return undefined;
+        }
+        if (this.usbSession()) {
+            void vscode.window.showErrorMessage(t('A debug session already uses the USB debugger: stop it first.'));
+            return undefined;
+        }
+        const load = cfg.request !== 'attach' && cfg.load !== false;
+        const out: vscode.DebugConfiguration = { ...cfg, type: 'cortex-debug', servertype: 'openocd' };
+        for (const key of [...OWN_KEYS, 'transport', 'openocdTarget']) {
+            delete out[key];
+        }
+        out.cwd ??= folder?.uri.fsPath;
+        if (!command.prefixArgs && !out.serverpath) {
+            out.serverpath = command.path;
+        }
+        out.configFiles ??= [targetFile(options.target)];
+        out.openOCDPreConfigLaunchCommands = [...adapterCommands(options), ...(cfg.openOCDPreConfigLaunchCommands ?? [])];
+        out.openOCDLaunchCommands = [DETACH_RESUMES, ...(cfg.openOCDLaunchCommands ?? [])];
+        if (cfg.request !== 'attach') {
+            out.overrideLaunchCommands ??= load ? ['monitor reset halt', 'load'] : ['monitor reset halt'];
+        }
+        out.overrideRestartCommands ??= ['monitor reset halt'];
+        out.overrideResetCommands ??= ['monitor reset halt'];
+        if (cfg.liveWatch === undefined || cfg.liveWatch === true) {
+            out.liveWatch = { enabled: true, samplesPerSecond: 4 };
+        } else if (cfg.liveWatch === false) {
+            delete out.liveWatch;
+        }
+        // RTT through OpenOCD when the firmware has the control block (Cortex-Debug finds its address)
+        const open = typeof cfg.openRtt === 'boolean' ? cfg.openRtt : config(folder).get<boolean>('rtt.openOnDebug', true);
+        if (out.rttConfig === undefined && open && typeof cfg.executable === 'string') {
+            try {
+                if (elfHasSymbol(fs.readFileSync(substitute(cfg.executable, folder)), '_SEGGER_RTT')) {
+                    out.rttConfig = { enabled: true, address: 'auto', decoders: [{ label: 'RTT', port: 0, type: 'console' }] };
+                }
+            } catch {
+                // Not built yet: GDB says so
+            }
+        }
+        out.gdbEsp32 = { transport: 'usb', host: 'usb', port: 0, address: '' } as SessionMark;
+        return out;
+    }
+
+    /** Our running debug session over USB, if any (OpenOCD holds the probe then) */
+    usbSession(): vscode.DebugSession | undefined {
+        for (const session of this.sessions.values()) {
+            if ((session.configuration.gdbEsp32 as SessionMark).transport === 'usb') {
+                return session;
+            }
+        }
+        return undefined;
     }
 
     /**
