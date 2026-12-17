@@ -105,9 +105,13 @@ export function detailRows(device: Device): Array<[string, string, string?]> {
     return rows;
 }
 
-export function tooltip(device: Device): vscode.MarkdownString {
+/** headline: the first line, in bold (the status bar shows only an icon, this says what it means) */
+export function tooltip(device: Device, headline?: string): vscode.MarkdownString {
     const md = new vscode.MarkdownString(undefined, true);
-    md.appendMarkdown(`**${device.host}**`);
+    if (headline) {
+        md.appendMarkdown(`**${headline}**\n\n`);
+    }
+    md.appendMarkdown(headline ? device.host : `**${device.host}**`);
     if (device.address && device.address !== device.host) {
         md.appendMarkdown(` (${device.address})`);
     }

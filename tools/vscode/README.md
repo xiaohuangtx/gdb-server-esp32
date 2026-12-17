@@ -76,7 +76,7 @@ ESP32-S2 / S3 / S31 的原生 USB 口接到电脑上时，调试器就是一个 
 
 1. 装 OpenOCD 0.12 或更新的版本（Windows 推荐 xPack OpenOCD；macOS `brew install open-ocd`；Linux 用发行版的包，普通用户访问 USB 要加 udev 规则 `ATTRS{idVendor}=="303a", ATTRS{idProduct}=="4010", MODE="0666"`）。放进 PATH，或设置 `gdbEsp32.usb.openocdPath`（也认 Cortex-Debug 的 `cortex-debug.openocdPath`）。
 2. 点状态栏，选「USB（CMSIS-DAP，通过 OpenOCD）」。第一次会让你选芯片的 OpenOCD 目标配置（`target/stm32f1x.cfg` 等，按芯片系列选；网络那边识别到芯片时会推荐对应的），保存在工作区设置 `gdbEsp32.usb.target` 里，跟项目一起提交。
-3. 之后按 F5 调试、点「烧录」「复位」都走 USB，状态栏显示 `USB · stm32f1x`。在状态栏选回网络上的调试器就切换回网络。
+3. 之后按 F5 调试、点「烧录」「复位」都走 USB，状态栏显示插头图标（悬停可见 `USB · stm32f1x`）。在状态栏选回网络上的调试器就切换回网络。
 
 也可以只让某个调试配置走 USB：
 
@@ -113,11 +113,19 @@ ESP32-S2 / S3 / S31 的原生 USB 口接到电脑上时，调试器就是一个 
 
 ### 状态栏
 
-```text
-gdb-a1b2c3 · STM32F0 · 运行中
-```
+只占一个图标，鼠标移上去显示调试器、芯片、运行状态等详情，点击切换调试器：
 
-点击切换调试器。目标进了 HardFault 时变红，点击直接做故障分析；调试口被 Keil、OpenOCD 等通过 CMSIS-DAP 占用时变黄；设了管理密码而插件还不知道时显示「需要密码」，点击输入。选过调试器、或者工作区里有 `gdb-esp32` / `cortex-debug` 调试配置时才显示，别的项目里只有活动栏图标。
+| 图标 | 含义 |
+|---|---|
+| 信号塔 | 网络上的调试器，目标正常（运行中、空闲） |
+| 暂停 | 目标已暂停 |
+| 红底叉号 | 目标进了 HardFault 等故障，点击直接做故障分析 |
+| 黄底锁 | 调试口被 Keil、OpenOCD 等通过 CMSIS-DAP 占用 |
+| 黄底钥匙 | 设了管理密码而插件还不知道，点击输入 |
+| 断开 | 连不上调试器 |
+| 插头 | 走 USB（OpenOCD） |
+
+选过调试器、或者工作区里有 `gdb-esp32` / `cortex-debug` 调试配置时才显示，别的项目里只有活动栏图标。
 
 ### 活动栏「GDB-ESP32」
 

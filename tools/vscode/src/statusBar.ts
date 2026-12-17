@@ -32,57 +32,62 @@ export class StatusBar implements vscode.Disposable {
         this.item.dispose();
     }
 
+    /**
+     * Only an icon (the status bar is crowded); what it stands for is in the
+     * tooltip, the state also in its color: red fault, yellow taken / password
+     */
+    private show(icon: string, headline: string, tooltipText?: vscode.MarkdownString | string): void {
+        this.item.text = `$(${icon})`;
+        this.item.tooltip = tooltipText ?? headline;
+        this.item.accessibilityInformation = { label: `GDB-ESP32: ${headline}` };
+        this.item.show();
+    }
+
     private render(): void {
         const device = this.manager.current;
         this.item.backgroundColor = undefined;
         this.item.color = undefined;
+        this.item.command = 'gdbEsp32.selectDevice';
         if (this.manager.transport === 'usb') {
             // No live status over USB: what OpenOCD will be told
             const target = config().get<string>('usb.target', '');
             const chip = target ? path.basename(target).replace(/\.cfg$/i, '') : t('no target config');
-            this.item.text = `$(plug) USB · ${chip}`;
+            const headline = `USB · ${chip}`;
             const md = new vscode.MarkdownString(undefined, true);
-            md.appendMarkdown(`**${t('USB (CMSIS-DAP, through OpenOCD)')}**\n\n`);
+            md.appendMarkdown(`**${headline}**\n\n${t('USB (CMSIS-DAP, through OpenOCD)')}\n\n`);
             md.appendMarkdown(`| | |\n|---|---|\n| ${t('Target config')} | ${target || '—'} |\n| SWD | ${config().get<number>('usb.speed', 4000)} kHz |\n\n`);
             md.appendMarkdown(t('Click to choose another debugger'));
-            this.item.tooltip = md;
-            this.item.command = 'gdbEsp32.selectDevice';
-            this.item.show();
+            this.show('plug', headline, md);
             return;
         }
         if (!device) {
-            this.item.text = '$(radio-tower) GDB-ESP32';
-            this.item.tooltip = t('Select the debugger');
-            this.item.command = 'gdbEsp32.selectDevice';
-            if (launchConfigurations().length) {
-                this.item.show();
-            } else {
+            this.show('radio-tower', t('Select the debugger'));
+            if (!launchConfigurations().length) {
                 this.item.hide();
             }
             return;
         }
-        this.item.show();
-        this.item.tooltip = tooltip(device);
-        this.item.command = 'gdbEsp32.selectDevice';
         const name = device.shortName;
         if (device.problem === 'auth') {
-            this.item.text = `$(key) ${name} · ${t('password needed')}`;
+            const headline = `${name} · ${t('password needed')}`;
+            this.show('key', headline, tooltip(device, headline));
             this.item.command = 'gdbEsp32.setPassword';
             this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
             return;
         }
         if (device.problem === 'unreachable') {
-            this.item.text = `$(debug-disconnect) ${name}`;
+            this.show('debug-disconnect', `${name} · ${t('not reachable')}`, tooltip(device, `${name} · ${t('not reachable')}`));
             this.item.color = new vscode.ThemeColor('statusBarItem.offlineForeground');
             return;
         }
         if (!device.status) {
             // Used last on this computer, not connected in this workspace yet
-            this.item.text = `$(radio-tower) ${name}`;
+            this.show('radio-tower', name, tooltip(device, name));
             return;
         }
         const s = summarize(device.status);
-        this.item.text = `$(${s.icon}) ${[name, s.chip, s.state].filter(Boolean).join(' · ')}`;
+        const headline = [name, s.chip, s.state].filter(Boolean).join(' · ');
+        this.show(s.icon, headline, tooltip(device, headline));
         if (s.severity === 'error') {
             this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
             this.item.command = 'gdbEsp32.analyzeFault';

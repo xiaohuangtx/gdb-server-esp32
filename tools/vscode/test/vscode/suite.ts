@@ -49,6 +49,8 @@ async function waitFor<T>(what: string, check: () => Promise<T | undefined> | T 
     }
 }
 
+const barLabel = (item: vscode.StatusBarItem) => item.accessibilityInformation?.label ?? '';
+
 const tests: Array<[string, (api: Api) => Promise<void>]> = [];
 const it = (name: string, run: (api: Api) => Promise<void>) => tests.push([name, run]);
 
@@ -71,8 +73,11 @@ it('applies the project\'s serial settings to the debugger', async () => {
 
 it('status bar and views show the debugger and its target', async api => {
     const item = api.statusBar.item;
-    await waitFor('the status bar text', () => item.text.includes('STM32F4') || undefined);
-    assert.match(item.text, /^\$\(radio-tower\) 127\.0\.0\.1 · STM32F4 · (running|运行中)$/);
+    // Only an icon; what it means is in the tooltip and the accessibility label
+    await waitFor('the status bar', () => barLabel(item).includes('STM32F4') || undefined);
+    assert.strictEqual(item.text, '$(radio-tower)');
+    assert.match(barLabel(item), /^GDB-ESP32: 127\.0\.0\.1 · STM32F4 · (running|运行中)$/);
+    assert.match((item.tooltip as vscode.MarkdownString).value, /^\*\*127\.0\.0\.1 · STM32F4/);
     assert.strictEqual(item.backgroundColor, undefined);
 
     const roots = api.devicesView.getChildren();
@@ -93,7 +98,8 @@ it('status bar and views show the debugger and its target', async api => {
     // Held by CMSIS-DAP: yellow
     await fake('POST', '/test/set', { target: { external: true, external_host: 'Keil' } });
     await waitFor('the warning', () => item.backgroundColor !== undefined || undefined);
-    assert.match(item.text, /^\$\(lock\) .*Keil/);
+    assert.strictEqual(item.text, '$(lock)');
+    assert.match(barLabel(item), /Keil/);
     await fake('POST', '/test/set', { target: { external: false } });
     await waitFor('back to normal', () => item.backgroundColor === undefined || undefined);
 });
@@ -266,7 +272,8 @@ it('a fault: notified, analyzed, the line marked in the source', async api => {
     } finally {
         listener.dispose();
     }
-    await waitFor('a red status bar', () => /HardFault/.test(api.statusBar.item.text) || undefined);
+    await waitFor('a red status bar', () => /HardFault/.test(barLabel(api.statusBar.item)) || undefined);
+    assert.strictEqual(api.statusBar.item.text, '$(error)');
     assert.ok(api.statusBar.item.backgroundColor, 'error background');
     assert.strictEqual((api.statusBar.item.command as string), 'gdbEsp32.analyzeFault');
     await vscode.commands.executeCommand('gdbEsp32.analyzeFault');
@@ -303,7 +310,8 @@ function openocdLog(): any[] {
 
 it('USB: chosen, the status bar and views say so', async api => {
     await api.manager.setTransport('usb');
-    assert.strictEqual(api.statusBar.item.text, '$(plug) USB · stm32f4x');
+    assert.strictEqual(api.statusBar.item.text, '$(plug)');
+    assert.strictEqual(barLabel(api.statusBar.item), 'GDB-ESP32: USB · stm32f4x');
     const roots = api.devicesView.getChildren();
     assert.strictEqual(roots[0].kind, 'usb');
     const rows = api.devicesView.getChildren(roots[0]).map(n => api.devicesView.getTreeItem(n));
@@ -363,7 +371,7 @@ it('USB: resets through OpenOCD', async () => {
 it('USB: picking a network debugger switches back', async api => {
     await api.manager.use({ host: '127.0.0.1', port: ports.gdb });
     assert.strictEqual(api.manager.transport, 'network');
-    await waitFor('the network status bar', () => /STM32F4/.test(api.statusBar.item.text) || undefined);
+    await waitFor('the network status bar', () => /STM32F4/.test(barLabel(api.statusBar.item)) || undefined);
 });
 
 export async function run(): Promise<void> {
