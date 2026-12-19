@@ -625,6 +625,21 @@ it('J-Link: picking a network debugger switches back', async api => {
     await waitFor('the network status bar', () => /STM32F4/.test(barLabel(api.statusBar.item)) || undefined);
 });
 
+it('transport: picking one wins over gdbEsp32.transport set to another', async api => {
+    const cfg = () => vscode.workspace.getConfiguration('gdbEsp32', vscode.workspace.workspaceFolders![0]);
+    await cfg().update('transport', 'network', vscode.ConfigurationTarget.Workspace);
+    try {
+        await api.manager.setTransport('jlink');
+        assert.strictEqual(api.manager.transport, 'jlink');
+        assert.strictEqual(cfg().inspect<string>('transport')!.workspaceValue, 'jlink');
+        await api.manager.use({ host: '127.0.0.1', port: ports.gdb });
+        assert.strictEqual(api.manager.transport, 'network');
+        assert.strictEqual(cfg().inspect<string>('transport')!.workspaceValue, 'network');
+    } finally {
+        await cfg().update('transport', undefined, vscode.ConfigurationTarget.Workspace);
+    }
+});
+
 export async function run(): Promise<void> {
     const extension = vscode.extensions.getExtension<Api>('xiaohuangtx.gdb-esp32');
     assert.ok(extension, 'extension installed');

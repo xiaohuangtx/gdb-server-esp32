@@ -214,8 +214,27 @@ export class DeviceManager implements vscode.Disposable {
     }
 
     async setTransport(transport: Transport): Promise<void> {
-        await this.context.workspaceState.update(TRANSPORT, transport);
+        await this.rememberTransport(transport);
         this.changed();
+    }
+
+    /**
+     * The user's choice, for this workspace. gdbEsp32.transport set to another
+     * one would hide it (the setting wins): it is changed where it is set.
+     */
+    private async rememberTransport(transport: Transport): Promise<void> {
+        await this.context.workspaceState.update(TRANSPORT, transport);
+        const info = config().inspect<string>('transport');
+        const scopes: [string | undefined, vscode.ConfigurationTarget][] = [
+            [info?.workspaceFolderValue, vscode.ConfigurationTarget.WorkspaceFolder],
+            [info?.workspaceValue, vscode.ConfigurationTarget.Workspace],
+            [info?.globalValue, vscode.ConfigurationTarget.Global],
+        ];
+        for (const [value, target] of scopes) {
+            if (value && value !== transport) {
+                await config().update('transport', transport, target);
+            }
+        }
     }
 
     /** Views and status bar render again (the language changed) */
@@ -269,7 +288,7 @@ export class DeviceManager implements vscode.Disposable {
         if (options.remember !== false) {
             // Picked by the user: ask for its password again if it needs one
             this.passwordAsked.delete(this.currentDevice!.key);
-            await this.context.workspaceState.update(TRANSPORT, 'network');
+            await this.rememberTransport('network');
             const stored: DeviceRef = { host: ref.host, port: port === DEFAULT_GDB_PORT ? undefined : port };
             await this.context.workspaceState.update(WORKSPACE_DEVICE, stored);
             await this.context.globalState.update(LAST_DEVICE, stored);
