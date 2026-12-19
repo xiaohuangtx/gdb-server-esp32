@@ -84,5 +84,16 @@
   "config.language.en": "English",
   "config.language.auto": "As VS Code's display language",
   "cmd.openSettings": "Open Settings",
-  "cmd.selectSvdFile": "Select SVD File…"
+  "cmd.selectSvdFile": "Select SVD File…",
+  "cmd.useJlink": "Connect with a J-Link",
+  "cmd.selectJlinkDevice": "Select J-Link Device…",
+  "debug.transport.jlink": "A SEGGER J-Link probe, through SEGGER's J-Link GDB Server",
+  "debug.jlinkDevice": "J-Link only: the device name J-Link knows the chip by, e.g. `STM32F407VG`. Default: the gdbEsp32.jlink.device setting.",
+  "snippet.jlink.label": "GDB-ESP32: Launch with a J-Link",
+  "snippet.jlink.description": "Flash and debug with a SEGGER J-Link probe (J-Link GDB Server)",
+  "config.transport.jlink": "With a SEGGER J-Link (SEGGER's tools on this computer)",
+  "config.jlinkDevice": "J-Link: the device name of the chip as J-Link knows it (`STM32F407VG`; J-Link Commander's `device ?` lists them). Belongs to the project: commit it.",
+  "config.jlinkSpeed": "J-Link: SWD clock in kHz. Lower it when the target does not answer reliably.",
+  "config.jlinkSerial": "J-Link: serial number (S/N) of the J-Link to use when several are plugged in.",
+  "config.jlinkPath": "J-Link: folder of the J-Link Software Pack (with `JLinkGDBServerCL` and `JLink` Commander). Empty: the folder of Cortex-Debug's `cortex-debug.JLinkGDBServerPath`, then the PATH, then where SEGGER installs it."
 }

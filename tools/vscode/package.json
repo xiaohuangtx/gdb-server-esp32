@@ -21,7 +21,8 @@
     "gdb",
     "cortex-m",
     "rtt",
-    "swd"
+    "swd",
+    "jlink"
   ],
   "extensionKind": [
     "ui"
@@ -225,6 +226,18 @@
         "title": "%cmd.selectUsbTarget%",
         "category": "GDB-ESP32",
         "icon": "$(settings-gear)"
+      },
+      {
+        "command": "gdbEsp32.useJlink",
+        "title": "%cmd.useJlink%",
+        "category": "GDB-ESP32",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "gdbEsp32.selectJlinkDevice",
+        "title": "%cmd.selectJlinkDevice%",
+        "category": "GDB-ESP32",
+        "icon": "$(settings-gear)"
       }
     ],
     "menus": {
@@ -294,6 +307,11 @@
           "command": "gdbEsp32.useUsb",
           "when": "view == gdbEsp32.devices",
           "group": "usb@1"
+        },
+        {
+          "command": "gdbEsp32.useJlink",
+          "when": "view == gdbEsp32.devices",
+          "group": "usb@2"
         }
       ],
       "view/item/context": [
@@ -330,6 +348,11 @@
         {
           "command": "gdbEsp32.selectUsbTarget",
           "when": "view == gdbEsp32.devices && viewItem == usb.current",
+          "group": "inline@1"
+        },
+        {
+          "command": "gdbEsp32.selectJlinkDevice",
+          "when": "view == gdbEsp32.devices && viewItem == jlink.current",
           "group": "inline@1"
         }
       ],
@@ -417,17 +440,23 @@
                 "type": "string",
                 "enum": [
                   "network",
-                  "usb"
+                  "usb",
+                  "jlink"
                 ],
                 "enumDescriptions": [
                   "%debug.transport.network%",
-                  "%debug.transport.usb%"
+                  "%debug.transport.usb%",
+                  "%debug.transport.jlink%"
                 ],
                 "description": "%debug.transport%"
               },
               "openocdTarget": {
                 "type": "string",
                 "description": "%debug.openocdTarget%"
+              },
+              "jlinkDevice": {
+                "type": "string",
+                "description": "%debug.jlinkDevice%"
               }
             }
           },
@@ -465,17 +494,23 @@
                 "type": "string",
                 "enum": [
                   "network",
-                  "usb"
+                  "usb",
+                  "jlink"
                 ],
                 "enumDescriptions": [
                   "%debug.transport.network%",
-                  "%debug.transport.usb%"
+                  "%debug.transport.usb%",
+                  "%debug.transport.jlink%"
                 ],
                 "description": "%debug.transport%"
               },
               "openocdTarget": {
                 "type": "string",
                 "description": "%debug.openocdTarget%"
+              },
+              "jlinkDevice": {
+                "type": "string",
+                "description": "%debug.jlinkDevice%"
               }
             }
           }
@@ -511,6 +546,19 @@
               "name": "GDB-ESP32 (USB)",
               "transport": "usb",
               "openocdTarget": "target/stm32f4x.cfg",
+              "executable": "^\"\\${workspaceFolder}/build/firmware.elf\"",
+              "runToEntryPoint": "main"
+            }
+          },
+          {
+            "label": "%snippet.jlink.label%",
+            "description": "%snippet.jlink.description%",
+            "body": {
+              "type": "gdb-esp32",
+              "request": "launch",
+              "name": "GDB-ESP32 (J-Link)",
+              "transport": "jlink",
+              "jlinkDevice": "STM32F407VG",
               "executable": "^\"\\${workspaceFolder}/build/firmware.elf\"",
               "runToEntryPoint": "main"
             }
@@ -675,12 +723,14 @@
           "enum": [
             "",
             "network",
-            "usb"
+            "usb",
+            "jlink"
           ],
           "enumDescriptions": [
             "%config.transport.auto%",
             "%config.transport.network%",
-            "%config.transport.usb%"
+            "%config.transport.usb%",
+            "%config.transport.jlink%"
           ],
           "default": "",
           "scope": "resource",
@@ -723,6 +773,32 @@
           "default": "",
           "scope": "machine",
           "markdownDescription": "%config.usbOpenocdPath%"
+        },
+        "gdbEsp32.jlink.device": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "%config.jlinkDevice%"
+        },
+        "gdbEsp32.jlink.speed": {
+          "type": "integer",
+          "default": 4000,
+          "minimum": 1,
+          "maximum": 100000,
+          "scope": "resource",
+          "markdownDescription": "%config.jlinkSpeed%"
+        },
+        "gdbEsp32.jlink.serial": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "%config.jlinkSerial%"
+        },
+        "gdbEsp32.jlink.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "%config.jlinkPath%"
         }
       }
     }

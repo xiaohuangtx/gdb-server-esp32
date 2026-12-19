@@ -8,6 +8,7 @@ interface DeviceItem extends vscode.QuickPickItem {
     device?: Discovered;
     manualEntry?: boolean;
     usb?: boolean;
+    jlink?: boolean;
 }
 
 export async function askAddress(manager: DeviceManager): Promise<Device | undefined> {
@@ -28,10 +29,11 @@ export async function askAddress(manager: DeviceManager): Promise<Device | undef
 
 /**
  * Lets the user pick a debugger. auto: when the scan finds exactly one and
- * nothing else is listed, it is taken without asking. onUsb: offers USB
- * (OpenOCD) too, and runs it when chosen.
+ * nothing else is listed, it is taken without asking. onUsb / onJlink:
+ * offers USB (OpenOCD) / a J-Link too, and runs it when chosen.
  */
-export function pickDevice(manager: DeviceManager, options: { auto?: boolean; onUsb?: () => Promise<void> } = {}): Promise<Device | undefined> {
+export function pickDevice(manager: DeviceManager,
+    options: { auto?: boolean; onUsb?: () => Promise<void>; onJlink?: () => Promise<void> } = {}): Promise<Device | undefined> {
     return new Promise(resolve => {
         const pick = vscode.window.createQuickPick<DeviceItem>();
         pick.title = t('Select the debugger');
@@ -77,6 +79,14 @@ export function pickDevice(manager: DeviceManager, options: { auto?: boolean; on
                     usb: true, alwaysShow: true,
                 });
             }
+            if (options.onJlink) {
+                const jlink = manager.transport === 'jlink';
+                items.push({
+                    label: `${jlink ? '$(check)' : '$(debug-alt)'} ${t('J-Link (SEGGER)')}`,
+                    detail: t('A SEGGER J-Link probe plugged into this computer; needs the J-Link Software Pack'),
+                    jlink: true, alwaysShow: true,
+                });
+            }
             const active = pick.activeItems[0];
             pick.items = items;
             if (active?.device) {
@@ -98,10 +108,10 @@ export function pickDevice(manager: DeviceManager, options: { auto?: boolean; on
             if (!item) {
                 return;
             }
-            if (item.usb) {
+            if (item.usb || item.jlink) {
                 done = true;
                 pick.hide();
-                await options.onUsb?.();
+                await (item.usb ? options.onUsb : options.onJlink)?.();
                 resolve(undefined);
                 return;
             }

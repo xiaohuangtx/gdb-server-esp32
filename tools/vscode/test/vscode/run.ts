@@ -70,6 +70,7 @@ async function main(): Promise<void> {
         'gdbEsp32.rtt.openOnDebug': false,
         'gdbEsp32.uart.baud': 9600,
         'gdbEsp32.usb.target': 'target/stm32f4x.cfg',
+        'gdbEsp32.jlink.device': 'STM32F407VG',
         ...(hasGdb ? { 'cortex-debug.gdbPath': gdb } : {}),
     }, null, 2));
 
@@ -86,6 +87,9 @@ async function main(): Promise<void> {
                 // USB: a fake OpenOCD (Python) instead of the real one, and where it logs
                 GDBESP32_FAKE_OPENOCD: path.join(ROOT, 'test', 'fake_openocd.py'),
                 FAKE_OPENOCD_LOG: path.join(temp, 'openocd.jsonl'),
+                // J-Link: fake SEGGER tools (Python), and where they log
+                GDBESP32_FAKE_JLINK: path.join(ROOT, 'test', 'fake_jlink.py'),
+                FAKE_JLINK_LOG: path.join(temp, 'jlink.jsonl'),
             },
         });
     } finally {

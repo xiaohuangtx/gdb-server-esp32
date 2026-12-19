@@ -101,7 +101,12 @@ const LAST_DEVICE = 'gdbEsp32.lastDevice';
 const MANUAL_DEVICES = 'gdbEsp32.manualDevices';
 const TRANSPORT = 'gdbEsp32.transport';
 
-export type Transport = 'network' | 'usb';
+export type Transport = 'network' | 'usb' | 'jlink';
+
+/** A probe on this computer (USB CMSIS-DAP through OpenOCD, or a J-Link): no network status, RTT in debug sessions only */
+export function isLocalProbe(transport: Transport | undefined): boolean {
+    return transport === 'usb' || transport === 'jlink';
+}
 const BACKGROUND_RELEASE_MS = 5 * 60 * 1000;
 const PING_MS = 20000;
 const LIVENESS_MS = 30000;
@@ -166,7 +171,7 @@ export class DeviceManager implements vscode.Disposable {
                         this.use(pin, { remember: false });
                     }
                 }
-                if (e.affectsConfiguration('gdbEsp32.transport') || e.affectsConfiguration('gdbEsp32.usb')) {
+                if (e.affectsConfiguration('gdbEsp32.transport') || e.affectsConfiguration('gdbEsp32.usb') || e.affectsConfiguration('gdbEsp32.jlink')) {
                     this.changed();
                 }
                 if (e.affectsConfiguration('gdbEsp32.rtt.searchRange') || e.affectsConfiguration('gdbEsp32.uart')) {
@@ -196,13 +201,13 @@ export class DeviceManager implements vscode.Disposable {
     }
 
     /**
-     * Over the network (the GDB server of the ESP32) or USB (the ESP32 as a
-     * CMSIS-DAP probe, OpenOCD here): gdbEsp32.transport, else what was picked
-     * in this workspace
+     * Over the network (the GDB server of the ESP32), USB (the ESP32 as a
+     * CMSIS-DAP probe, OpenOCD here) or a J-Link (SEGGER's tools here):
+     * gdbEsp32.transport, else what was picked in this workspace
      */
     get transport(): Transport {
         const setting = config().get<string>('transport', '');
-        if (setting === 'usb' || setting === 'network') {
+        if (setting === 'usb' || setting === 'network' || setting === 'jlink') {
             return setting;
         }
         return this.context.workspaceState.get<Transport>(TRANSPORT) ?? 'network';

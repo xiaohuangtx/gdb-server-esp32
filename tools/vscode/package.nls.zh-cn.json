@@ -84,5 +84,16 @@
   "config.language.en": "English",
   "config.language.auto": "跟随 VS Code 的显示语言",
   "cmd.openSettings": "打开设置",
-  "cmd.selectSvdFile": "选择 SVD 文件…"
+  "cmd.selectSvdFile": "选择 SVD 文件…",
+  "cmd.useJlink": "通过 J-Link 连接",
+  "cmd.selectJlinkDevice": "选择 J-Link 芯片型号…",
+  "debug.transport.jlink": "SEGGER J-Link 探针，通过 SEGGER 的 J-Link GDB Server",
+  "debug.jlinkDevice": "仅 J-Link：J-Link 里的芯片型号名，例如 `STM32F407VG`。默认用设置 gdbEsp32.jlink.device。",
+  "snippet.jlink.label": "GDB-ESP32：通过 J-Link 烧录并调试",
+  "snippet.jlink.description": "用 SEGGER J-Link 探针（J-Link GDB Server）烧录并调试",
+  "config.transport.jlink": "用 SEGGER J-Link（电脑上装 SEGGER 的工具）",
+  "config.jlinkDevice": "J-Link：J-Link 里的芯片型号名（`STM32F407VG`；J-Link Commander 的 `device ?` 可以列出全部）。跟项目绑定，建议提交。",
+  "config.jlinkSpeed": "J-Link：SWD 时钟，单位 kHz。目标应答不稳定时调低。",
+  "config.jlinkSerial": "J-Link：插了多个 J-Link 时，用哪一个的序列号（S/N）。",
+  "config.jlinkPath": "J-Link：J-Link 软件包的安装目录（里面有 `JLinkGDBServerCL` 和 `JLink` Commander）。留空：先用 Cortex-Debug 的 `cortex-debug.JLinkGDBServerPath` 所在目录，再找 PATH，最后找 SEGGER 的默认安装目录。"
 }

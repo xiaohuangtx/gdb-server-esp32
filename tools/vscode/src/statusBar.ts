@@ -60,6 +60,17 @@ export class StatusBar implements vscode.Disposable {
             this.show('plug', headline, md);
             return;
         }
+        if (this.manager.transport === 'jlink') {
+            // No live status with a J-Link either: what its tools will be told
+            const chip = config().get<string>('jlink.device', '');
+            const headline = `J-Link · ${chip || t('no device chosen')}`;
+            const md = new vscode.MarkdownString(undefined, true);
+            md.appendMarkdown(`**${headline}**\n\n${t('J-Link (SEGGER)')}\n\n`);
+            md.appendMarkdown(`| | |\n|---|---|\n| ${t('Device')} | ${chip || '—'} |\n| SWD | ${config().get<number>('jlink.speed', 4000)} kHz |\n\n`);
+            md.appendMarkdown(t('Click to choose another debugger'));
+            this.show('debug-alt', headline, md);
+            return;
+        }
         if (!device) {
             this.show('radio-tower', t('Select the debugger'));
             if (!launchConfigurations().length) {

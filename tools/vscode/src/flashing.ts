@@ -1,15 +1,19 @@
-/** Flashing and resetting from the editor, over the network or USB */
+/** Flashing and resetting from the editor, over the network, USB or a J-Link */
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { Device, DeviceManager } from './device';
+import { Device, DeviceManager, isLocalProbe } from './device';
 import { DebugSupport, sessionLoads } from './debug';
 import { FaultSupport } from './fault';
 import { Firmware } from './firmware';
-import { FlashError, FlashProgress, FlashResult, parseNumber, parseRanges, programFlash, unchangedSectors } from './core/flash';
+import { FlashError, FlashProgress, FlashResult, checkReadable, parseNumber, parseRanges, programFlash, unchangedSectors } from './core/flash';
 import { HttpError } from './core/http';
-import { ImageError, Segment, imageSize, loadImage, needsAddress, preferHex } from './core/image';
+import { ImageError, Segment, imageSize, loadImage, needsAddress, preferHex, toIntelHex } from './core/image';
+import { JLINK_RESET, JLinkError, flashCommands, runCommander, startGdbServer as startJlinkServer } from './core/jlink';
 import { OpenOcdError, startGdbServer } from './core/openocd';
 import { RspClient, RspClosed } from './core/rsp';
+import { JLinkSupport } from './jlink';
 import { UsbSupport } from './usb';
 import { config, errorMessage, formatBytes, t } from './util';
 
@@ -21,7 +25,7 @@ export class FlashSupport {
     private busy = false;
 
     constructor(private readonly manager: DeviceManager, private readonly firmware: Firmware, private readonly debug: DebugSupport,
-        private readonly usb: UsbSupport, private readonly output: vscode.OutputChannel,
+        private readonly usb: UsbSupport, private readonly jlink: JLinkSupport, private readonly output: vscode.OutputChannel,
         private readonly ensureDevice: () => Promise<Device | undefined>, private readonly onFirmwareChosen: () => void) {}
 
     /** Flashes a file (explorer), the configured firmware, or one the user picks (pick) */
@@ -99,6 +103,10 @@ export class FlashSupport {
     private async flashNow(options: { uri?: vscode.Uri; pick?: boolean }): Promise<void> {
         if (this.manager.transport === 'usb') {
             await this.flashUsb(options);
+            return;
+        }
+        if (this.manager.transport === 'jlink') {
+            await this.flashJlink(options);
             return;
         }
         const device = await this.ensureDevice();
@@ -192,7 +200,7 @@ export class FlashSupport {
             const onProgress = (p: FlashProgress) => {
                 const percent = p.phase === 'write' ? Math.floor(p.done * 100 / Math.max(1, p.total)) : p.phase === 'check' || p.phase === 'erase' ? 0 : 100;
                 const message = {
-                    check: t('checking…'), erase: t('erasing…'), write: t('writing {0}%', percent),
+                    check: t('checking…'), erase: t('erasing…'), write: t('writing {0}%', percent), program: t('programming…'),
                     verify: t('verifying…'), reset: t('resetting…'),
                 }[p.phase];
                 progress.report({ message, increment: Math.max(0, percent - reported) });
@@ -206,8 +214,8 @@ export class FlashSupport {
         const seconds = (result.ms / 1000).toFixed(1);
         const text = t('Flashed {0} ({1}) in {2} s, verified, running.', name, formatBytes(total), seconds);
         const rtt = t('Open RTT');
-        // RTT over USB is Cortex-Debug's, in a debug session
-        void (this.manager.transport === 'usb' ? vscode.window.showInformationMessage(text + extra)
+        // RTT over USB / J-Link is Cortex-Debug's, in a debug session
+        void (isLocalProbe(this.manager.transport) ? vscode.window.showInformationMessage(text + extra)
             : vscode.window.showInformationMessage(text + extra, rtt).then(choice => {
                 if (choice === rtt) {
                     void vscode.commands.executeCommand('gdbEsp32.openRtt');
@@ -231,27 +239,8 @@ export class FlashSupport {
         if (!file || !prepared) {
             return;
         }
-        const session = this.debug.usbSession();
-        if (session) {
-            // OpenOCD of the session holds the probe
-            const loads = sessionLoads(session.configuration);
-            const restart = t('Restart debugging (flashes again)');
-            const stop = t('Stop debugging and flash');
-            const choice = await vscode.window.showWarningMessage(t('The debug session is using the USB debugger.'),
-                { modal: true, detail: loads ? t('Restarting the debug session loads the firmware again.') : undefined },
-                ...(loads ? [restart, stop] : [stop]));
-            if (choice === undefined) {
-                return;
-            }
-            const configuration = session.configuration;
-            const folder = session.workspaceFolder;
-            await vscode.debug.stopDebugging(session);
-            // Its OpenOCD lets go of the probe
-            await new Promise(resolve => setTimeout(resolve, 1500));
-            if (choice === restart) {
-                await vscode.debug.startDebugging(folder, configuration);
-                return;
-            }
+        if (!await this.releaseProbe('usb')) {
+            return;
         }
         const name = path.basename(file);
         let result: FlashResult;
@@ -277,6 +266,110 @@ export class FlashSupport {
         }
         this.fault?.clear();
         this.flashed(name, imageSize(prepared.segments), result);
+    }
+
+    /**
+     * The probe free for flashing: a debug session of ours holding it is
+     * stopped (or restarted, flashing again by itself). False: nothing more to do.
+     */
+    private async releaseProbe(transport: 'usb' | 'jlink'): Promise<boolean> {
+        const session = this.debug.probeSession(transport);
+        if (!session) {
+            return true;
+        }
+        // The session's GDB server holds the probe
+        const loads = sessionLoads(session.configuration);
+        const restart = t('Restart debugging (flashes again)');
+        const stop = t('Stop debugging and flash');
+        const choice = await vscode.window.showWarningMessage(transport === 'usb' ? t('The debug session is using the USB debugger.') : t('The debug session is using the J-Link.'),
+            { modal: true, detail: loads ? t('Restarting the debug session loads the firmware again.') : undefined },
+            ...(loads ? [restart, stop] : [stop]));
+        if (choice === undefined) {
+            return false;
+        }
+        const configuration = session.configuration;
+        const folder = session.workspaceFolder;
+        await vscode.debug.stopDebugging(session);
+        // Its GDB server lets go of the probe
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        if (choice === restart) {
+            await vscode.debug.startDebugging(folder, configuration);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * With a J-Link: SEGGER's GDB server checks the target (read protection)
+     * and, would it tell the flash sectors, programs as over the network. It
+     * does not (V9.64): Commander programs the image and compares each segment.
+     */
+    private async flashJlink(options: { uri?: vscode.Uri; pick?: boolean }): Promise<void> {
+        const tools = await this.jlink.ensureTools();
+        const jlinkOptions = tools && await this.jlink.ensureOptions();
+        if (!tools || !jlinkOptions) {
+            return;
+        }
+        const file = await this.chooseFile(options);
+        const prepared = file && await this.prepare(file, needsAddress(file) ? await this.jlink.flashStart(jlinkOptions.device) : undefined);
+        if (!file || !prepared) {
+            return;
+        }
+        if (!await this.releaseProbe('jlink')) {
+            return;
+        }
+        const name = path.basename(file);
+        const { segments, keep } = prepared;
+        let result: FlashResult;
+        try {
+            result = await this.withProgress(t('Flashing {0} over J-Link', name), async (onProgress, isCancelled) => {
+                const start = Date.now();
+                const total = imageSize(segments);
+                onProgress({ phase: 'check', done: 0, total });
+                const server = await startJlinkServer(tools, jlinkOptions);
+                try {
+                    const rsp = await RspClient.connect('127.0.0.1', server.port, { timeoutMs: 15000 });
+                    try {
+                        if ((await rsp.flashRegions()).length) {
+                            return await programFlash(rsp, segments, { keep, reset: true, monitor: JLINK_RESET, onProgress, isCancelled });
+                        }
+                        await checkReadable(rsp, segments);
+                    } finally {
+                        // The GDB server ends with the connection (-singlerun)
+                        await rsp.close();
+                    }
+                } finally {
+                    await server.stop();
+                }
+                if (keep.length) {
+                    throw new FlashError('keep-unchecked', 'no flash sectors to check gdbEsp32.flash.keepRanges against');
+                }
+                if (isCancelled()) {
+                    throw new FlashError('cancelled', 'cancelled');
+                }
+                onProgress({ phase: 'program', done: 0, total });
+                const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gdbesp32-flash-'));
+                try {
+                    const hex = path.join(dir, 'image.hex');
+                    fs.writeFileSync(hex, toIntelHex(segments));
+                    const bins = segments.map((segment, i) => {
+                        const bin = path.join(dir, `segment${i}.bin`);
+                        fs.writeFileSync(bin, segment.data);
+                        return { file: bin, addr: segment.addr };
+                    });
+                    await runCommander(tools, jlinkOptions, flashCommands(hex, bins), { timeoutMs: 300000 });
+                } finally {
+                    fs.rmSync(dir, { recursive: true, force: true });
+                }
+                onProgress({ phase: 'reset', done: total, total });
+                return { bytes: total, ms: Date.now() - start, reset: true };
+            });
+        } catch (error) {
+            await this.failed('jlink', error);
+            return;
+        }
+        this.fault?.clear();
+        this.flashed(name, imageSize(segments), result);
     }
 
     private async program(device: Device, file: string, segments: ReturnType<typeof loadImage>, keep: Array<[number, number]>,
@@ -319,10 +412,10 @@ export class FlashSupport {
         this.flashed(name, total, result, skipped);
     }
 
-    private async failed(via: Device | 'usb', error: unknown): Promise<void> {
-        const logs = via === 'usb' ? t('Show OpenOCD output') : t('Show the debugger log');
+    private async failed(via: Device | 'usb' | 'jlink', error: unknown): Promise<void> {
+        const logs = via === 'usb' ? t('Show OpenOCD output') : via === 'jlink' ? t('Show J-Link output') : t('Show the debugger log');
         const showLog = async () => {
-            if (via === 'usb') {
+            if (via === 'usb' || via === 'jlink') {
                 this.output.show(true);
             } else {
                 await this.showLog(via);
@@ -351,6 +444,9 @@ export class FlashSupport {
                 case 'keep':
                     void vscode.window.showErrorMessage(t('The image would erase a protected range (gdbEsp32.flash.keepRanges, whole sectors): {0}. Nothing was written.', error.message));
                     return;
+                case 'keep-unchecked':
+                    void vscode.window.showErrorMessage(t('J-Link\'s GDB server does not tell the flash sectors, so the protected ranges (gdbEsp32.flash.keepRanges) cannot be checked: nothing was written. Clear the setting to flash over J-Link.'));
+                    return;
                 case 'no-target':
                     void vscode.window.showErrorMessage(t('The target does not answer: check the wiring, power and common ground, or lower the SWD clock.'));
                     return;
@@ -369,8 +465,15 @@ export class FlashSupport {
                 }
             }
         }
-        if (error instanceof GdbTaken && via !== 'usb') {
+        if (error instanceof GdbTaken && typeof via !== 'string') {
             void vscode.window.showErrorMessage(t('Another GDB client connected to {0} just now: nothing was flashed. Try again.', via.shortName));
+            return;
+        }
+        if (error instanceof JLinkError) {
+            const choice = await vscode.window.showErrorMessage(t('Flashing failed: {0}', this.jlink.describe(error)), logs);
+            if (choice === logs) {
+                await showLog();
+            }
             return;
         }
         if (error instanceof OpenOcdError) {
@@ -382,7 +485,7 @@ export class FlashSupport {
         }
         if (error instanceof RspClosed) {
             void vscode.window.showErrorMessage(via === 'usb' ? t('OpenOCD closed the GDB connection.')
-                : t('The debugger closed the GDB connection: its access control may not let this computer in, or another client took over.'));
+                : via === 'jlink' ? t('The J-Link GDB Server closed the GDB connection.') : t('The debugger closed the GDB connection: its access control may not let this computer in, or another client took over.'));
             return;
         }
         if (error instanceof HttpError) {
@@ -409,11 +512,14 @@ export class FlashSupport {
     }
 
     async reset(halt: boolean): Promise<void> {
-        if (this.manager.transport === 'usb') {
-            if (this.debug.usbSession()) {
+        const transport = this.manager.transport;
+        if (transport === 'usb' || transport === 'jlink') {
+            if (this.debug.probeSession(transport)) {
                 await vscode.commands.executeCommand('cortex-debug.resetDevice');
-            } else {
+            } else if (transport === 'usb') {
                 await this.usb.reset(halt);
+            } else {
+                await this.jlink.reset(halt);
             }
             return;
         }

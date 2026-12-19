@@ -111,6 +111,33 @@ export function parseIntelHex(text: string, name = 'hex'): Segment[] {
     return memory.segments();
 }
 
+/** Intel HEX of the segments (data records of 16 bytes, type 04 for the upper address) */
+export function toIntelHex(segments: Segment[]): string {
+    const record = (type: number, addr: number, data: Uint8Array) => {
+        const bytes = [data.length, (addr >> 8) & 0xff, addr & 0xff, type, ...data];
+        const sum = (0x100 - (bytes.reduce((a, b) => a + b, 0) & 0xff)) & 0xff;
+        return ':' + [...bytes, sum].map(b => b.toString(16).toUpperCase().padStart(2, '0')).join('');
+    };
+    const lines: string[] = [];
+    let upper = -1;
+    for (const segment of segments) {
+        for (let o = 0; o < segment.data.length;) {
+            const addr = segment.addr + o;
+            const high = Math.floor(addr / 0x10000);
+            if (high !== upper) {
+                lines.push(record(4, 0, Uint8Array.of((high >> 8) & 0xff, high & 0xff)));
+                upper = high;
+            }
+            // Not across a 64 KB boundary: the offset is 16 bits
+            const n = Math.min(16, segment.data.length - o, 0x10000 - (addr & 0xffff));
+            lines.push(record(0, addr & 0xffff, segment.data.subarray(o, o + n)));
+            o += n;
+        }
+    }
+    lines.push(':00000001FF');
+    return lines.join('\n') + '\n';
+}
+
 export function isElf(data: Buffer): boolean {
     return data.length >= 4 && data[0] === 0x7f && data[1] === 0x45 && data[2] === 0x4c && data[3] === 0x46;
 }

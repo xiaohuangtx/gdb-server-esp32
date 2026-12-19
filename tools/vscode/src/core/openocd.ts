@@ -6,7 +6,7 @@
  * serves the memory map, vFlash and qCRC too.
  */
 import { ChildProcess, execFile, spawn } from 'child_process';
-import * as net from 'net';
+import { freePort } from './net';
 
 export interface UsbOptions {
     target: string;        // OpenOCD target config: "target/stm32f4x.cfg", or a file
@@ -116,17 +116,6 @@ export function diagnose(output: string): { code: 'no-probe' | 'busy' | 'no-targ
         return { code: 'no-target', line };
     }
     return { code: 'other', line };
-}
-
-function freePort(): Promise<number> {
-    return new Promise((resolve, reject) => {
-        const server = net.createServer();
-        server.on('error', reject);
-        server.listen(0, '127.0.0.1', () => {
-            const port = (server.address() as net.AddressInfo).port;
-            server.close(() => resolve(port));
-        });
-    });
 }
 
 export interface OpenOcdServer {

@@ -15,6 +15,7 @@
 | 故障分析：标出出错的源码行，给出原因 | 出错时右下角提示、「操作」视图 |
 | 管理密码 | 保存在系统密钥库，自动带上 |
 | USB：调试器当作 CMSIS-DAP 探针，用电脑上的 OpenOCD 调试、烧录、复位 | 状态栏选「USB」，或配置里写 `"transport": "usb"` |
+| J-Link：用 SEGGER J-Link 探针和官方工具调试、烧录、复位 | 状态栏选「J-Link」，或配置里写 `"transport": "jlink"` |
 
 ## 安装
 
@@ -61,8 +62,9 @@
 | `liveWatch` | 目标运行时读变量（Live Watch），默认 `true`。调试器把第二个 GDB 连接当作只读监视连接 |
 | `openRtt` | 开始调试时打开 RTT 终端，默认按设置 `gdbEsp32.rtt.openOnDebug` |
 | `request` | `launch`（复位、烧录）或 `attach`（不复位、不烧录，调试正在运行的固件） |
-| `transport` | `network`（走网络）或 `usb`（走 USB，见下文）。不写时按状态栏里的选择 |
+| `transport` | `network`（走网络）、`usb`（走 USB）或 `jlink`（用 J-Link），见下文。不写时按状态栏里的选择 |
 | `openocdTarget` | 仅 USB：OpenOCD 目标配置，不写时用设置 `gdbEsp32.usb.target` |
+| `jlinkDevice` | 仅 J-Link：芯片型号名（如 `STM32F407VG`），不写时用设置 `gdbEsp32.jlink.device` |
 
 其他 Cortex-Debug 的字段（`preLaunchTask`、`rtos`、`overrideLaunchCommands` 等）原样传过去。
 
@@ -105,13 +107,48 @@ ESP32-S2 / S3 / S31 的原生 USB 口接到电脑上时，调试器就是一个 
 
 | 设置 | 说明 |
 |---|---|
-| `gdbEsp32.transport` | 固定走 `network` 或 `usb`；留空按状态栏里的选择（按工作区保存在本机） |
+| `gdbEsp32.transport` | 固定走 `network`、`usb` 或 `jlink`；留空按状态栏里的选择（按工作区保存在本机） |
 | `gdbEsp32.usb.target` | OpenOCD 目标配置，OpenOCD 自带的或项目里的文件（`${workspaceFolder}/openocd.cfg`） |
 | `gdbEsp32.usb.speed` | SWD 时钟，默认 4000 kHz；目标应答不稳定时调低 |
 | `gdbEsp32.usb.cputapid` | 兼容芯片报 `UNEXPECTED idcode` 时，填 OpenOCD 输出里实际的 DPIDR |
 | `gdbEsp32.usb.vidpid` | 调试器的 VID:PID，默认 `303a:4010`（固件 menuconfig 改过时同步修改）；留空表示任意 CMSIS-DAP 探针 |
 | `gdbEsp32.usb.serial` | 插了多个调试器时用哪一个（USB 序列号） |
 | `gdbEsp32.usb.openocdPath` | `openocd` 的路径 |
+
+## 通过 J-Link
+
+手边是 SEGGER J-Link（含板载的 J-Link OB）时，用 SEGGER 官方的 J-Link GDB Server 和 J-Link Commander，不用换驱动，和 J-Flash、Keil、Ozone 共存。
+
+1. 安装 [J-Link Software and Documentation Pack](https://www.segger.com/downloads/jlink/)（V7 或更新）。插件按顺序找：设置 `gdbEsp32.jlink.path`（安装目录）→ Cortex-Debug 的 `cortex-debug.JLinkGDBServerPath` 所在目录 → PATH → SEGGER 的默认安装目录。
+2. 点状态栏，选「J-Link（SEGGER）」。第一次会列出 J-Link 支持的 Cortex-M 芯片让你选型号（列表从 J-Link Commander 导出，按 J-Link 版本缓存；网络那边识别到芯片系列时排在最前），保存在工作区设置 `gdbEsp32.jlink.device` 里，跟项目一起提交。
+3. 之后按 F5 调试、点「烧录」「复位」都用 J-Link。
+
+也可以只让某个调试配置用 J-Link：
+
+```json
+{
+    "type": "gdb-esp32",
+    "request": "launch",
+    "name": "GDB-ESP32 (J-Link)",
+    "transport": "jlink",
+    "jlinkDevice": "STM32F407VG",
+    "executable": "${workspaceFolder}/build/firmware.elf",
+    "runToEntryPoint": "main"
+}
+```
+
+- **调试**：插件生成 Cortex-Debug 的 `servertype: "jlink"` 配置（SWD，复位用 `monitor reset` + `monitor halt`），J-Link GDB Server 由 Cortex-Debug 启动和关闭。固件里有 `_SEGGER_RTT` 时自动打开 Cortex-Debug 的 RTT 终端。
+- **烧录**：先临时启动 J-Link GDB Server 检查目标（读保护、无应答），再用 J-Link Commander 的 `loadfile` 烧录整个镜像（J-Link 自己跳过没变的扇区），每个段用 `verifybin` 比对，最后复位运行。J-Link GDB Server 不提供 flash 扇区信息（没有 memory map），所以**设置了 `gdbEsp32.flash.keepRanges` 时拒绝烧录**：保护范围没法按扇区检查。`.bin` 的默认地址取 J-Link 芯片列表里的 flash 起始地址。
+- **复位**：临时运行 J-Link Commander（`r` 后接 `g` / `h`）；调试中用 Cortex-Debug 的复位。
+- 和 USB 方式一样没有实时状态、故障分析和插件里的 RTT / 串口终端。
+- 出错时（找不到 J-Link、芯片型号不认识、目标无应答）提示会说明原因，J-Link 工具的完整输出在「输出」面板的 GDB-ESP32 里。
+
+| 设置 | 说明 |
+|---|---|
+| `gdbEsp32.jlink.device` | J-Link 里的芯片型号名（`STM32F407VG`），用「操作 → J-Link 芯片型号…」选 |
+| `gdbEsp32.jlink.speed` | SWD 时钟，默认 4000 kHz；目标应答不稳定时调低 |
+| `gdbEsp32.jlink.serial` | 插了多个 J-Link 时用哪一个（S/N） |
+| `gdbEsp32.jlink.path` | J-Link 软件包的安装目录 |
 
 ## 界面
 
@@ -128,6 +165,7 @@ ESP32-S2 / S3 / S31 的原生 USB 口接到电脑上时，调试器就是一个 
 | 黄底钥匙 | 设了管理密码而插件还不知道，点击输入 |
 | 断开 | 连不上调试器 |
 | 插头 | 走 USB（OpenOCD） |
+| 虫子 | 用 J-Link（悬停可见 `J-Link · STM32F407VG`） |
 
 选过调试器、或者工作区里有 `gdb-esp32` / `cortex-debug` 调试配置时才显示，别的项目里只有活动栏图标。
 
@@ -218,8 +256,10 @@ npm run package        # 生成 dist/gdb-esp32.vsix
 | `src/flashing.ts`、`src/firmware.ts` | 烧录、复位、选固件文件 |
 | `src/fault.ts` | 故障分析、源码定位 |
 | `src/usb.ts`、`src/core/openocd.ts` | USB：OpenOCD 的参数、启动、目标配置选择 |
+| `src/jlink.ts`、`src/core/jlink.ts` | J-Link：工具查找、GDB Server / Commander 的参数和启动、芯片型号选择 |
 | `src/terminals.ts` | RTT 和串口终端 |
 | `src/views.ts`、`src/statusBar.ts`、`src/picker.ts`、`src/present.ts` | 界面 |
 | `l10n/`、`package.nls*.json` | 中文界面。插件自己的文字由 `src/util.ts` 的 `t()` 按设置 `gdbEsp32.language` 翻译；`package.nls*.json` 由 VS Code 按显示语言选 |
 | `test/fake_device.py` | 模拟调试器：管理后台 API、WebSocket、RTT、串口；GDB 和 mDNS 复用 `tools/keil/tests` 的模拟 |
+| `test/fake_jlink.py` | 模拟 J-Link GDB Server 和 J-Link Commander：J-Link 烧录、复位的测试用它 |
 | `test/fake_openocd.py` | 模拟 OpenOCD：USB 烧录、复位的测试用它；装了真的 OpenOCD 时，单元测试还会用真的检查命令能否解析 |

@@ -26,6 +26,14 @@ export class RspReadError extends RspError {
     }
 }
 
+/** The server answered a packet with "" (it does not know it) */
+export class RspUnsupported extends RspError {
+    constructor(message: string) {
+        super(message);
+        this.name = 'RspUnsupported';
+    }
+}
+
 export class RspClosed extends RspError {
     constructor() {
         super('connection closed');
@@ -283,6 +291,9 @@ export class RspClient {
 
     async crc(addr: number, length: number, timeoutMs = 60000): Promise<number> {
         const answer = (await this.command(`qCRC:${addr.toString(16)},${length.toString(16)}`, timeoutMs)).toString();
+        if (answer === '') {
+            throw new RspUnsupported('qCRC is not supported');
+        }
         if (!answer.startsWith('C')) {
             throw new RspError(`qCRC 0x${addr.toString(16).padStart(8, '0')} failed: ${answer}`);
         }

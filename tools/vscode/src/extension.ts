@@ -5,6 +5,7 @@ import { Device, DeviceManager, Discovered } from './device';
 import { FaultSupport } from './fault';
 import { Firmware } from './firmware';
 import { FlashSupport } from './flashing';
+import { JLinkSupport } from './jlink';
 import { askAddress, pickDevice } from './picker';
 import { StatusBar } from './statusBar';
 import { Terminals } from './terminals';
@@ -28,13 +29,14 @@ export function activate(context: vscode.ExtensionContext): Api {
     const terminals = new Terminals(manager);
     const output = vscode.window.createOutputChannel('GDB-ESP32');
     const usb = new UsbSupport(manager, output);
-    const debug = new DebugSupport(manager, terminals, usb);
+    const jlink = new JLinkSupport(manager, output, context.globalStorageUri);
+    const debug = new DebugSupport(manager, terminals, usb, jlink);
     const devicesView = new DevicesView(manager);
     const actionsView = new ActionsView(manager, () => firmware.last());
     const statusBar = new StatusBar(manager);
 
     const ensureDevice = () => manager.ensureDevice(() => pickDevice(manager, { auto: true }));
-    const flashing = new FlashSupport(manager, firmware, debug, usb, output, ensureDevice, () => actionsView.refresh());
+    const flashing = new FlashSupport(manager, firmware, debug, usb, jlink, output, ensureDevice, () => actionsView.refresh());
     const fault = new FaultSupport(manager, firmware, halt => flashing.reset(halt));
     flashing.fault = fault;
 
@@ -76,9 +78,18 @@ export function activate(context: vscode.ExtensionContext): Api {
             await usb.pickTarget();
         }
     };
-    register('gdbEsp32.selectDevice', () => pickDevice(manager, { onUsb: useUsb }));
+    // J-Link: SEGGER's tools drive it; the chip's device name is asked for once
+    const useJlink = async () => {
+        await manager.setTransport('jlink');
+        if (!jlink.device()) {
+            await jlink.pickDevice();
+        }
+    };
+    register('gdbEsp32.selectDevice', () => pickDevice(manager, { onUsb: useUsb, onJlink: useJlink }));
     register('gdbEsp32.useUsb', useUsb);
     register('gdbEsp32.selectUsbTarget', () => usb.pickTarget());
+    register('gdbEsp32.useJlink', useJlink);
+    register('gdbEsp32.selectJlinkDevice', () => jlink.pickDevice());
     register('gdbEsp32.scan', async () => {
         const found = await manager.scan();
         if (!found.some(d => !d.manual)) {

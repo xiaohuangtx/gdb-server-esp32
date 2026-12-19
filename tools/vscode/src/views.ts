@@ -1,12 +1,12 @@
 /** The activity bar's two views: the debuggers, and what can be done with the current one */
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { DEFAULT_GDB_PORT, DeviceManager, Discovered } from './device';
+import { DEFAULT_GDB_PORT, DeviceManager, Discovered, isLocalProbe } from './device';
 import { describeDebugFiles, describeSvd } from './debugFiles';
 import { describeListed, detailRows, summarize } from './present';
 import { config, t } from './util';
 
-type DeviceNode = { kind: 'device'; item: Discovered; current: boolean } | { kind: 'detail'; label: string; value: string } | { kind: 'usb' };
+type DeviceNode = { kind: 'device'; item: Discovered; current: boolean } | { kind: 'detail'; label: string; value: string } | { kind: 'usb' } | { kind: 'jlink' };
 
 /** What USB debugging uses (from the settings): [label, value] */
 function usbRows(): Array<[string, string]> {
@@ -27,6 +27,20 @@ function usbRows(): Array<[string, string]> {
     return rows;
 }
 
+/** What J-Link debugging uses (from the settings): [label, value] */
+function jlinkRows(): Array<[string, string]> {
+    const cfg = config();
+    const rows: Array<[string, string]> = [
+        [t('Device'), cfg.get<string>('jlink.device', '') || t('not chosen yet')],
+        ['SWD', `${cfg.get<number>('jlink.speed', 4000)} kHz`],
+    ];
+    const serial = cfg.get<string>('jlink.serial', '');
+    if (serial) {
+        rows.push([t('Serial number'), serial]);
+    }
+    return rows;
+}
+
 export class DevicesView implements vscode.TreeDataProvider<DeviceNode>, vscode.Disposable {
     private readonly emitter = new vscode.EventEmitter<DeviceNode | undefined>();
     readonly onDidChangeTreeData = this.emitter.event;
@@ -43,18 +57,19 @@ export class DevicesView implements vscode.TreeDataProvider<DeviceNode>, vscode.
 
     getChildren(node?: DeviceNode): DeviceNode[] {
         if (!node) {
-            const usb = this.manager.transport === 'usb';
-            const current = usb ? undefined : this.manager.current;
+            const transport = this.manager.transport;
+            const local = isLocalProbe(transport);
+            const current = local ? undefined : this.manager.current;
             const list = [...this.manager.discovered.values()];
             if (current && !this.manager.discovered.has(current.key)) {
                 list.push({ key: current.key, host: current.host, port: current.gdbPort, manual: false, address: current.address, status: current.status });
             }
             list.sort((a, b) => (a.key === current?.key ? -1 : b.key === current?.key ? 1 : a.host.localeCompare(b.host)));
             const nodes: DeviceNode[] = list.map(item => ({ kind: 'device', item, current: item.key === current?.key }));
-            return usb ? [{ kind: 'usb' }, ...nodes] : nodes;
+            return transport === 'usb' ? [{ kind: 'usb' }, ...nodes] : transport === 'jlink' ? [{ kind: 'jlink' }, ...nodes] : nodes;
         }
-        if (node.kind === 'usb') {
-            return usbRows().map(([label, value]) => ({ kind: 'detail', label, value }));
+        if (node.kind === 'usb' || node.kind === 'jlink') {
+            return (node.kind === 'usb' ? usbRows() : jlinkRows()).map(([label, value]) => ({ kind: 'detail', label, value }));
         }
         if (node.kind === 'device' && node.current && this.manager.current && this.manager.transport === 'network') {
             return detailRows(this.manager.current).map(([label, value]) => ({ kind: 'detail', label, value }));
@@ -70,6 +85,15 @@ export class DevicesView implements vscode.TreeDataProvider<DeviceNode>, vscode.
             item.iconPath = new vscode.ThemeIcon('plug', new vscode.ThemeColor('charts.green'));
             item.contextValue = 'usb.current';
             item.tooltip = t('The debugger plugged into this computer by its native USB port (ESP32-S2 / S3 / S31); needs OpenOCD 0.12+');
+            return item;
+        }
+        if (node.kind === 'jlink') {
+            const item = new vscode.TreeItem('J-Link', vscode.TreeItemCollapsibleState.Expanded);
+            item.id = 'jlink';
+            item.description = t('through SEGGER J-Link tools');
+            item.iconPath = new vscode.ThemeIcon('debug-alt', new vscode.ThemeColor('charts.green'));
+            item.contextValue = 'jlink.current';
+            item.tooltip = t('A SEGGER J-Link probe plugged into this computer; needs the J-Link Software Pack');
             return item;
         }
         if (node.kind === 'detail') {
@@ -118,6 +142,9 @@ export class DevicesView implements vscode.TreeDataProvider<DeviceNode>, vscode.
 }
 
 const USB_ACTIONS = ['gdbEsp32.flash', 'gdbEsp32.selectDebugFiles', 'gdbEsp32.selectSvdFile', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectUsbTarget', 'gdbEsp32.openSettings'];
+const JLINK_ACTIONS = ['gdbEsp32.flash', 'gdbEsp32.selectDebugFiles', 'gdbEsp32.selectSvdFile', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectJlinkDevice', 'gdbEsp32.openSettings'];
+/** Actions of the probes on this computer, not of a network debugger */
+const PROBE_ONLY = ['gdbEsp32.selectUsbTarget', 'gdbEsp32.selectJlinkDevice'];
 
 interface Action {
     command: string;
@@ -186,6 +213,10 @@ export class ActionsView implements vscode.TreeDataProvider<Action>, vscode.Disp
                 command: 'gdbEsp32.selectUsbTarget', label: t('OpenOCD target config…'), icon: 'settings-gear',
                 description: () => config().get<string>('usb.target', '') || undefined,
             },
+            {
+                command: 'gdbEsp32.selectJlinkDevice', label: t('J-Link device…'), icon: 'settings-gear',
+                description: () => config().get<string>('jlink.device', '') || undefined,
+            },
             { command: 'gdbEsp32.openSettings', label: t('Settings'), icon: 'gear' },
         ];
     }
@@ -208,7 +239,11 @@ export class ActionsView implements vscode.TreeDataProvider<Action>, vscode.Disp
             // OpenOCD runs for the moment it takes: flashing and resetting; RTT is in debug sessions
             return this.actions().filter(a => USB_ACTIONS.includes(a.command));
         }
-        return this.manager.current ? this.actions().filter(a => a.command !== 'gdbEsp32.selectUsbTarget') : [];
+        if (this.manager.transport === 'jlink') {
+            // The same with a J-Link
+            return this.actions().filter(a => JLINK_ACTIONS.includes(a.command));
+        }
+        return this.manager.current ? this.actions().filter(a => !PROBE_ONLY.includes(a.command)) : [];
     }
 
     getTreeItem(action: Action): vscode.TreeItem {

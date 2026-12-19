@@ -12,25 +12,7 @@ import {
 } from './core/openocd';
 import { DeviceManager } from './device';
 import { substitute } from './firmware';
-import { config, t } from './util';
-
-/** An executable on the PATH, as the shell would find it */
-function which(name: string): string | undefined {
-    const exts = process.platform === 'win32' ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';').map(e => e.toLowerCase()) : [''];
-    for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
-        for (const ext of exts) {
-            const file = path.join(dir, name + ext);
-            try {
-                if (fs.statSync(file).isFile()) {
-                    return file;
-                }
-            } catch {
-                // Not there
-            }
-        }
-    }
-    return undefined;
-}
+import { config, t, which } from './util';
 
 export class UsbSupport {
     private checked = new Map<string, string>();  // OpenOCD path -> version found fine

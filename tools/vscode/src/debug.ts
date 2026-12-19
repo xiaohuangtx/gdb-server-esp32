@@ -1,8 +1,9 @@
 /**
  * Debugging goes through Cortex-Debug: a "gdb-esp32" configuration becomes a
  * cortex-debug one, aimed at the debugger's GDB server over the network
- * (servertype external), or at OpenOCD with the debugger as its USB probe
- * (servertype openocd). Plain cortex-debug configurations aimed at a ".local"
+ * (servertype external), at OpenOCD with the debugger as its USB probe
+ * (servertype openocd), or at SEGGER's GDB server with a J-Link (servertype
+ * jlink). Plain cortex-debug configurations aimed at a ".local"
  * name get the address resolved here (Windows may resolve it slowly or not at all).
  */
 import * as fs from 'fs';
@@ -10,23 +11,25 @@ import * as vscode from 'vscode';
 import { elfHasSymbol } from './core/image';
 import { isLocalName } from './core/mdns';
 import { DETACH_RESUMES, adapterCommands, targetFile } from './core/openocd';
-import { DEFAULT_GDB_PORT, Device, DeviceManager, deviceKey, parseDeviceRef } from './device';
+import { JLINK_RESET } from './core/jlink';
+import { DEFAULT_GDB_PORT, Device, DeviceManager, Transport, deviceKey, isLocalProbe, parseDeviceRef } from './device';
 import {
     DebugFiles, PICK_KEY, dynamicConfigurations, newConfiguration, newName, pickDebugFiles, pickLoadFile, saveConfiguration, savedFor, withFiles,
 } from './debugFiles';
 import { substitute } from './firmware';
 import { pickDevice } from './picker';
+import { JLinkSupport } from './jlink';
 import { Terminals } from './terminals';
 import { UsbSupport } from './usb';
 import { config, t } from './util';
 
 /** Our mark on a session's configuration: which debugger it uses, how */
 export interface SessionMark {
-    transport: 'network' | 'usb';
+    transport: Transport;
     host: string;
     port: number;
     address: string;
-    /** USB: name of Cortex-Debug's RTT terminal, when we turned RTT on */
+    /** USB / J-Link: name of Cortex-Debug's RTT terminal, when we turned RTT on */
     rttTerminal?: string;
 }
 
@@ -34,18 +37,23 @@ const OWN_KEYS = ['device', 'load', 'loadFile', 'openRtt'];
 
 /** Label of Cortex-Debug's RTT terminal over USB (its name, "-1"… added when taken) */
 const USB_RTT_LABEL = 'RTT · USB';
+const JLINK_RTT_LABEL = 'RTT · J-Link';
+
+/** GDB's commands to reset and halt: OpenOCD's and the debugger's in one, J-Link's in two */
+const RESET_HALT = ['monitor reset halt'];
+const JLINK_RESET_HALT = JLINK_RESET.resetHalt.map(c => `monitor ${c}`);
 
 /**
  * GDB's commands to start a launch session: reset and halt, then program,
  * from the executable or from the loadFile (a hex) when there is one
  */
-export function launchCommands(cfg: vscode.DebugConfiguration, folder: vscode.WorkspaceFolder | undefined): string[] {
+export function launchCommands(cfg: vscode.DebugConfiguration, folder: vscode.WorkspaceFolder | undefined, resetHalt = RESET_HALT): string[] {
     if (cfg.load === false) {
-        return ['monitor reset halt'];
+        return [...resetHalt];
     }
     const loadFile = typeof cfg.loadFile === 'string' && cfg.loadFile.trim() ? substitute(cfg.loadFile.trim(), folder) : undefined;
     // Forward slashes and quotes: GDB splits the argument like a shell (backslash escapes)
-    return ['monitor reset halt', loadFile ? `load "${loadFile.replace(/\\/g, '/')}"` : 'load'];
+    return [...resetHalt, loadFile ? `load "${loadFile.replace(/\\/g, '/')}"` : 'load'];
 }
 
 /** Whether a session's launch commands program the target */
@@ -54,13 +62,34 @@ export function sessionLoads(configuration: vscode.DebugConfiguration): boolean 
     return configuration.request !== 'attach' && Array.isArray(commands) && commands.some(c => typeof c === 'string' && /^load(\s|$)/.test(c));
 }
 
+/**
+ * Cortex-Debug's RTT (over OpenOCD or J-Link) when the firmware has the
+ * control block and RTT is wanted: sets out.rttConfig, returns the terminal's label
+ */
+function cortexRtt(folder: vscode.WorkspaceFolder | undefined, cfg: vscode.DebugConfiguration, out: vscode.DebugConfiguration, label: string): string | undefined {
+    const open = typeof cfg.openRtt === 'boolean' ? cfg.openRtt : config(folder).get<boolean>('rtt.openOnDebug', true);
+    if (out.rttConfig !== undefined || !open || typeof cfg.executable !== 'string') {
+        return undefined;
+    }
+    try {
+        if (elfHasSymbol(fs.readFileSync(substitute(cfg.executable, folder)), '_SEGGER_RTT')) {
+            out.rttConfig = { enabled: true, address: 'auto', decoders: [{ label, port: 0, type: 'console' }] };
+            return label;
+        }
+    } catch {
+        // Not built yet: GDB says so
+    }
+    return undefined;
+}
+
 export class DebugSupport implements vscode.Disposable {
     private readonly sessions = new Map<string, vscode.DebugSession>();
     /** Sessions that opened our RTT terminal: the key of its debugger */
     private readonly rttOpened = new Map<string, string>();
     private readonly disposables: vscode.Disposable[] = [];
 
-    constructor(private readonly manager: DeviceManager, private readonly terminals: Terminals, private readonly usb: UsbSupport) {
+    constructor(private readonly manager: DeviceManager, private readonly terminals: Terminals, private readonly usb: UsbSupport,
+        private readonly jlink: JLinkSupport) {
         this.disposables.push(
             vscode.debug.registerDebugConfigurationProvider('gdb-esp32', {
                 // A new launch.json: the files picked from the project, no placeholder to edit
@@ -121,7 +150,7 @@ export class DebugSupport implements vscode.Disposable {
     sessionFor(device: Device): vscode.DebugSession | undefined {
         for (const session of this.sessions.values()) {
             const mark = session.configuration.gdbEsp32 as SessionMark;
-            if (mark.transport === 'usb') {
+            if (isLocalProbe(mark.transport)) {
                 continue;
             }
             if (deviceKey(mark.host) === device.key || (device.address && mark.address === device.address)) {
@@ -137,8 +166,8 @@ export class DebugSupport implements vscode.Disposable {
             return;
         }
         this.sessions.set(session.id, session);
-        if (mark.transport === 'usb') {
-            return;  // RTT is Cortex-Debug's own over OpenOCD
+        if (isLocalProbe(mark.transport)) {
+            return;  // RTT is Cortex-Debug's own over OpenOCD / J-Link
         }
         const open = session.configuration.gdbEsp32OpenRtt ?? config(session.workspaceFolder).get<boolean>('rtt.openOnDebug', true);
         if (open) {
@@ -184,9 +213,12 @@ export class DebugSupport implements vscode.Disposable {
             return undefined;
         }
         cfg = checked;
-        const transport = cfg.transport === 'usb' || cfg.transport === 'network' ? cfg.transport : this.manager.transport;
+        const transport: Transport = cfg.transport === 'usb' || cfg.transport === 'network' || cfg.transport === 'jlink' ? cfg.transport : this.manager.transport;
         if (transport === 'usb') {
             return this.resolveUsb(folder, cfg);
+        }
+        if (transport === 'jlink') {
+            return this.resolveJlink(folder, cfg);
         }
         let device: Device | undefined;
         if (typeof cfg.device === 'string' && cfg.device.trim()) {
@@ -243,12 +275,12 @@ export class DebugSupport implements vscode.Disposable {
         if (!options) {
             return undefined;
         }
-        if (this.usbSession()) {
+        if (this.probeSession('usb')) {
             void vscode.window.showErrorMessage(t('A debug session already uses the USB debugger: stop it first.'));
             return undefined;
         }
         const out: vscode.DebugConfiguration = { ...cfg, type: 'cortex-debug', servertype: 'openocd' };
-        for (const key of [...OWN_KEYS, 'transport', 'openocdTarget']) {
+        for (const key of [...OWN_KEYS, 'transport', 'openocdTarget', 'jlinkDevice']) {
             delete out[key];
         }
         out.cwd ??= folder?.uri.fsPath;
@@ -269,19 +301,56 @@ export class DebugSupport implements vscode.Disposable {
             delete out.liveWatch;
         }
         // RTT through OpenOCD when the firmware has the control block (Cortex-Debug finds its address)
-        const open = typeof cfg.openRtt === 'boolean' ? cfg.openRtt : config(folder).get<boolean>('rtt.openOnDebug', true);
-        let rttTerminal: string | undefined;
-        if (out.rttConfig === undefined && open && typeof cfg.executable === 'string') {
-            try {
-                if (elfHasSymbol(fs.readFileSync(substitute(cfg.executable, folder)), '_SEGGER_RTT')) {
-                    out.rttConfig = { enabled: true, address: 'auto', decoders: [{ label: USB_RTT_LABEL, port: 0, type: 'console' }] };
-                    rttTerminal = USB_RTT_LABEL;
-                }
-            } catch {
-                // Not built yet: GDB says so
-            }
-        }
+        const rttTerminal = cortexRtt(folder, cfg, out, USB_RTT_LABEL);
         out.gdbEsp32 = { transport: 'usb', host: 'usb', port: 0, address: '', rttTerminal } as SessionMark;
+        return out;
+    }
+
+    /**
+     * With a J-Link: Cortex-Debug starts SEGGER's GDB server for the device
+     * and shows RTT in its own terminal when the firmware has it
+     */
+    private async resolveJlink(folder: vscode.WorkspaceFolder | undefined, cfg: vscode.DebugConfiguration): Promise<vscode.DebugConfiguration | undefined> {
+        const tools = await this.jlink.ensureTools();
+        if (!tools) {
+            return undefined;
+        }
+        const options = await this.jlink.ensureOptions({ device: typeof cfg.jlinkDevice === 'string' ? cfg.jlinkDevice : undefined });
+        if (!options) {
+            return undefined;
+        }
+        if (this.probeSession('jlink')) {
+            void vscode.window.showErrorMessage(t('A debug session already uses the J-Link: stop it first.'));
+            return undefined;
+        }
+        const out: vscode.DebugConfiguration = { ...cfg, type: 'cortex-debug', servertype: 'jlink' };
+        // Our "device" is the network debugger: Cortex-Debug's is the chip
+        for (const key of [...OWN_KEYS, 'transport', 'openocdTarget', 'jlinkDevice']) {
+            delete out[key];
+        }
+        out.device = options.device;
+        out.interface ??= 'swd';
+        if (options.serial && out.serialNumber === undefined) {
+            out.serialNumber = options.serial;
+        }
+        out.cwd ??= folder?.uri.fsPath;
+        if (!tools.gdbServerPrefix && !out.serverpath) {
+            out.serverpath = tools.gdbServer;
+        }
+        out.serverArgs = ['-speed', String(options.speed), ...(Array.isArray(cfg.serverArgs) ? cfg.serverArgs : [])];
+        if (cfg.request !== 'attach') {
+            out.overrideLaunchCommands ??= launchCommands(cfg, folder, JLINK_RESET_HALT);
+        }
+        out.overrideRestartCommands ??= [...JLINK_RESET_HALT];
+        out.overrideResetCommands ??= [...JLINK_RESET_HALT];
+        if (cfg.liveWatch === undefined || cfg.liveWatch === true) {
+            out.liveWatch = { enabled: true, samplesPerSecond: 4 };
+        } else if (cfg.liveWatch === false) {
+            delete out.liveWatch;
+        }
+        // RTT through SEGGER's GDB server when the firmware has the control block
+        const rttTerminal = cortexRtt(folder, cfg, out, JLINK_RTT_LABEL);
+        out.gdbEsp32 = { transport: 'jlink', host: 'jlink', port: 0, address: '', rttTerminal } as SessionMark;
         return out;
     }
 
@@ -338,10 +407,10 @@ export class DebugSupport implements vscode.Disposable {
         return updated;
     }
 
-    /** Our running debug session over USB, if any (OpenOCD holds the probe then) */
-    usbSession(): vscode.DebugSession | undefined {
+    /** Our running debug session with this probe on this computer, if any (it holds the probe then) */
+    probeSession(transport: 'usb' | 'jlink'): vscode.DebugSession | undefined {
         for (const session of this.sessions.values()) {
-            if ((session.configuration.gdbEsp32 as SessionMark).transport === 'usb') {
+            if ((session.configuration.gdbEsp32 as SessionMark).transport === transport) {
                 return session;
             }
         }

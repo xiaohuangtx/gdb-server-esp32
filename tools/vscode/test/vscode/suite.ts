@@ -476,6 +476,95 @@ it('USB: picking a network debugger switches back', async api => {
     await waitFor('the network status bar', () => /STM32F4/.test(barLabel(api.statusBar.item)) || undefined);
 });
 
+// ---------------------------------------------------------------- J-Link (fake SEGGER tools, see run.ts)
+
+function jlinkLog(): any[] {
+    const file = process.env.FAKE_JLINK_LOG!;
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
+}
+
+it('J-Link: chosen, the status bar and views say so', async api => {
+    await api.manager.setTransport('jlink');
+    assert.strictEqual(api.statusBar.item.text, '$(debug-alt)');
+    assert.strictEqual(barLabel(api.statusBar.item), 'GDB-ESP32: J-Link · STM32F407VG');
+    const roots = api.devicesView.getChildren();
+    assert.strictEqual(roots[0].kind, 'jlink');
+    const rows = api.devicesView.getChildren(roots[0]).map(n => api.devicesView.getTreeItem(n));
+    assert.ok(rows.some(r => r.description === 'STM32F407VG'));
+    const actions = api.actionsView.getChildren().map(a => api.actionsView.getTreeItem(a).command!.command);
+    assert.deepStrictEqual(actions, ['gdbEsp32.flash', 'gdbEsp32.selectDebugFiles', 'gdbEsp32.selectSvdFile', 'gdbEsp32.reset', 'gdbEsp32.resetHalt', 'gdbEsp32.selectJlinkDevice', 'gdbEsp32.openSettings']);
+});
+
+it('J-Link: a gdb-esp32 configuration becomes a cortex-debug one for J-Link', async () => {
+    let captured: vscode.DebugConfiguration | undefined;
+    const capture = vscode.debug.registerDebugConfigurationProvider('cortex-debug', {
+        resolveDebugConfiguration(_folder, cfg) {
+            captured = cfg;
+            return undefined;
+        },
+    });
+    try {
+        await vscode.debug.startDebugging(vscode.workspace.workspaceFolders![0], {
+            type: 'gdb-esp32', request: 'launch', name: 'jlink', executable: '${workspaceFolder}/build/app.elf',
+        });
+        await waitFor('the resolved configuration', () => captured);
+    } finally {
+        capture.dispose();
+    }
+    const c = captured!;
+    assert.strictEqual(c.servertype, 'jlink');
+    assert.strictEqual(c.device, 'STM32F407VG', 'the chip, not our network "device"');
+    assert.strictEqual(c.interface, 'swd');
+    assert.deepStrictEqual(c.serverArgs, ['-speed', '4000']);
+    assert.deepStrictEqual(c.overrideLaunchCommands, ['monitor reset', 'monitor halt', 'load']);
+    assert.deepStrictEqual(c.overrideResetCommands, ['monitor reset', 'monitor halt']);
+    assert.strictEqual(c.gdbTarget, undefined);
+    assert.strictEqual(c.gdbEsp32.transport, 'jlink');
+    assert.strictEqual(c.transport, undefined);
+    assert.strictEqual(c.jlinkDevice, undefined);
+});
+
+it('J-Link: flashes through Commander after checking over the GDB server, verified', async () => {
+    const before = jlinkLog().length;
+    const folder = vscode.workspace.workspaceFolders![0].uri.fsPath;
+    await vscode.commands.executeCommand('gdbEsp32.flash', vscode.Uri.file(path.join(folder, 'build', 'app.hex')));
+    const entries = jlinkLog().slice(before);
+    const server: string[] = entries.find(e => e.tool === 'gdbserver')!.args;
+    assert.strictEqual(server[server.indexOf('-device') + 1], 'STM32F407VG');
+    assert.ok(entries.some(e => e.packet === 'm8000000,4'), 'read protection checked');
+    const commands: string[] = entries.filter(e => e.command).map(e => e.command.split(' ')[0]);
+    assert.deepStrictEqual(commands.filter(c => c !== 'verifybin'), ['r', 'h', 'loadfile', 'r', 'g', 'exit']);
+    assert.ok(commands.includes('verifybin'), 'verified');
+});
+
+it('J-Link: protected ranges cannot be checked: nothing is flashed', async () => {
+    const cfg = vscode.workspace.getConfiguration('gdbEsp32');
+    await cfg.update('flash.keepRanges', ['0x08000000-0x08000400'], vscode.ConfigurationTarget.Workspace);
+    try {
+        const before = jlinkLog().length;
+        const folder = vscode.workspace.workspaceFolders![0].uri.fsPath;
+        await vscode.commands.executeCommand('gdbEsp32.flash', vscode.Uri.file(path.join(folder, 'build', 'app.hex')));
+        const entries = jlinkLog().slice(before);
+        assert.ok(entries.some(e => e.tool === 'gdbserver'), 'checked first');
+        assert.ok(!entries.some(e => e.command?.startsWith('loadfile')), 'not programmed');
+    } finally {
+        await cfg.update('flash.keepRanges', undefined, vscode.ConfigurationTarget.Workspace);
+    }
+});
+
+it('J-Link: resets through Commander', async () => {
+    const before = jlinkLog().length;
+    await vscode.commands.executeCommand('gdbEsp32.resetHalt');
+    const commands = jlinkLog().slice(before).filter(e => e.command).map(e => e.command);
+    assert.deepStrictEqual(commands, ['exec SetRestartOnClose = 0', 'r', 'h', 'exit'], 'stays halted after Commander exits');
+});
+
+it('J-Link: picking a network debugger switches back', async api => {
+    await api.manager.use({ host: '127.0.0.1', port: ports.gdb });
+    assert.strictEqual(api.manager.transport, 'network');
+    await waitFor('the network status bar', () => /STM32F4/.test(barLabel(api.statusBar.item)) || undefined);
+});
+
 export async function run(): Promise<void> {
     const extension = vscode.extensions.getExtension<Api>('xiaohuangtx.gdb-esp32');
     assert.ok(extension, 'extension installed');

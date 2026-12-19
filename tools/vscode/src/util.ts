@@ -79,3 +79,21 @@ export function formatBytes(n: number): string {
 export function config(scope?: vscode.ConfigurationScope): vscode.WorkspaceConfiguration {
     return vscode.workspace.getConfiguration('gdbEsp32', scope ?? vscode.workspace.workspaceFolders?.[0]);
 }
+
+/** An executable on the PATH, as the shell would find it */
+export function which(name: string): string | undefined {
+    const exts = process.platform === 'win32' ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';').map(e => e.toLowerCase()) : [''];
+    for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+        for (const ext of exts) {
+            const file = path.join(dir, name + ext);
+            try {
+                if (fs.statSync(file).isFile()) {
+                    return file;
+                }
+            } catch {
+                // Not there
+            }
+        }
+    }
+    return undefined;
+}

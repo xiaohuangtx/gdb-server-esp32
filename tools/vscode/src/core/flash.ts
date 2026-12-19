@@ -3,13 +3,14 @@
  * sectors that already hold the data (incremental load), then qCRC checks
  * every segment. The checks before it follow gdbs.py cmd_flash().
  */
-import { FlashRegion, RspClient, RspReadError, escapeBinary as escapeForWrite, gdbCrc32 } from './rsp';
+import { FlashRegion, RspClient, RspReadError, RspUnsupported, escapeBinary as escapeForWrite, gdbCrc32 } from './rsp';
 import { Segment, imageSize } from './image';
 
 export type FlashErrorCode =
     | 'no-driver'          // No flash driver (an FLM is needed)
     | 'outside-flash'      // A segment is not in the flash
     | 'keep'               // Would erase a protected range
+    | 'keep-unchecked'     // Protected ranges set, but the GDB server tells no sectors to check them against
     | 'no-target'          // Neither the flash nor the CPUID can be read
     | 'read-protected'     // The flash cannot be read, the CPUID can: RDP
     | 'erase'
@@ -129,14 +130,25 @@ export function keepViolations(segments: Segment[], regions: FlashRegion[], keep
 }
 
 export interface FlashProgress {
-    phase: 'check' | 'erase' | 'write' | 'verify' | 'reset';
+    phase: 'check' | 'erase' | 'write' | 'program' | 'verify' | 'reset';  // program: all at once, no byte count (J-Link Commander)
     done: number;   // Bytes written so far (write phase)
     total: number;
 }
 
+/** The GDB server's monitor commands to reset (halted / running) */
+export interface ResetCommands {
+    resetHalt: string[];
+    resetRun: string[];
+}
+
+/** The debugger's and OpenOCD's */
+export const DEFAULT_RESET: ResetCommands = { resetHalt: ['reset halt'], resetRun: ['reset run'] };
+
 export interface FlashOptions {
     keep?: Array<[number, number]>;
     reset?: boolean;
+    /** Monitor commands to reset with: DEFAULT_RESET when not given */
+    monitor?: ResetCommands;
     onProgress?: (progress: FlashProgress) => void;
     isCancelled?: () => boolean;
 }
@@ -145,6 +157,32 @@ export interface FlashResult {
     bytes: number;
     ms: number;
     reset: boolean;
+}
+
+/**
+ * Throws FlashError no-target / read-protected when the image's first address
+ * cannot be read: read protection when the CPUID still can be
+ */
+export async function checkReadable(rsp: RspClient, segments: Segment[]): Promise<void> {
+    // Read protection: the flash cannot be read but the CPUID can
+    try {
+        // >>> 0: & gives a signed result, 0x90000000 (QSPI) would go out as "m-70000000"
+        await rsp.read((segments[0].addr & ~3) >>> 0, 4);
+    } catch (error) {
+        // Only an error answer says the address cannot be read (a timeout says nothing)
+        if (!(error instanceof RspReadError)) {
+            throw error;
+        }
+        try {
+            await rsp.read(0xe000ed00, 4);
+        } catch (cpuid) {
+            if (!(cpuid instanceof RspReadError)) {
+                throw cpuid;
+            }
+            throw new FlashError('no-target', 'the target does not answer (CPUID cannot be read either)');
+        }
+        throw new FlashError('read-protected', `the flash at ${hex8(segments[0].addr)} cannot be read but the CPUID can: read protection (RDP)?`, segments[0].addr);
+    }
 }
 
 /** Checks, then programs over an open (controlling) connection */
@@ -166,27 +204,12 @@ export async function programFlash(rsp: RspClient, segments: Segment[], options:
             throw new FlashError('keep', bad.map(b => `${hex8(b.lo)}-${hex8(b.hi)} in ${hex8(b.keepLo)}-${hex8(b.keepHi)}`).join('; '), bad[0].lo);
         }
     }
-    // Read protection: the flash cannot be read but the CPUID can
-    try {
-        // >>> 0: & gives a signed result, 0x90000000 (QSPI) would go out as "m-70000000"
-        await rsp.read((segments[0].addr & ~3) >>> 0, 4);
-    } catch (error) {
-        // Only an error answer says the address cannot be read (a timeout says nothing)
-        if (!(error instanceof RspReadError)) {
-            throw error;
-        }
-        try {
-            await rsp.read(0xe000ed00, 4);
-        } catch (cpuid) {
-            if (!(cpuid instanceof RspReadError)) {
-                throw cpuid;
-            }
-            throw new FlashError('no-target', 'the target does not answer (CPUID cannot be read either)');
-        }
-        throw new FlashError('read-protected', `the flash at ${hex8(segments[0].addr)} cannot be read but the CPUID can: read protection (RDP)?`, segments[0].addr);
-    }
+    await checkReadable(rsp, segments);
     checkCancel();
-    await rsp.monitor('reset halt');
+    const monitor = options.monitor ?? DEFAULT_RESET;
+    for (const command of monitor.resetHalt) {
+        await rsp.monitor(command);
+    }
     progress('erase');
     for (const [lo, hi] of ranges) {
         checkCancel();
@@ -219,16 +242,33 @@ export async function programFlash(rsp: RspClient, segments: Segment[], options:
         throw new FlashError('done', `programming failed (vFlashDone: ${finish})`);
     }
     progress('verify', total);
+    let crcSupported = true;
     for (const segment of segments) {
-        const crc = await rsp.crc(segment.addr, segment.data.length);
-        if (crc !== gdbCrc32(segment.data)) {
+        let same: boolean;
+        if (crcSupported) {
+            try {
+                same = await rsp.crc(segment.addr, segment.data.length) === gdbCrc32(segment.data);
+            } catch (error) {
+                if (!(error instanceof RspUnsupported)) {
+                    throw error;
+                }
+                // No qCRC (J-Link's GDB server): read it back
+                crcSupported = false;
+                same = (await rsp.read(segment.addr, segment.data.length)).equals(segment.data);
+            }
+        } else {
+            same = (await rsp.read(segment.addr, segment.data.length)).equals(segment.data);
+        }
+        if (!same) {
             throw new FlashError('verify', `verify failed: ${segment.data.length} bytes at ${hex8(segment.addr)} differ from the image`, segment.addr);
         }
     }
     const reset = options.reset !== false;
     if (reset) {
         progress('reset', total);
-        await rsp.monitor('reset run');
+        for (const command of monitor.resetRun) {
+            await rsp.monitor(command);
+        }
     }
     return { bytes: total, ms: Date.now() - start, reset };
 }
