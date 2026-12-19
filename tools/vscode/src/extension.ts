@@ -81,9 +81,11 @@ export function activate(context: vscode.ExtensionContext): Api {
     // J-Link: SEGGER's tools drive it; the chip's device name is asked for once
     const useJlink = async () => {
         await manager.setTransport('jlink');
-        if (!jlink.device()) {
-            await jlink.pickDevice();
+        if (!jlink.device() && !await jlink.pickDevice()) {
+            return;
         }
+        // Not silent: whether a J-Link is plugged in, which one is used
+        await jlink.checkProbe();
     };
     register('gdbEsp32.selectDevice', () => pickDevice(manager, { onUsb: useUsb, onJlink: useJlink }));
     register('gdbEsp32.useUsb', useUsb);

@@ -586,6 +586,22 @@ it('J-Link: resets through Commander', async () => {
     assert.deepStrictEqual(commands, ['exec SetRestartOnClose = 0', 'r', 'h', 'exit'], 'stays halted after Commander exits');
 });
 
+it('J-Link: choosing it looks for the J-Link (not silent without one)', async api => {
+    let before = jlinkLog().length;
+    await vscode.commands.executeCommand('gdbEsp32.useJlink');
+    assert.strictEqual(api.manager.transport, 'jlink');
+    assert.deepStrictEqual(jlinkLog().slice(before).filter(e => e.command).map(e => e.command), ['ShowEmuList USB', 'exit']);
+    // None plugged in: a warning that waits for "Retry", so not awaited
+    process.env.FAKE_JLINK_FAIL = 'no-probe';
+    try {
+        before = jlinkLog().length;
+        void vscode.commands.executeCommand('gdbEsp32.useJlink');
+        await waitFor('the J-Links listed', () => jlinkLog().slice(before).some(e => e.command === 'exit') || undefined);
+    } finally {
+        delete process.env.FAKE_JLINK_FAIL;
+    }
+});
+
 it('J-Link: picking a network debugger switches back', async api => {
     await api.manager.use({ host: '127.0.0.1', port: ports.gdb });
     assert.strictEqual(api.manager.transport, 'network');

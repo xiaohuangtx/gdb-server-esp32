@@ -312,6 +312,35 @@ export async function exportDeviceList(tools: JLinkTools): Promise<JLinkDevice[]
     }
 }
 
+/** A J-Link plugged in by USB, as Commander's ShowEmuList tells */
+export interface JLinkProbe {
+    serial: string;
+    product: string;
+}
+
+/** "J-Link[0]: Connection: USB, Serial number: 678839261, ProductName: J-Link-OB-STM32F072, Nickname: <not set>" */
+export function parseEmuList(output: string): JLinkProbe[] {
+    const probes: JLinkProbe[] = [];
+    for (const m of output.matchAll(/J-Link\[\d+\]:\s*Connection:\s*USB,\s*Serial number:\s*(\d+),\s*ProductName:\s*([^,\r\n]+)/g)) {
+        probes.push({ serial: m[1], product: m[2].trim() });
+    }
+    return probes;
+}
+
+/** The J-Links plugged in (Commander only looks at USB: no target, no device needed) */
+export async function listProbes(tools: JLinkTools): Promise<JLinkProbe[]> {
+    const script = writeScript(['ShowEmuList USB', 'exit']);
+    try {
+        const result = await run(tools.commander, [...(tools.commanderPrefix ?? []), '-NoGui', '1', '-CommandFile', script.file], 20000);
+        if (result.timedOut) {
+            throw new JLinkError('J-Link Commander did not list the J-Links in 20 s', result.output);
+        }
+        return parseEmuList(result.output);
+    } finally {
+        script.remove();
+    }
+}
+
 /** A name prefix to look for, from a flash driver name the network status gave ("STM32F4" -> "STM32F4") */
 export function suggestPrefix(flashDriver: string | undefined): string | undefined {
     return /^(STM32[A-Z]\d|GD32[A-Z]\d+)/i.exec(flashDriver ?? '')?.[1]?.toUpperCase();

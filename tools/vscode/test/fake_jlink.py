@@ -7,7 +7,7 @@
       halt / go; says "Waiting for GDB connection..." and exits after the
       GDB connection detaches (-singlerun)
   commander <JLink.exe args> -CommandFile <file>
-      runs the script's commands: r h g loadfile verifybin ExpDevList exit.
+      runs the script's commands: r h g loadfile verifybin ExpDevList ShowEmuList exit.
       loadfile takes Intel HEX into a memory; verifybin compares a .bin with it
 
 FAKE_JLINK_LOG: a file it appends JSON lines to: {"tool", "args"}, the GDB
@@ -16,6 +16,7 @@ FAKE_JLINK_FAIL=no-probe | unknown-device: fails as the tools do. With
 unknown-device Commander then waits (as the real one does) until killed.
 FAKE_JLINK_MEMMAP=1: the GDB server serves the memory map and qCRC after all.
 FAKE_JLINK_VERIFY=fail: verifybin finds a difference.
+FAKE_JLINK_PROBES=n: ShowEmuList lists n J-Links (default 1, 0 with no-probe).
 """
 
 import json
@@ -160,6 +161,12 @@ def commander(args):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(DEVICES)
             say("Opening text file for writing... [%s]\n" % path)
+            continue
+        if word == "showemulist":
+            # No connection needed; FAKE_JLINK_PROBES: how many (default 1, 0 with no-probe)
+            count = int(os.environ.get("FAKE_JLINK_PROBES", "0" if FAIL == "no-probe" else "1"))
+            for i in range(count):
+                say("J-Link[%d]: Connection: USB, Serial number: %d, ProductName: J-Link-OB-STM32F072, Nickname: <not set>\n" % (i, 678839261 + i))
             continue
         if not connected:
             say("J-Link connection not established yet but required for command.\n")

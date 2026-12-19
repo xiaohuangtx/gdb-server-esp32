@@ -8,8 +8,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
-    GDB_SERVER_NAME, JLinkDevice, JLinkError, JLinkOptions, JLinkTools, defaultDirs, diagnose, exportDeviceList, getVersion,
-    resetCommands, runCommander, suggestPrefix, toolsIn, versionOk,
+    GDB_SERVER_NAME, JLinkDevice, JLinkError, JLinkOptions, JLinkProbe, JLinkTools, defaultDirs, diagnose, exportDeviceList, getVersion,
+    listProbes, resetCommands, runCommander, suggestPrefix, toolsIn, versionOk,
 } from './core/jlink';
 import { DeviceManager } from './device';
 import { substitute } from './firmware';
@@ -220,6 +220,54 @@ export class JLinkSupport {
             default:
                 return t('J-Link failed: {0}', line || error.message);
         }
+    }
+
+    /**
+     * After switching to J-Link: says whether one is plugged in (and which
+     * one is used), so that choosing it is never silent. Several plugged in,
+     * or the one of gdbEsp32.jlink.serial missing: the user picks one.
+     */
+    async checkProbe(): Promise<void> {
+        const tools = await this.ensureTools();
+        if (!tools) {
+            return;
+        }
+        let probes: JLinkProbe[];
+        try {
+            probes = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: t('Looking for the J-Link…') },
+                () => listProbes(tools));
+        } catch (error) {
+            void vscode.window.showWarningMessage(t('Cannot list the J-Links: {0}', this.describe(error)));
+            return;
+        }
+        if (probes.length === 0) {
+            const retry = t('Retry');
+            const choice = await vscode.window.showWarningMessage(
+                t('No J-Link is plugged in: plug it in by USB (its driver comes with the J-Link Software Pack) and retry.'), retry);
+            if (choice === retry) {
+                await this.checkProbe();
+            }
+            return;
+        }
+        const serial = config().get<string>('jlink.serial', '').trim();
+        let probe = serial ? probes.find(p => p.serial === serial) : probes.length === 1 ? probes[0] : undefined;
+        if (!probe) {
+            const items = probes.map(p => ({ label: p.product, description: `S/N ${p.serial}`, probe: p }));
+            const picked = await vscode.window.showQuickPick(items, {
+                title: t('Which J-Link?'),
+                placeHolder: serial ? t('The J-Link of gdbEsp32.jlink.serial ({0}) is not plugged in', serial) : t('Several J-Links are plugged in'),
+            });
+            if (!picked) {
+                return;
+            }
+            probe = picked.probe;
+            // The probe belongs to this computer, not to the project
+            await config().update('jlink.serial', probes.length > 1 ? probe.serial : undefined, vscode.ConfigurationTarget.Global);
+        }
+        const device = this.device();
+        void vscode.window.showInformationMessage(device
+            ? t('Using {0} (S/N {1}) for {2}.', probe.product, probe.serial, device)
+            : t('Using {0} (S/N {1}).', probe.product, probe.serial));
     }
 
     async reset(halt: boolean): Promise<void> {

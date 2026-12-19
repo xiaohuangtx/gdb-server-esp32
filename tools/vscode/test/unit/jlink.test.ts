@@ -7,7 +7,7 @@ import { FlashError, checkReadable, programFlash } from '../../src/core/flash';
 import { parseIntelHex, toIntelHex } from '../../src/core/image';
 import {
     JLINK_RESET, JLinkError, JLinkTools, commanderArgs, resetCommands, defaultDirs, diagnose, exportDeviceList, flashCommands, gdbServerArgs,
-    getVersion, parseDeviceList, parseVersion, runCommander, startGdbServer, suggestPrefix, versionOk,
+    getVersion, listProbes, parseDeviceList, parseEmuList, parseVersion, runCommander, startGdbServer, suggestPrefix, versionOk,
 } from '../../src/core/jlink';
 import { RspClient } from '../../src/core/rsp';
 import { ROOT, python } from './helpers';
@@ -165,4 +165,18 @@ test('J-Link Commander: program and verify; failures; an unknown device does not
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
+}));
+
+test('J-Link: the probes plugged in (ShowEmuList, no connection)', () => withEnv({}, async read => {
+    // V9.64's output with one plugged in
+    assert.deepStrictEqual(parseEmuList('J-Link>ShowEmuList USB\r\nJ-Link[0]: Connection: USB, Serial number: 678839261, ProductName: J-Link-OB-STM32F072, Nickname: <not set>\r\n'),
+        [{ serial: '678839261', product: 'J-Link-OB-STM32F072' }]);
+    assert.deepStrictEqual(parseEmuList('J-Link>ShowEmuList USB\r\n\r\nScript processing completed.\r\n'), []);
+    assert.deepStrictEqual((await listProbes(fake)).map(p => p.serial), ['678839261']);
+    process.env.FAKE_JLINK_PROBES = '2';
+    assert.deepStrictEqual((await listProbes(fake)).map(p => p.serial), ['678839261', '678839262']);
+    delete process.env.FAKE_JLINK_PROBES;
+    process.env.FAKE_JLINK_FAIL = 'no-probe';
+    assert.deepStrictEqual(await listProbes(fake), []);
+    assert.ok(read().filter(e => e.command).every(e => e.command === 'ShowEmuList USB' || e.command === 'exit'), 'nothing but the list');
 }));
