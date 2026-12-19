@@ -74,9 +74,11 @@ export function activate(context: vscode.ExtensionContext): Api {
     // USB: OpenOCD drives the debugger as a probe; the chip's target config is asked for once
     const useUsb = async () => {
         await manager.setTransport('usb');
-        if (!usb.target()) {
-            await usb.pickTarget();
+        if (!usb.target() && !await usb.pickTarget()) {
+            return;
         }
+        // Not silent: whether the debugger is plugged in and can be opened
+        await usb.checkProbe();
     };
     // J-Link: SEGGER's tools drive it; the chip's device name is asked for once
     const useJlink = async () => {

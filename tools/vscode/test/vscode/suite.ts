@@ -497,6 +497,23 @@ it('USB: resets through OpenOCD', async () => {
     assert.ok(args.includes('reset run'));
 });
 
+it('USB: choosing it looks for the debugger (not silent without one)', async api => {
+    let before = openocdLog().length;
+    await vscode.commands.executeCommand('gdbEsp32.useUsb');
+    assert.strictEqual(api.manager.transport, 'usb');
+    const args: string[] = openocdLog().slice(before).find(e => e.args)!.args;
+    assert.ok(!args.includes('-f') && args.includes('init'), 'opens the probe only, no target config');
+    // Not there: a warning that waits for "Retry", so not awaited
+    process.env.FAKE_OPENOCD_FAIL = 'no-probe';
+    try {
+        before = openocdLog().length;
+        void vscode.commands.executeCommand('gdbEsp32.useUsb');
+        await waitFor('OpenOCD run', () => openocdLog().slice(before).some(e => e.args) || undefined);
+    } finally {
+        delete process.env.FAKE_OPENOCD_FAIL;
+    }
+});
+
 it('USB: picking a network debugger switches back', async api => {
     await api.manager.use({ host: '127.0.0.1', port: ports.gdb });
     assert.strictEqual(api.manager.transport, 'network');

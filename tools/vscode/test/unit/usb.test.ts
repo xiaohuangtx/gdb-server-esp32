@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { programFlash } from '../../src/core/flash';
 import { elfHasSymbol, parseIntelHex } from '../../src/core/image';
 import {
-    OpenOcdCommand, OpenOcdError, adapterCommands, diagnose, getVersion, parseVersion, runCommands, serverPorts, startGdbServer,
+    OpenOcdCommand, OpenOcdError, adapterCommands, diagnose, findProbe, getVersion, parseProbeInfo, parseVersion, runCommands, serverPorts, startGdbServer,
     targetForFlashDriver, versionOk,
 } from '../../src/core/openocd';
 import { RspClient } from '../../src/core/rsp';
@@ -105,6 +105,23 @@ test('USB: OpenOCD failing to start is reported with its error; one-shot command
     assert.deepStrictEqual(args.slice(-6), ['-c', 'init', '-c', 'reset run', '-c', 'shutdown']);
 }));
 
+test('USB: looking for the probe only opens it, no target config', () => withLog(async read => {
+    assert.deepStrictEqual(parseProbeInfo('Info : CMSIS-DAP: Serial# = 3C8427C3A9F0\nInfo : CMSIS-DAP: FW Version = 2.1.0\n'),
+        { found: true, serial: '3C8427C3A9F0', firmware: '2.1.0' });
+    assert.strictEqual(parseProbeInfo('Error: unable to find a matching CMSIS-DAP device\n').found, false);
+    const { target: _target, ...probe } = options;
+    assert.deepStrictEqual(await findProbe(fake, probe), { serial: '3C8427C3A9F0', firmware: '2.1.0' });
+    const args: string[] = read().pop().args;
+    assert.ok(!args.includes('-f'), 'no target config');
+    assert.deepStrictEqual(args.slice(-4), ['-c', 'init', '-c', 'shutdown']);
+    process.env.FAKE_OPENOCD_FAIL = 'no-probe';
+    try {
+        await assert.rejects(findProbe(fake, probe), (e: unknown) => e instanceof OpenOcdError && diagnose(e.output).code === 'no-probe');
+    } finally {
+        delete process.env.FAKE_OPENOCD_FAIL;
+    }
+}));
+
 // The real OpenOCD, when installed: the commands must parse; without the probe it stops at finding it
 const realOpenOcd = spawnSync('openocd', ['--version'], { encoding: 'utf8' });
 test('real OpenOCD takes the adapter commands (no probe plugged in)', { skip: realOpenOcd.status !== 0 && !realOpenOcd.stderr ? 'no openocd' : false }, async () => {
@@ -118,4 +135,6 @@ test('real OpenOCD takes the adapter commands (no probe plugged in)', { skip: re
         assert.strictEqual(diagnose(e.output).code, 'no-probe', e.output);
         return true;
     });
+    await assert.rejects(findProbe(command, { speed: 1000, vidpid: 'ffff:fffe' }), (e: unknown) =>
+        e instanceof OpenOcdError && diagnose(e.output).code === 'no-probe');
 });

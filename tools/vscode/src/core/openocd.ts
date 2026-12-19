@@ -212,6 +212,38 @@ export function runCommands(command: OpenOcdCommand, o: UsbOptions, commands: st
     });
 }
 
+/** What OpenOCD says of the probe it opened: "Info : CMSIS-DAP: Serial# = ...", "... FW Version = ..." */
+export function parseProbeInfo(output: string): { found: boolean; serial?: string; firmware?: string } {
+    const serial = /CMSIS-DAP: Serial# = (\S+)/.exec(output)?.[1];
+    const firmware = /CMSIS-DAP: FW Version = (\S+)/.exec(output)?.[1];
+    return { found: Boolean(serial || firmware) || /CMSIS-DAP: Interface (?:ready|Initialised)/.test(output), serial, firmware };
+}
+
+/**
+ * Looks for the probe only: OpenOCD opens it (with the adapter options) and
+ * ends, with no target config, so the chip is not touched. Rejects with
+ * OpenOcdError when it is not there or cannot be opened.
+ */
+export function findProbe(command: OpenOcdCommand, o: Omit<UsbOptions, 'target'>, timeoutMs = 15000): Promise<{ serial?: string; firmware?: string }> {
+    const args = [...(command.prefixArgs ?? [])];
+    for (const c of adapterCommands({ ...o, target: '' })) {
+        args.push('-c', c);
+    }
+    args.push(...serverPorts('disabled'), '-c', 'init', '-c', 'shutdown');
+    return new Promise((resolve, reject) => {
+        execFile(command.path, args, { timeout: timeoutMs, windowsHide: true }, (error, stdout, stderr) => {
+            const output = `${stdout}\n${stderr}`;
+            const info = parseProbeInfo(output);
+            // Opened is enough: without a target OpenOCD may still complain afterwards
+            if (info.found) {
+                resolve({ serial: info.serial, firmware: info.firmware });
+            } else {
+                reject(new OpenOcdError(diagnose(output).line || error?.message || 'OpenOCD did not open the probe', output));
+            }
+        });
+    });
+}
+
 /** Families of the debugger's built-in flash drivers -> OpenOCD target configs */
 const FAMILY_TARGETS: Record<string, string> = {
     STM32F0: 'target/stm32f0x.cfg', STM32F1: 'target/stm32f1x.cfg', STM32F2: 'target/stm32f2x.cfg',

@@ -7,7 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
-    DEFAULT_VIDPID, OpenOcdCommand, OpenOcdError, UsbOptions, diagnose, getVersion, runCommands,
+    DEFAULT_VIDPID, OpenOcdCommand, OpenOcdError, UsbOptions, diagnose, findProbe, getVersion, runCommands,
     targetForFlashDriver, versionOk,
 } from './core/openocd';
 import { DeviceManager } from './device';
@@ -98,9 +98,13 @@ export class UsbSupport {
         if (!target) {
             return undefined;
         }
+        return { target, ...this.probeOptions() };
+    }
+
+    /** The adapter options: which probe, its clock */
+    probeOptions(): Omit<UsbOptions, 'target'> {
         const cfg = config();
         return {
-            target,
             speed: cfg.get<number>('usb.speed', 4000),
             vidpid: cfg.get<string>('usb.vidpid', DEFAULT_VIDPID).trim() || undefined,
             serial: cfg.get<string>('usb.serial', '').trim() || undefined,
@@ -189,6 +193,36 @@ export class UsbSupport {
                 return t('The target does not answer over SWD: check the wiring, power and common ground, lower gdbEsp32.usb.speed; a compatible chip may need gdbEsp32.usb.cputapid. ({0})', line);
             default:
                 return t('OpenOCD failed: {0}', line || error.message);
+        }
+    }
+
+    /**
+     * After switching to USB: says whether the debugger is plugged in (and
+     * can be opened), so that choosing it is never silent. Only opens the
+     * probe: the target is not touched.
+     */
+    async checkProbe(): Promise<void> {
+        const command = await this.ensureOpenOcd();
+        if (!command) {
+            return;
+        }
+        try {
+            const probe = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: t('Looking for the USB debugger…') },
+                () => findProbe(command, this.probeOptions()));
+            const target = config().get<string>('usb.target', '').trim();
+            const name = probe.serial ? t('the USB debugger (S/N {0})', probe.serial) : t('the USB debugger');
+            void vscode.window.showInformationMessage(target
+                ? t('Using {0}, target config {1}.', name, path.basename(target))
+                : t('Using {0}.', name));
+        } catch (error) {
+            const retry = t('Retry');
+            const show = t('Show OpenOCD output');
+            const choice = await vscode.window.showWarningMessage(this.describe(error), retry, show);
+            if (choice === retry) {
+                await this.checkProbe();
+            } else if (choice === show) {
+                this.output.show(true);
+            }
         }
     }
 

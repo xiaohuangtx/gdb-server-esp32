@@ -43,6 +43,7 @@ def main(args):
         sys.stderr.write("Error: unable to find a matching CMSIS-DAP device\n")
         sys.stderr.flush()
         return 1
+    sys.stderr.write("Info : CMSIS-DAP: Serial# = 3C8427C3A9F0\nInfo : CMSIS-DAP: FW Version = 2.1.0\nInfo : CMSIS-DAP: Interface ready\n")
     # "gdb port N", or as the extension sends it: "if {[catch {gdb port N}]} {gdb_port N}"
     port = next((m.group(1) for m in (re.search(r"gdb[ _]port (\w+)", c) for c in commands) if m), "3333")
     if port == "disabled":
