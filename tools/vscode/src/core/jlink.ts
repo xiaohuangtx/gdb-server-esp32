@@ -193,11 +193,12 @@ export async function runCommander(tools: JLinkTools, o: JLinkOptions, commands:
         const timeoutMs = options.timeoutMs ?? 60000;
         const result = await run(tools.commander, [...(tools.commanderPrefix ?? []), ...commanderArgs(o), '-CommandFile', script.file],
             timeoutMs, options.onOutput);
+        // Killed at the timeout: its exit code is null, its last line just what it was doing
+        if (result.timedOut && !result.fatal) {
+            throw new JLinkError(`J-Link Commander did not finish in ${timeoutMs / 1000} s`, result.output);
+        }
         if (result.fatal || result.code !== 0) {
             throw new JLinkError(diagnose(result.output).line || `J-Link Commander exited with ${result.code}`, result.output);
-        }
-        if (result.timedOut) {
-            throw new JLinkError(`J-Link Commander did not finish in ${timeoutMs / 1000} s`, result.output);
         }
         return result.output;
     } finally {
@@ -217,10 +218,15 @@ export async function startGdbServer(tools: JLinkTools, o: JLinkOptions,
         { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     let exited = false;
-    const exitPromise = new Promise<void>(resolve => child.once('exit', () => {
-        exited = true;
-        resolve();
-    }));
+    // Exited, or never started (spawn failed: "error" without "exit"; stop() would wait forever)
+    const exitPromise = new Promise<void>(resolve => {
+        const done = () => {
+            exited = true;
+            resolve();
+        };
+        child.once('exit', done);
+        child.once('error', done);
+    });
     const onData = (chunk: Buffer) => {
         const text = chunk.toString();
         output += text;

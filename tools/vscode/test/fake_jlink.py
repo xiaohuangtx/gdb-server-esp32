@@ -12,7 +12,7 @@
 
 FAKE_JLINK_LOG: a file it appends JSON lines to: {"tool", "args"}, the GDB
 packets ({"packet"}) and Commander's commands ({"command"}).
-FAKE_JLINK_FAIL=no-probe | unknown-device: fails as the tools do. With
+FAKE_JLINK_FAIL=no-probe | unknown-device | hang: fails as the tools do (hang: loadfile never ends). With
 unknown-device Commander then waits (as the real one does) until killed.
 FAKE_JLINK_MEMMAP=1: the GDB server serves the memory map and qCRC after all.
 FAKE_JLINK_VERIFY=fail: verifybin finds a difference.
@@ -182,6 +182,10 @@ def commander(args):
             connected = True
         if word == "loadfile":
             path = re.match(r'loadfile\s+"?([^"]+)"?', line, re.I).group(1)
+            if FAIL == "hang":
+                say("Downloading file [%s]...\n" % path)
+                while True:
+                    time.sleep(1)
             parse_hex(path, memory)
             say("Downloading file [%s]...\nJ-Link: Flash download: Total: 0.100s\nO.K.\n" % path)
         elif word == "verifybin":

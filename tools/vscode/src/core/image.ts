@@ -81,6 +81,7 @@ class SparseMemory {
 export function parseIntelHex(text: string, name = 'hex'): Segment[] {
     const memory = new SparseMemory();
     let base = 0;
+    let segmented = false;   // Base from a type 02 record (8086 segment): offsets wrap within its 64 KB
     const lines = text.split(/\r?\n/);
     for (let n = 0; n < lines.length; n++) {
         const line = lines[n].trim();
@@ -101,11 +102,20 @@ export function parseIntelHex(text: string, name = 'hex'): Segment[] {
         const type = b[3];
         const data = b.subarray(4, 4 + b[0]);
         if (type === 0) {
-            memory.write(base + ((b[1] << 8) | b[2]), data);
+            const offset = (b[1] << 8) | b[2];
+            const fits = 0x10000 - offset;
+            if (segmented && data.length > fits) {
+                // Past the end of the segment: the rest at its start (the specification's 16-bit offset)
+                memory.write(base + offset, data.subarray(0, fits));
+                memory.write(base, data.subarray(fits));
+            } else {
+                memory.write(base + offset, data);
+            }
         } else if (type === 1) {
             break;
         } else if ((type === 2 || type === 4) && data.length >= 2) {
             base = ((data[0] << 8) | data[1]) * (type === 2 ? 16 : 65536);
+            segmented = type === 2;
         }
     }
     return memory.segments();

@@ -7,6 +7,7 @@
 import * as net from 'net';
 import * as vscode from 'vscode';
 import { Device, DeviceManager } from './device';
+import { AuthRequired } from './core/http';
 import { LINE_ENDINGS, OutputFormatter, parseHexBytes } from './core/stream';
 import { config, errorMessage, t } from './util';
 
@@ -137,7 +138,12 @@ class PortTerminal implements vscode.Pseudoterminal {
                 return;
             }
             this.note(t('Cannot connect to {0}: {1}', this.device.shortName, this.manager.describeError(error)), YELLOW);
-            this.retry();
+            if (error instanceof AuthRequired) {
+                // The password prompt cancelled (or wrong again): retrying would ask every few seconds
+                this.waitForEnter();
+            } else {
+                this.retry();
+            }
             return;
         }
         if (this.disposed || attempt !== this.attempts) {
@@ -176,7 +182,12 @@ class PortTerminal implements vscode.Pseudoterminal {
             return;
         }
         // Closed right away with nothing received: not let in, or replaced at once
+        const attempt = this.attempts;
         const status = await this.manager.refreshStatus(this.device).catch(() => undefined);
+        // Reconnected (Enter, the command) or closed meanwhile: that one goes on, not this
+        if (this.disposed || attempt !== this.attempts || this.socket) {
+            return;
+        }
         const taken = this.kind === 'rtt' ? status?.rtt?.connected : status?.uart?.connected;
         if (status && taken) {
             this.note(t('Another client took over the {0} port (one client at a time). Press Enter to take it back.', name), YELLOW);
@@ -209,6 +220,9 @@ class PortTerminal implements vscode.Pseudoterminal {
     }
 
     reconnect(): void {
+        if (!this.opened || this.disposed) {
+            return;  // Not shown yet: it connects when it is
+        }
         this.retryMs = 1000;
         void this.connect();
     }
@@ -221,9 +235,15 @@ class PortTerminal implements vscode.Pseudoterminal {
     }
 
     toggleTimestamps(): boolean {
-        this.formatter.options.timestamps = !this.formatter.options.timestamps;
-        this.note(this.formatter.options.timestamps ? t('Timestamps on') : t('Timestamps off'));
-        return this.formatter.options.timestamps;
+        return this.setTimestamps(!this.formatter.options.timestamps);
+    }
+
+    setTimestamps(on: boolean): boolean {
+        if (this.formatter.options.timestamps !== on) {
+            this.formatter.options.timestamps = on;
+            this.note(on ? t('Timestamps on') : t('Timestamps off'));
+        }
+        return on;
     }
 
     handleInput(data: string): void {
@@ -304,6 +324,20 @@ export class Terminals implements vscode.Disposable {
                 this.updateContext();
             }),
             vscode.window.onDidChangeActiveTerminal(() => this.updateContext()),
+            // Settings apply to the open terminals at once
+            vscode.workspace.onDidChangeConfiguration(e => {
+                const timestamps = e.affectsConfiguration('gdbEsp32.terminal.timestamps');
+                const rttPort = e.affectsConfiguration('gdbEsp32.ports.rtt');
+                const uartPort = e.affectsConfiguration('gdbEsp32.ports.uart');
+                for (const { pty } of this.open.values()) {
+                    if (timestamps) {
+                        pty.setTimestamps(config().get<boolean>('terminal.timestamps', false));
+                    }
+                    if ((pty.kind === 'rtt' && rttPort) || (pty.kind === 'uart' && uartPort)) {
+                        pty.reconnect();
+                    }
+                }
+            }),
         );
     }
 

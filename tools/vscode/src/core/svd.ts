@@ -11,10 +11,11 @@ import * as path from 'path';
 
 export interface KeilSvd {
     device?: string;
-    vendor: string;
-    pack: string;
-    version: string;
-    /** Inside the pack, with forward slashes */
+    /** The device's pack; absent for a path of the project's own */
+    vendor?: string;
+    pack?: string;
+    version?: string;
+    /** Inside the pack, with forward slashes; else as the project names it (relative to its folder, or absolute) */
     file: string;
 }
 
@@ -26,25 +27,54 @@ function tag(text: string, name: string): string | undefined {
 /** What the first target of a .uvprojx says about its SVD file, if anything */
 export function parseKeilSvd(uvprojx: string): KeilSvd | undefined {
     const sfd = tag(uvprojx, 'SFDFile');
-    const packId = tag(uvprojx, 'PackID');
-    if (!sfd || !packId) {
+    if (!sfd) {
         return undefined;
     }
     // "$$Device:NAME$path" (path in the device's pack), or a path of its own
     const m = /^\$\$Device:([^$]*)\$(.+)$/.exec(sfd);
-    const parts = /^([^.]+)\.(.+)\.(\d+\.\d+\.\d+[^.]*)$/.exec(packId);
-    if (!m || !parts || !/\.svd$/i.test(m[2])) {
+    if (!m) {
+        // Chosen by hand in Options for Target > Debug: ".\STM32F103xx.svd", "C:\…\x.svd"
+        return /\.svd$/i.test(sfd) && !sfd.includes('$') ? { device: tag(uvprojx, 'Device'), file: sfd.replace(/\\/g, '/') } : undefined;
+    }
+    const parts = /^([^.]+)\.(.+)\.(\d+\.\d+\.\d+[^.]*)$/.exec(tag(uvprojx, 'PackID') ?? '');
+    if (!parts || !/\.svd$/i.test(m[2])) {
         return undefined;
     }
     return { device: m[1] || tag(uvprojx, 'Device'), vendor: parts[1], pack: parts[2], version: parts[3], file: m[2].replace(/\\/g, '/') };
 }
 
+/**
+ * Older Keil MDK keeps the packs in its own folder (ARM\PACK, or where its
+ * TOOLS.INI's RTEPATH says): installed on any drive, as Keil_v5 or Keil
+ */
+export function keilPackRoots(platform: string = process.platform, drives = 'CDEFGHIJ'): string[] {
+    if (platform !== 'win32') {
+        return [];
+    }
+    const out: string[] = [];
+    for (const drive of drives) {
+        for (const name of ['Keil_v5', 'Keil', 'Keil_MDK']) {
+            const dir = `${drive}:\\${name}`;
+            try {
+                const ini = fs.readFileSync(path.win32.join(dir, 'TOOLS.INI'), 'latin1');
+                const rte = /^\s*RTEPATH\s*=\s*"?([^"\r\n]+?)"?\s*$/mi.exec(ini);
+                out.push(rte ? rte[1] : path.win32.join(dir, 'ARM', 'PACK'));
+            } catch {
+                if (fs.existsSync(path.win32.join(dir, 'ARM', 'PACK'))) {
+                    out.push(path.win32.join(dir, 'ARM', 'PACK'));
+                }
+            }
+        }
+    }
+    return out;
+}
+
 /** Where CMSIS packs are installed on this computer (those that exist) */
-export function packRoots(env: NodeJS.ProcessEnv = process.env, home = env.USERPROFILE ?? env.HOME ?? ''): string[] {
+export function packRoots(env: NodeJS.ProcessEnv = process.env, home = env.USERPROFILE ?? env.HOME ?? '', keil = keilPackRoots()): string[] {
     const candidates = [
         env.CMSIS_PACK_ROOT,
         env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Arm', 'Packs'),    // Keil MDK 5.37+ and CMSIS-Toolbox (Windows)
-        'C:\\Keil_v5\\ARM\\PACK',                                             // Older Keil MDK
+        ...keil,                                                            // Older Keil MDK
         home && path.join(home, '.cache', 'arm', 'packs'),                  // CMSIS-Toolbox (Linux, macOS)
         home && path.join(home, 'Library', 'Application Support', 'Arm', 'Packs'),
     ];
@@ -61,8 +91,18 @@ function versionKey(v: string): number[] {
     return v.split(/[.-]/).map(x => parseInt(x, 10) || 0);
 }
 
-/** The file of a Keil project's SVD in the installed packs: that version, else the newest installed */
-export function findKeilSvd(svd: KeilSvd, roots: string[]): string | undefined {
+/**
+ * The file of a Keil project's SVD: in the installed packs, that version,
+ * else the newest installed; a path of the project's own, from projectDir
+ * (the folder of the .uvprojx)
+ */
+export function findKeilSvd(svd: KeilSvd, roots: string[], projectDir?: string): string | undefined {
+    if (!svd.vendor || !svd.pack) {
+        const named = svd.file;
+        const absolute = path.isAbsolute(named) || /^[a-zA-Z]:\//.test(named);
+        const file = absolute ? named : projectDir ? path.resolve(projectDir, ...named.split('/')) : undefined;
+        return file && fs.existsSync(file) ? file : undefined;
+    }
     for (const root of roots) {
         const packDir = path.join(root, svd.vendor, svd.pack);
         let versions: string[];
@@ -81,7 +121,7 @@ export function findKeilSvd(svd: KeilSvd, roots: string[]): string | undefined {
             }
             return 0;
         });
-        for (const version of [svd.version, ...versions.filter(v => v !== svd.version)]) {
+        for (const version of [svd.version ?? '', ...versions.filter(v => v !== svd.version)].filter(Boolean)) {
             const file = path.join(packDir, version, ...svd.file.split('/'));
             if (fs.existsSync(file)) {
                 return file;

@@ -19,9 +19,9 @@ import * as vscode from 'vscode';
 import { AuthRequired, DeviceHttp, HttpError, Unreachable, hostHeader } from './core/http';
 import { FoundDevice, GDB_SERVICE, browse, isLocalName, resolve as mdnsResolve } from './core/mdns';
 import { HandshakeError, SimpleWebSocket } from './core/websocket';
-import { parseNumber } from './core/flash';
+import { decimalLooking, parseHex } from './core/flash';
 import { DeviceRef, deviceKey, parseDeviceRef } from './deviceRef';
-import { config, errorMessage, t } from './util';
+import { config, errorMessage, projectFolder, t, warnDecimal } from './util';
 
 export { DeviceRef, deviceKey, parseDeviceRef };
 
@@ -166,12 +166,19 @@ export class DeviceManager implements vscode.Disposable {
             vscode.window.onDidChangeWindowState(state => this.onWindowState(state.focused)),
             vscode.workspace.onDidChangeConfiguration(e => {
                 if (e.affectsConfiguration('gdbEsp32.device')) {
-                    const pin = this.pinnedRef();
-                    if (pin && deviceKey(pin.host) !== this.currentDevice?.key) {
-                        this.use(pin, { remember: false });
-                    }
+                    this.followPin();
                 }
-                if (e.affectsConfiguration('gdbEsp32.transport') || e.affectsConfiguration('gdbEsp32.usb') || e.affectsConfiguration('gdbEsp32.jlink')) {
+                if (e.affectsConfiguration('gdbEsp32.useMdns')) {
+                    this.addressCache.clear();  // Resolved the other way: again, the way it is now
+                }
+                if (e.affectsConfiguration('gdbEsp32.ports.http')) {
+                    // The live connection (WebSocket) and the status on the new port: at once, not at the next reconnect
+                    this.configApplied.clear();
+                    this.stopLive();
+                    this.startLive();
+                }
+                // Views and status bar show settings (transport, target config, chip, firmware…)
+                if (e.affectsConfiguration('gdbEsp32')) {
                     this.changed();
                 }
                 if (e.affectsConfiguration('gdbEsp32.rtt.searchRange') || e.affectsConfiguration('gdbEsp32.uart')) {
@@ -182,8 +189,26 @@ export class DeviceManager implements vscode.Disposable {
                 }
             }),
         );
+        // Multi-root: another project's settings (transport, chip, pinned debugger) shown and used
+        let project = projectFolder();
+        this.disposables.push(vscode.window.onDidChangeActiveTextEditor(() => {
+            const now = projectFolder();
+            if (now !== project) {
+                project = now;
+                this.followPin();
+                this.changed();
+            }
+        }));
         if (this.wanted) {
             this.startLive();
+        }
+    }
+
+    /** The debugger gdbEsp32.device pins, used when it is another host, or only another port */
+    private followPin(): void {
+        const pin = this.pinnedRef();
+        if (pin && (deviceKey(pin.host) !== this.currentDevice?.key || (pin.port ?? DEFAULT_GDB_PORT) !== this.currentDevice.gdbPort)) {
+            void this.use(pin, { remember: false });
         }
     }
 
@@ -202,38 +227,55 @@ export class DeviceManager implements vscode.Disposable {
 
     /**
      * Over the network (the GDB server of the ESP32), USB (the ESP32 as a
-     * CMSIS-DAP probe, OpenOCD here) or a J-Link (SEGGER's tools here):
+     * CMSIS-DAP probe, OpenOCD here) or a J-Link (SEGGER's tools here), for
+     * the current project (multi-root: the active editor's folder):
      * gdbEsp32.transport, else what was picked in this workspace
      */
     get transport(): Transport {
-        const setting = config().get<string>('transport', '');
+        return this.transportIn(projectFolder());
+    }
+
+    /** The transport for a folder of the workspace (its gdbEsp32.transport); undefined: the first one's */
+    transportIn(folder: vscode.WorkspaceFolder | undefined): Transport {
+        const setting = config(folder).get<string>('transport', '');
         if (setting === 'usb' || setting === 'network' || setting === 'jlink') {
             return setting;
         }
         return this.context.workspaceState.get<Transport>(TRANSPORT) ?? 'network';
     }
 
-    async setTransport(transport: Transport): Promise<void> {
-        await this.rememberTransport(transport);
+    async setTransport(transport: Transport, folder = projectFolder()): Promise<void> {
+        await this.rememberTransport(transport, folder);
         this.changed();
     }
 
     /**
-     * The user's choice, for this workspace. gdbEsp32.transport set to another
-     * one would hide it (the setting wins): it is changed where it is set.
+     * The user's choice, for the project (multi-root: the folder) it was made
+     * in. gdbEsp32.transport set to another one would hide it (the setting
+     * wins): changed where it is set for that folder, other folders' own and
+     * other workspaces (the user's setting) left as they are.
      */
-    private async rememberTransport(transport: Transport): Promise<void> {
+    private async rememberTransport(transport: Transport, folder = projectFolder()): Promise<void> {
         await this.context.workspaceState.update(TRANSPORT, transport);
-        const info = config().inspect<string>('transport');
-        const scopes: [string | undefined, vscode.ConfigurationTarget][] = [
-            [info?.workspaceFolderValue, vscode.ConfigurationTarget.WorkspaceFolder],
-            [info?.workspaceValue, vscode.ConfigurationTarget.Workspace],
-            [info?.globalValue, vscode.ConfigurationTarget.Global],
-        ];
-        for (const [value, target] of scopes) {
-            if (value && value !== transport) {
-                await config().update('transport', transport, target);
+        const cfg = config(folder);
+        const info = cfg.inspect<string>('transport');
+        if (folder && info?.workspaceFolderValue !== undefined) {
+            // The folder's own (it hides the workspace's)
+            if (info.workspaceFolderValue !== transport) {
+                await cfg.update('transport', transport, vscode.ConfigurationTarget.WorkspaceFolder);
             }
+            return;
+        }
+        if (info?.workspaceValue !== undefined) {
+            if (info.workspaceValue !== transport) {
+                await cfg.update('transport', transport, vscode.ConfigurationTarget.Workspace);
+            }
+            return;
+        }
+        if (info?.globalValue && info.globalValue !== transport) {
+            // The user's setting, for every workspace: hidden in this one only (changed when there is no workspace)
+            await cfg.update('transport', transport, vscode.workspace.workspaceFolders?.length
+                ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
         }
     }
 
@@ -347,11 +389,16 @@ export class DeviceManager implements vscode.Disposable {
             if (config().get<boolean>('useMdns', true)) {
                 const timeout = config().get<number>('scanTimeout', 2000);
                 await browse(GDB_SERVICE, timeout, (answer: FoundDevice) => {
-                    const key = deviceKey(answer.host || answer.instance);
+                    // No host name (its SRV record lost): known by its address, key and host alike
+                    const host = answer.host || answer.address;
+                    if (!host) {
+                        return;
+                    }
+                    const key = deviceKey(host);
                     found.add(key);
                     const old = this.discovered.get(key);
                     const item: Discovered = {
-                        key, host: answer.host || answer.address, address: answer.address,
+                        key, host, address: answer.address,
                         port: answer.port || DEFAULT_GDB_PORT, manual: old?.manual ?? false, status: old?.status,
                     };
                     this.discovered.set(key, item);
@@ -374,7 +421,8 @@ export class DeviceManager implements vscode.Disposable {
             void vscode.commands.executeCommand('setContext', 'gdbEsp32.scanning', false);
             this.changed();
         }
-        return [...this.discovered.values()];
+        // What this scan found (and the manual entries): the current device stays listed, not counted when silent
+        return [...this.discovered.values()].filter(item => item.manual || found.has(item.key));
     }
 
     /** Status of a listed device, without asking for a password (it may not be ours) */
@@ -457,6 +505,7 @@ export class DeviceManager implements vscode.Disposable {
         }
         if (this.currentDevice?.key === key) {
             this.currentDevice.problem = undefined;
+            this.changed();
             this.wake();
         }
     }
@@ -518,13 +567,14 @@ export class DeviceManager implements vscode.Disposable {
                 http = await this.http(device);
             } catch (error) {
                 device.problem = 'unreachable';
-                device.problemText = errorMessage(error);
+                device.problemText = error instanceof Unreachable ? unreachableReason(error) : errorMessage(error);
                 throw error;
             }
             try {
                 const result = await op(http);
                 if (device.problem === 'auth') {
                     device.problem = undefined;
+                    this.changed();
                 }
                 return result;
             } catch (error) {
@@ -572,7 +622,7 @@ export class DeviceManager implements vscode.Disposable {
                 device.problem = 'auth';
             } else {
                 device.problem = 'unreachable';
-                device.problemText = errorMessage(error);
+                device.problemText = error instanceof Unreachable ? unreachableReason(error) : errorMessage(error);
             }
             this.changed();
             throw error;
@@ -629,7 +679,10 @@ export class DeviceManager implements vscode.Disposable {
                 this.refreshing = false;
                 if (this.refreshAgain) {
                     this.refreshAgain = false;
-                    this.scheduleRefresh(device);
+                    // Asked for while this one was out, maybe for a device chosen meanwhile
+                    if (this.currentDevice) {
+                        this.scheduleRefresh(this.currentDevice);
+                    }
                 }
             });
         }, 150);
@@ -649,12 +702,14 @@ export class DeviceManager implements vscode.Disposable {
         if (!range && !baud && !format) {
             return;
         }
+        warnDecimal('rtt.searchRange', range, decimalLooking(range));
         try {
             await this.withAuth(device, async http => {
                 const current = await http.get<Record<string, any>>('/api/config');
                 const body: Record<string, any> = {};
                 if (range) {
-                    const [start, size] = range.split(/\s+/).map(parseNumber);
+                    // Hex with or without 0x, as the setting's pattern
+                    const [start, size] = range.split(/\s+/).map(parseHex);
                     if (current.rtt_search_start !== start || current.rtt_search_size !== size) {
                         body.rtt_search_start = start;
                         body.rtt_search_size = size;
@@ -897,8 +952,25 @@ export class DeviceManager implements vscode.Disposable {
             return error.message;
         }
         if (error instanceof Unreachable) {
-            return t('Cannot reach the debugger: {0}', error.message);
+            return t('Cannot reach the debugger: {0}', unreachableReason(error));
         }
         return errorMessage(error);
+    }
+}
+
+/** Why the debugger could not be reached, in the UI language (the system's message for the rest) */
+function unreachableReason(error: Unreachable): string {
+    if (error.timeoutS !== undefined) {
+        return t('no answer in {0} s', error.timeoutS);
+    }
+    switch (error.code) {
+        case 'ECONNREFUSED': return t('connection refused');
+        case 'ECONNRESET': return t('connection reset');
+        case 'ETIMEDOUT': return t('connection timed out');
+        case 'EHOSTUNREACH':
+        case 'ENETUNREACH': return t('no route to it (another network?)');
+        case 'ENOTFOUND':
+        case 'EAI_AGAIN': return t('host name not found');
+        default: return error.message;
     }
 }

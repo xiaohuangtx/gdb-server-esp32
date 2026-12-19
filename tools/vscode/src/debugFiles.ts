@@ -9,9 +9,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { editArrayElement, findTopLevelArray, setArrayElement } from './core/jsonc';
 import { findKeilSvd, listPackSvds, packRoots, parseKeilSvd } from './core/svd';
 import { launchConfigurations, substitute } from './firmware';
-import { t } from './util';
+import { projectFolder, t } from './util';
 
 const EXCLUDE = '**/{node_modules,.git,.vscode-test,CMakeFiles}/**';
 const ELF_PATTERN = '**/*.{elf,axf,ELF,AXF}';
@@ -234,7 +235,7 @@ export async function pickSvdFile(folder: vscode.WorkspaceFolder | undefined, cu
     for (const uri of projects) {
         try {
             const svd = parseKeilSvd(fs.readFileSync(uri.fsPath, 'utf8'));
-            const file = svd && findKeilSvd(svd, roots);
+            const file = svd && findKeilSvd(svd, roots, path.dirname(uri.fsPath));
             if (file && !recommended.some(r => r.file && samePath(r.file, file))) {
                 recommended.push({
                     label: `$(star-full) ${path.basename(file)}`,
@@ -355,6 +356,9 @@ export async function saveConfiguration(folder: vscode.WorkspaceFolder, cfg: vsc
             clean[key] = value;
         }
     }
+    if (await editLaunchJson(folder, list.length, index >= 0 ? index : list.length, index >= 0 ? list[index] : undefined, clean)) {
+        return;
+    }
     if (index >= 0) {
         list[index] = clean;
     } else {
@@ -363,24 +367,73 @@ export async function saveConfiguration(folder: vscode.WorkspaceFolder, cfg: vsc
     if (!folderConfigurations(folder).length) {
         await launch.update('version', '0.2.0', vscode.ConfigurationTarget.WorkspaceFolder);
     }
+    // Rewrites the whole array (comments in it go): only where launch.json could not be edited in place
     await launch.update('configurations', list, vscode.ConfigurationTarget.WorkspaceFolder);
 }
 
-/** For the actions view: "app.axf → app.hex" of the first gdb-esp32 configuration */
+/**
+ * Changes one configuration in .vscode/launch.json in place (the others,
+ * the comments and the layout stay, inside it too); false when the file is not there or
+ * does not hold the configurations VS Code read (then the settings API writes)
+ */
+async function editLaunchJson(folder: vscode.WorkspaceFolder, count: number, index: number, oldValue: unknown, value: unknown): Promise<boolean> {
+    const uri = vscode.Uri.joinPath(folder.uri, '.vscode', 'launch.json');
+    if (!fs.existsSync(uri.fsPath)) {
+        return false;
+    }
+    try {
+        const document = await vscode.workspace.openTextDocument(uri);
+        const text = document.getText();
+        const span = findTopLevelArray(text, 'configurations');
+        if (!span || span.elements.length !== count) {
+            return false;
+        }
+        // An existing one: only the properties that changed (comments inside it stay)
+        const change = index < span.elements.length ? editArrayElement(text, span, index, oldValue, value) : setArrayElement(text, span, index, value);
+        const wasDirty = document.isDirty;
+        const edit = new vscode.WorkspaceEdit();
+        edit.replace(uri, new vscode.Range(document.positionAt(change.start), document.positionAt(change.end)), change.text);
+        if (!await vscode.workspace.applyEdit(edit)) {
+            return false;
+        }
+        // Saved as the settings API would; with unsaved changes of the user's, left for the user to save
+        if (!wasDirty) {
+            await document.save();
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * The gdb-esp32 configuration the actions view describes: the current
+ * project's first (multi-root), one with its files chosen before an entry
+ * of the Run and Debug list saved as it was (gear button, files still to pick)
+ */
+function describedConfiguration(): any | undefined {
+    const project = projectFolder();
+    const ours = launchConfigurations().filter(c => c.config.type === 'gdb-esp32')
+        .sort((a, b) => Number(b.folder === project) - Number(a.folder === project))
+        .map(c => c.config);
+    return ours.find(c => !c[PICK_KEY] && text(c.executable)) ?? ours.find(c => text(c.executable) && c[PICK_KEY] !== 'all');
+}
+
+/** For the actions view: "app.axf → app.hex" */
 export function describeDebugFiles(): string {
-    const found = launchConfigurations().find(c => c.config.type === 'gdb-esp32');
-    const executable = text(found?.config.executable);
+    const found = describedConfiguration();
+    const executable = text(found?.executable);
     if (!executable) {
         return t('not chosen yet');
     }
-    const loadFile = text(found!.config.loadFile);
+    // A Run and Debug entry: the file to program is asked for when it starts
+    const loadFile = found[PICK_KEY] ? '' : text(found.loadFile);
     return path.basename(executable) + (loadFile ? ` → ${path.basename(loadFile)}` : '');
 }
 
-/** For the actions view: the SVD file of the first gdb-esp32 configuration */
+/** For the actions view: the SVD file */
 export function describeSvd(): string {
-    const found = launchConfigurations().find(c => c.config.type === 'gdb-esp32');
-    const svd = text(found?.config.svdFile);
+    const svd = text(describedConfiguration()?.svdFile);
     return svd ? path.basename(svd) : t('not chosen yet');
 }
 

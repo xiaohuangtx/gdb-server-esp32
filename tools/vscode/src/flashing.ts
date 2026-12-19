@@ -3,11 +3,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { Device, DeviceManager, isLocalProbe } from './device';
+import { Device, DeviceManager } from './device';
 import { DebugSupport, sessionLoads } from './debug';
 import { FaultSupport } from './fault';
 import { Firmware } from './firmware';
-import { FlashError, FlashProgress, FlashResult, checkReadable, parseNumber, parseRanges, programFlash, unchangedSectors } from './core/flash';
+import { FlashError, FlashProgress, FlashResult, checkReadable, decimalLooking, parseNumber, parseRanges, programFlash, unchangedSectors } from './core/flash';
 import { HttpError } from './core/http';
 import { ImageError, Segment, imageSize, loadImage, needsAddress, preferHex, toIntelHex } from './core/image';
 import { JLINK_RESET, JLinkError, flashCommands, runCommander, startGdbServer as startJlinkServer } from './core/jlink';
@@ -15,7 +15,7 @@ import { OpenOcdError, startGdbServer } from './core/openocd';
 import { RspClient, RspClosed } from './core/rsp';
 import { JLinkSupport } from './jlink';
 import { UsbSupport } from './usb';
-import { config, errorMessage, formatBytes, t } from './util';
+import { config, errorMessage, formatBytes, projectFolder, t, warnDecimal } from './util';
 
 /** Our GDB connection came up as a watcher: another client took control after the status check */
 class GdbTaken extends Error {}
@@ -44,14 +44,14 @@ export class FlashSupport {
     }
 
     /** The file to flash: the one from the explorer, the configured one, or picked */
-    private async chooseFile(options: { uri?: vscode.Uri; pick?: boolean }): Promise<string | undefined> {
+    private async chooseFile(options: { uri?: vscode.Uri; pick?: boolean }, folder: vscode.WorkspaceFolder | undefined): Promise<string | undefined> {
         let file: string | undefined;
         try {
             if (options.uri) {
                 await this.firmware.remember(options.uri.fsPath);
                 file = preferHex(options.uri.fsPath);
             } else {
-                file = await this.firmware.choose(options.pick === true);
+                file = await this.firmware.choose(options.pick === true, folder);
             }
         } catch (error) {
             void vscode.window.showErrorMessage(errorMessage(error));
@@ -63,8 +63,8 @@ export class FlashSupport {
         return file;
     }
 
-    /** The image's segments (asking where a .bin goes) and the ranges to keep */
-    private async prepare(file: string, flashStart: number | undefined): Promise<{ segments: Segment[]; keep: Array<[number, number]> } | undefined> {
+    /** The image's segments (asking where a .bin goes) and the ranges to keep (those of the file's project) */
+    private async prepare(file: string, flashStart: number | undefined, folder: vscode.WorkspaceFolder | undefined): Promise<{ segments: Segment[]; keep: Array<[number, number]> } | undefined> {
         let binAddress: number | undefined;
         if (needsAddress(file)) {
             const text = await vscode.window.showInputBox({
@@ -93,7 +93,12 @@ export class FlashSupport {
             return undefined;
         }
         try {
-            return { segments, keep: parseRanges(config().get<string[]>('flash.keepRanges', [])) };
+            // The file's project; a file outside the workspace: the project flashed (whose chip and transport these are)
+            const project = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file)) ?? folder;
+            const ranges = config(project).get<string[]>('flash.keepRanges', []);
+            const keep = parseRanges(ranges);
+            warnDecimal('flash.keepRanges', ranges.join(' '), decimalLooking(ranges.join(' ')));
+            return { segments, keep };
         } catch (error) {
             void vscode.window.showErrorMessage(t('gdbEsp32.flash.keepRanges: {0}', errorMessage(error)));
             return undefined;
@@ -101,19 +106,22 @@ export class FlashSupport {
     }
 
     private async flashNow(options: { uri?: vscode.Uri; pick?: boolean }): Promise<void> {
-        if (this.manager.transport === 'usb') {
-            await this.flashUsb(options);
+        // The project (multi-root): the file's from the explorer, else the active editor's; its settings
+        const folder = projectFolder(options.uri);
+        const transport = this.manager.transportIn(folder);
+        if (transport === 'usb') {
+            await this.flashUsb(options, folder);
             return;
         }
-        if (this.manager.transport === 'jlink') {
-            await this.flashJlink(options);
+        if (transport === 'jlink') {
+            await this.flashJlink(options, folder);
             return;
         }
         const device = await this.ensureDevice();
         if (!device) {
             return;
         }
-        const file = await this.chooseFile(options);
+        const file = await this.chooseFile(options, folder);
         if (!file) {
             return;
         }
@@ -127,7 +135,7 @@ export class FlashSupport {
         if (!status) {
             return;
         }
-        const prepared = await this.prepare(file, status.target.flash_start);
+        const prepared = await this.prepare(file, status.target.flash_start, folder);
         if (!prepared) {
             return;
         }
@@ -210,12 +218,12 @@ export class FlashSupport {
         });
     }
 
-    private flashed(name: string, total: number, result: FlashResult, extra = ''): void {
+    /** local: over USB / J-Link (RTT is Cortex-Debug's there, in a debug session) */
+    private flashed(name: string, total: number, result: FlashResult, extra = '', local = false): void {
         const seconds = (result.ms / 1000).toFixed(1);
         const text = t('Flashed {0} ({1}) in {2} s, verified, running.', name, formatBytes(total), seconds);
         const rtt = t('Open RTT');
-        // RTT over USB / J-Link is Cortex-Debug's, in a debug session
-        void (isLocalProbe(this.manager.transport) ? vscode.window.showInformationMessage(text + extra)
+        void (local ? vscode.window.showInformationMessage(text + extra)
             : vscode.window.showInformationMessage(text + extra, rtt).then(choice => {
                 if (choice === rtt) {
                     void vscode.commands.executeCommand('gdbEsp32.openRtt');
@@ -228,14 +236,14 @@ export class FlashSupport {
      * it takes, as a GDB server: the same checks, programming and CRC check
      * as over the network, only not incremental
      */
-    private async flashUsb(options: { uri?: vscode.Uri; pick?: boolean }): Promise<void> {
+    private async flashUsb(options: { uri?: vscode.Uri; pick?: boolean }, folder: vscode.WorkspaceFolder | undefined): Promise<void> {
         const command = await this.usb.ensureOpenOcd();
-        const usbOptions = command && await this.usb.ensureOptions();
+        const usbOptions = command && await this.usb.ensureOptions({}, folder);
         if (!command || !usbOptions) {
             return;
         }
-        const file = await this.chooseFile(options);
-        const prepared = file && await this.prepare(file, undefined);
+        const file = await this.chooseFile(options, folder);
+        const prepared = file && await this.prepare(file, undefined, folder);
         if (!file || !prepared) {
             return;
         }
@@ -265,7 +273,7 @@ export class FlashSupport {
             return;
         }
         this.fault?.clear();
-        this.flashed(name, imageSize(prepared.segments), result);
+        this.flashed(name, imageSize(prepared.segments), result, '', true);
     }
 
     /**
@@ -275,7 +283,15 @@ export class FlashSupport {
     private async releaseProbe(transport: 'usb' | 'jlink'): Promise<boolean> {
         const session = this.debug.probeSession(transport);
         if (!session) {
-            return true;
+            if (!this.debug.probeStarting(transport)) {
+                return true;
+            }
+            // Its GDB server is about to open the probe: flashing now, one of the two could not
+            const anyway = t('Flash Anyway');
+            const choice = await vscode.window.showWarningMessage(transport === 'usb'
+                ? t('A debug session with the USB debugger is starting: flash after it has started (it is stopped then), or stop it.')
+                : t('A debug session with the J-Link is starting: flash after it has started (it is stopped then), or stop it.'), anyway);
+            return choice === anyway;
         }
         // The session's GDB server holds the probe
         const loads = sessionLoads(session.configuration);
@@ -304,14 +320,14 @@ export class FlashSupport {
      * and, would it tell the flash sectors, programs as over the network. It
      * does not (V9.64): Commander programs the image and compares each segment.
      */
-    private async flashJlink(options: { uri?: vscode.Uri; pick?: boolean }): Promise<void> {
+    private async flashJlink(options: { uri?: vscode.Uri; pick?: boolean }, folder: vscode.WorkspaceFolder | undefined): Promise<void> {
         const tools = await this.jlink.ensureTools();
-        const jlinkOptions = tools && await this.jlink.ensureOptions();
+        const jlinkOptions = tools && await this.jlink.ensureOptions({}, folder);
         if (!tools || !jlinkOptions) {
             return;
         }
-        const file = await this.chooseFile(options);
-        const prepared = file && await this.prepare(file, needsAddress(file) ? await this.jlink.flashStart(jlinkOptions.device) : undefined);
+        const file = await this.chooseFile(options, folder);
+        const prepared = file && await this.prepare(file, needsAddress(file) ? await this.jlink.flashStart(jlinkOptions.device) : undefined, folder);
         if (!file || !prepared) {
             return;
         }
@@ -369,7 +385,7 @@ export class FlashSupport {
             return;
         }
         this.fault?.clear();
-        this.flashed(name, imageSize(segments), result);
+        this.flashed(name, imageSize(segments), result, '', true);
     }
 
     private async program(device: Device, file: string, segments: ReturnType<typeof loadImage>, keep: Array<[number, number]>,
@@ -512,14 +528,19 @@ export class FlashSupport {
     }
 
     async reset(halt: boolean): Promise<void> {
-        const transport = this.manager.transport;
+        const folder = projectFolder();
+        const transport = this.manager.transportIn(folder);
         if (transport === 'usb' || transport === 'jlink') {
             if (this.debug.probeSession(transport)) {
                 await vscode.commands.executeCommand('cortex-debug.resetDevice');
+            } else if (this.debug.probeStarting(transport)) {
+                // Its GDB server is about to open the probe; the reset is the session's to do once it has
+                void vscode.window.showWarningMessage(transport === 'usb' ? t('A debug session with the USB debugger is starting: reset after it has started.')
+                    : t('A debug session with the J-Link is starting: reset after it has started.'));
             } else if (transport === 'usb') {
-                await this.usb.reset(halt);
+                await this.usb.reset(halt, folder);
             } else {
-                await this.jlink.reset(halt);
+                await this.jlink.reset(halt, folder);
             }
             return;
         }

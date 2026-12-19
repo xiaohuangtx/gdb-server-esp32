@@ -130,6 +130,9 @@ test('J-Link GDB server: startup failures carry the reason', () => withEnv({}, a
         process.env.FAKE_JLINK_FAIL = fail;
         await assert.rejects(startGdbServer(fake, options), (e: unknown) => e instanceof JLinkError && diagnose(e.output).code === code);
     }
+    // Not there at all: an error at once, not a wait forever
+    await assert.rejects(startGdbServer({ gdbServer: '/nonexistent/JLinkGDBServer', commander: '/nonexistent/JLinkExe' }, options, { timeoutMs: 60000 }),
+        (e: unknown) => e instanceof JLinkError && /cannot run/.test(e.message));
 }));
 
 test('J-Link Commander: program and verify; failures; an unknown device does not hang', () => withEnv({}, async read => {
@@ -158,6 +161,10 @@ test('J-Link Commander: program and verify; failures; an unknown device does not
         const start = Date.now();
         await assert.rejects(runCommander(fake, options, ['r', 'g'], { timeoutMs: 20000 }), (e: unknown) => e instanceof JLinkError && diagnose(e.output).code === 'unknown-device');
         assert.ok(Date.now() - start < 10000, 'killed on the message, not at the timeout');
+        // Hung: the timeout says so (not the last line, "Downloading file…")
+        process.env.FAKE_JLINK_FAIL = 'hang';
+        await assert.rejects(runCommander(fake, options, flashCommands(hex, bins), { timeoutMs: 1500 }),
+            (e: unknown) => e instanceof JLinkError && /did not finish in 1\.5 s/.test(e.message));
         delete process.env.FAKE_JLINK_FAIL;
 
         const devices = await exportDeviceList(fake);

@@ -13,7 +13,7 @@ import {
 } from './core/jlink';
 import { DeviceManager } from './device';
 import { substitute } from './firmware';
-import { config, t, which } from './util';
+import { config, saveProjectSetting, t, which } from './util';
 
 /** A folder, or a file in it (one of the tools) */
 function folderOf(setting: string): string {
@@ -84,16 +84,18 @@ export class JLinkSupport {
     }
 
     /** The device name: the debug configuration's, else gdbEsp32.jlink.device */
-    device(fromConfig?: string): string | undefined {
-        return (fromConfig ?? config().get<string>('jlink.device', '')).trim() || undefined;
+    device(fromConfig?: string, folder?: vscode.WorkspaceFolder): string | undefined {
+        // An empty one in launch.json is not set: the setting's (else the picked one is never used)
+        return fromConfig?.trim() || config(folder).get<string>('jlink.device', '').trim() || undefined;
     }
 
-    options(overrides: { device?: string } = {}): JLinkOptions | undefined {
-        const device = this.device(overrides.device);
+    /** folder: the debug configuration's (its settings) */
+    options(overrides: { device?: string } = {}, folder?: vscode.WorkspaceFolder): JLinkOptions | undefined {
+        const device = this.device(overrides.device, folder);
         if (!device) {
             return undefined;
         }
-        const cfg = config();
+        const cfg = config(folder);
         return {
             device,
             speed: cfg.get<number>('jlink.speed', 4000),
@@ -102,11 +104,11 @@ export class JLinkSupport {
     }
 
     /** The options, asking for the device when it is not set yet */
-    async ensureOptions(overrides: { device?: string } = {}): Promise<JLinkOptions | undefined> {
-        if (!this.device(overrides.device) && !await this.pickDevice()) {
+    async ensureOptions(overrides: { device?: string } = {}, folder?: vscode.WorkspaceFolder): Promise<JLinkOptions | undefined> {
+        if (!this.device(overrides.device, folder) && !await this.pickDevice(folder)) {
             return undefined;
         }
-        return this.options(overrides);
+        return this.options(overrides, folder);
     }
 
     /** J-Link's device list (Cortex-M), cached per J-Link version: Commander takes a few seconds to export it */
@@ -157,8 +159,8 @@ export class JLinkSupport {
      * workspace's gdbEsp32.jlink.device: the chip belongs to the project).
      * Puts the family the network side saw first, if any.
      */
-    async pickDevice(): Promise<string | undefined> {
-        const current = config().get<string>('jlink.device', '');
+    async pickDevice(folder?: vscode.WorkspaceFolder): Promise<string | undefined> {
+        const current = config(folder).get<string>('jlink.device', '');
         interface DeviceItem extends vscode.QuickPickItem { value?: string; enter?: boolean }
         const enterItem: DeviceItem = { label: '$(edit) ' + t('Enter a device name…'), enter: true, alwaysShow: true };
         let list: JLinkDevice[] = [];
@@ -197,8 +199,7 @@ export class JLinkSupport {
         if (!value) {
             return undefined;
         }
-        const target = vscode.workspace.workspaceFolders ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
-        await config().update('jlink.device', value, target);
+        await saveProjectSetting('jlink.device', value, folder);
         return value;
     }
 
@@ -227,7 +228,7 @@ export class JLinkSupport {
      * one is used), so that choosing it is never silent. Several plugged in,
      * or the one of gdbEsp32.jlink.serial missing: the user picks one.
      */
-    async checkProbe(): Promise<void> {
+    async checkProbe(folder?: vscode.WorkspaceFolder): Promise<void> {
         const tools = await this.ensureTools();
         if (!tools) {
             return;
@@ -245,7 +246,7 @@ export class JLinkSupport {
             const choice = await vscode.window.showWarningMessage(
                 t('No J-Link is plugged in: plug it in by USB (its driver comes with the J-Link Software Pack) and retry.'), retry);
             if (choice === retry) {
-                await this.checkProbe();
+                await this.checkProbe(folder);
             }
             return;
         }
@@ -264,15 +265,15 @@ export class JLinkSupport {
             // The probe belongs to this computer, not to the project
             await config().update('jlink.serial', probes.length > 1 ? probe.serial : undefined, vscode.ConfigurationTarget.Global);
         }
-        const device = this.device();
+        const device = this.device(undefined, folder);
         void vscode.window.showInformationMessage(device
             ? t('Using {0} (S/N {1}) for {2}.', probe.product, probe.serial, device)
             : t('Using {0} (S/N {1}).', probe.product, probe.serial));
     }
 
-    async reset(halt: boolean): Promise<void> {
+    async reset(halt: boolean, folder?: vscode.WorkspaceFolder): Promise<void> {
         const tools = await this.ensureTools();
-        const options = tools && await this.ensureOptions();
+        const options = tools && await this.ensureOptions({}, folder);
         if (!tools || !options) {
             return;
         }

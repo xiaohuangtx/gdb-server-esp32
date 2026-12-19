@@ -233,3 +233,32 @@ export function parseAddr2line(output: string): Array<{ func?: string; file: str
     }
     return out;
 }
+
+/**
+ * Of files with the same name, the one whose path ends with the most of the
+ * named one's directories (case aside: Windows builds), then the nearest to
+ * the ELF (the most directories in common)
+ */
+export function bestMatch(files: string[], named: string[], elfDir: string): string | undefined {
+    const split = (f: string) => f.replace(/\\/g, '/').split('/').filter(Boolean).map(p => p.toLowerCase());
+    const want = named.filter(p => p !== '..').map(p => p.toLowerCase());
+    const near = split(elfDir);
+    let best: string | undefined;
+    let bestScore = [-1, -1];
+    for (const file of files) {
+        const parts = split(file);
+        let tail = 0;
+        while (tail < want.length && tail < parts.length && parts[parts.length - 1 - tail] === want[want.length - 1 - tail]) {
+            tail++;
+        }
+        let common = 0;
+        while (common < near.length && common < parts.length && parts[common] === near[common]) {
+            common++;
+        }
+        if (tail > bestScore[0] || (tail === bestScore[0] && common > bestScore[1])) {
+            best = file;
+            bestScore = [tail, common];
+        }
+    }
+    return best;
+}

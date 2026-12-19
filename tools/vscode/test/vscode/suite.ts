@@ -6,9 +6,11 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as http from 'http';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { parseIntelHex } from '../../src/core/image';
+import { describeDebugFiles, saveConfiguration } from '../../src/debugFiles';
 import type { Api } from '../../src/extension';
 
 const ports = JSON.parse(process.env.GDBESP32_FAKE ?? '{}');
@@ -70,6 +72,38 @@ it('activates, takes the pinned debugger and goes live', async api => {
 
 it('applies the project\'s serial settings to the debugger', async () => {
     await waitFor('uart_baud 9600', async () => (await fake('GET', '/test/state')).config.uart_baud === 9600);
+});
+
+it('settings apply at once: the RTT search range (hex without 0x), the pinned port, the HTTP port', async api => {
+    const cfg = () => vscode.workspace.getConfiguration('gdbEsp32');
+    // Hex without 0x, as the setting's pattern allows: not decimal
+    await cfg().update('rtt.searchRange', '20001000 8000', vscode.ConfigurationTarget.Workspace);
+    try {
+        await waitFor('the search range on the debugger', async () => {
+            const config = (await fake('GET', '/test/state')).config;
+            return config.rtt_search_start === 0x20001000 && config.rtt_search_size === 0x8000;
+        });
+    } finally {
+        await cfg().update('rtt.searchRange', undefined, vscode.ConfigurationTarget.Workspace);
+    }
+    // Only the port of the pinned debugger changed
+    const pinned = cfg().get<string>('device')!;
+    await cfg().update('device', `127.0.0.1:${ports.gdb + 1000}`, vscode.ConfigurationTarget.Workspace);
+    try {
+        await waitFor('the new GDB port', () => api.manager.current?.gdbPort === ports.gdb + 1000 || undefined);
+    } finally {
+        await cfg().update('device', pinned, vscode.ConfigurationTarget.Workspace);
+    }
+    await waitFor('the GDB port back', () => api.manager.current?.gdbPort === ports.gdb || undefined);
+    await waitFor('live again', () => api.manager.current?.live || undefined);
+    // The HTTP port: the live connection moves at once (nobody there: not live), and back
+    await cfg().update('ports.http', 1, vscode.ConfigurationTarget.Workspace);
+    try {
+        await waitFor('not live on the wrong port', () => !api.manager.current?.live || undefined, 5000);
+    } finally {
+        await cfg().update('ports.http', ports.http, vscode.ConfigurationTarget.Workspace);
+    }
+    await waitFor('live on the right port', () => api.manager.current?.live || undefined, 10000);
 });
 
 it('status bar and views show the debugger and its target', async api => {
@@ -181,9 +215,83 @@ it('a Keil .axf without loadFile: GDB loads a hex of its load image, and the cor
     assert.deepStrictEqual([commands[0], commands[2], commands[3]], ['monitor reset halt', 'monitor reset halt', 'maintenance flush register-cache']);
     const hex = /^load "(.+)"$/.exec(commands[1])![1];
     assert.ok(hex.endsWith('.hex') && !hex.includes('\\'), hex);
+    // In the temp directory, one per user (not one shared by all users)
+    assert.ok(hex.startsWith(path.join(os.tmpdir(), 'gdb-esp32-').replace(/\\/g, '/')), hex);
     // The flash image: code, then the initial values right after it (not at 0x20000000)
     const segments = parseIntelHex(fs.readFileSync(hex, 'latin1'));
     assert.deepStrictEqual(segments.map(s => [s.addr, s.data.length]), [[0x08000000, 0x50]]);
+});
+
+it('${workspaceFolder:name} is the folder; variables the plugin does not know are not "missing files"', async () => {
+    const resolveWith = async (executable: string) => {
+        let captured: vscode.DebugConfiguration | undefined;
+        const capture = vscode.debug.registerDebugConfigurationProvider('cortex-debug', {
+            resolveDebugConfiguration(_folder, cfg) {
+                captured = cfg;
+                return undefined;
+            },
+        });
+        try {
+            await vscode.debug.startDebugging(vscode.workspace.workspaceFolders![0], {
+                type: 'gdb-esp32', request: 'launch', name: 'variables', executable,
+            });
+            return await waitFor(`the resolved configuration (${executable})`, () => captured);
+        } finally {
+            capture.dispose();
+        }
+    };
+    // The Keil .axf found through the folder's name: GDB loads the hex of its load image
+    const name = vscode.workspace.workspaceFolders![0].name;
+    const keil = await resolveWith(`\${workspaceFolder:${name}}/build/keil.axf`);
+    assert.match(keil.overrideLaunchCommands[1], /^load ".+\.hex"$/);
+    // ${cwd}: VS Code's to resolve, no "does not exist" (and no launch.json rewritten)
+    const other = await resolveWith('${cwd}/build/app.elf');
+    assert.strictEqual(other.executable, '${cwd}/build/app.elf', 'passed on as it is (VS Code resolves it after)');
+});
+
+it('saving a configuration to launch.json keeps the others, the comments and the layout', async () => {
+    const folder = vscode.workspace.workspaceFolders![0];
+    const file = path.join(folder.uri.fsPath, '.vscode', 'launch.json');
+    const original = [
+        '{',
+        '\t// Our notes',
+        '\t"version": "0.2.0",',
+        '\t"configurations": [',
+        '\t\t// The old probe',
+        '\t\t{ "type": "cortex-debug", "request": "launch", "name": "old", "servertype": "openocd" },',
+        '\t\t// { "name": "disabled" },',
+        '\t\t{ "type": "gdb-esp32", "request": "launch", "name": "Choose…", "executable": "", "__gdbEsp32Pick": "all" },',
+        '\t\t{',
+        '\t\t\t"type": "gdb-esp32", "request": "launch", "name": "mine",',
+        '\t\t\t// Built by make',
+        '\t\t\t"executable": "a.elf", // the ELF',
+        '\t\t\t"loadFile": "a.hex"',
+        '\t\t}',
+        '\t]',
+        '}',
+    ].join('\n');
+    fs.writeFileSync(file, original);
+    const launch = () => vscode.workspace.getConfiguration('launch', folder.uri).get<any[]>('configurations', []);
+    try {
+        await waitFor('launch.json read', () => launch().length === 3 || undefined);
+        // The actions view: the configuration with its files chosen, not the Run and Debug entry saved as it was
+        assert.strictEqual(describeDebugFiles(), 'a.elf → a.hex');
+        await saveConfiguration(folder, { type: 'gdb-esp32', request: 'launch', name: 'mine', executable: 'b.elf' });
+        await saveConfiguration(folder, { type: 'gdb-esp32', request: 'launch', name: 'added', executable: 'c.elf' });
+        const text = fs.readFileSync(file, 'utf8');
+        for (const kept of ['// Our notes', '// The old probe', '// { "name": "disabled" },', '"servertype": "openocd" },',
+            // Inside the one changed too
+            '\t\t\t// Built by make\n\t\t\t"executable": "b.elf" // the ELF\n\t\t}']) {
+            assert.ok(text.includes(kept), `${kept} in\n${text}`);
+        }
+        await waitFor('the configurations read again', () => launch().length === 4 || undefined);
+        assert.deepStrictEqual(launch().map(c => [c.name, c.executable, c.loadFile]),
+            [['old', undefined, undefined], ['Choose…', '', undefined], ['mine', 'b.elf', undefined], ['added', 'c.elf', undefined]]);
+        assert.strictEqual(describeDebugFiles(), 'b.elf');
+    } finally {
+        // Through VS Code (the file is open there): as the other tests leave launch.json
+        await vscode.workspace.getConfiguration('launch', folder.uri).update('configurations', undefined, vscode.ConfigurationTarget.WorkspaceFolder);
+    }
 });
 
 it('loadFile: the load before debugging programs the hex', async () => {
@@ -319,6 +427,60 @@ it('a real debug session: Cortex-Debug and GDB load through the debugger, RTT op
     }, 15000);
     // gdbEsp32.rtt.closeOnDebugStop (default): the session's RTT terminal went with it
     await waitFor('the RTT terminal closed', () => !vscode.window.terminals.some(t => t.name.startsWith('RTT')) || undefined, 5000);
+});
+
+it('a Keil .axf a preLaunchTask builds: GDB loads the hex of the built one (made after the task)', async api => {
+    if (!process.env.GDBESP32_REAL_GDB) {
+        console.log('        (skipped: no GDB)');
+        return;
+    }
+    const folder = vscode.workspace.workspaceFolders![0];
+    const built = path.join(folder.uri.fsPath, 'build', 'keil-built.axf');
+    fs.rmSync(built, { force: true });
+    // The "build": copies the Keil-like .axf into place (not there when the configuration is resolved)
+    fs.writeFileSync(path.join(folder.uri.fsPath, '.vscode', 'tasks.json'), JSON.stringify({
+        version: '2.0.0',
+        tasks: [{
+            label: 'build keil', type: 'process', command: process.execPath,
+            args: ['-e', `require('fs').copyFileSync('build/keil.axf', 'build/keil-built.axf')`],
+            options: { cwd: '${workspaceFolder}', env: { ELECTRON_RUN_AS_NODE: '1' } }, problemMatcher: [],
+        }],
+    }));
+    await fake('POST', '/test/set', { gdb_log_clear: true });
+    const started = new Promise<vscode.DebugSession>(resolve => {
+        const listener = vscode.debug.onDidStartDebugSession(session => {
+            listener.dispose();
+            resolve(session);
+        });
+    });
+    try {
+        const ok = await vscode.debug.startDebugging(folder, {
+            type: 'gdb-esp32', request: 'launch', name: 'keil task', executable: '${workspaceFolder}/build/keil-built.axf',
+            preLaunchTask: 'build keil', openRtt: false,
+        });
+        assert.ok(ok, 'started');
+        const session = await started;
+        const commands: string[] = session.configuration.overrideLaunchCommands;
+        const hex = /^load "(.+)"$/.exec(commands[1])![1];
+        await waitFor('GDB load to finish', async () => (await fake('GET', '/test/state')).gdb_packets.includes('vFlashDone'), 60000);
+        // Code, then the initial values right after it: the load image, not a plain "load" of the .axf
+        assert.deepStrictEqual(parseIntelHex(fs.readFileSync(hex, 'latin1')).map(s => [s.addr, s.data.length]), [[0x08000000, 0x50]]);
+        const ended = new Promise<void>(resolve => {
+            const listener = vscode.debug.onDidTerminateDebugSession(() => {
+                listener.dispose();
+                resolve();
+            });
+        });
+        await vscode.debug.stopDebugging(session);
+        await ended;
+        await waitFor('GDB gone', async () => {
+            const status = await api.manager.refreshStatus();
+            return status && !status.gdb?.connected;
+        }, 15000);
+    } finally {
+        fs.rmSync(path.join(folder.uri.fsPath, '.vscode', 'tasks.json'), { force: true });
+        fs.rmSync(built, { force: true });
+    }
 });
 
 it('Flash programs the launch configuration\'s file: the ELF, or the loadFile when set', async api => {
@@ -459,7 +621,8 @@ it('USB: a gdb-esp32 configuration becomes a cortex-debug one for OpenOCD', asyn
     });
     try {
         await vscode.debug.startDebugging(vscode.workspace.workspaceFolders![0], {
-            type: 'gdb-esp32', request: 'launch', name: 'usb', executable: '${workspaceFolder}/build/app.elf',
+            // Empty: not set, the setting's (not a picker that never takes)
+            type: 'gdb-esp32', request: 'launch', name: 'usb', executable: '${workspaceFolder}/build/app.elf', openocdTarget: '',
         });
         await waitFor('the resolved configuration', () => captured);
     } finally {
@@ -549,7 +712,8 @@ it('J-Link: a gdb-esp32 configuration becomes a cortex-debug one for J-Link', as
     });
     try {
         await vscode.debug.startDebugging(vscode.workspace.workspaceFolders![0], {
-            type: 'gdb-esp32', request: 'launch', name: 'jlink', executable: '${workspaceFolder}/build/app.elf',
+            // Empty: not set, the setting's (not a picker that never takes)
+            type: 'gdb-esp32', request: 'launch', name: 'jlink', executable: '${workspaceFolder}/build/app.elf', jlinkDevice: '',
         });
         await waitFor('the resolved configuration', () => captured);
     } finally {
@@ -636,6 +800,18 @@ it('transport: picking one wins over gdbEsp32.transport set to another', async a
         assert.strictEqual(api.manager.transport, 'network');
         assert.strictEqual(cfg().inspect<string>('transport')!.workspaceValue, 'network');
     } finally {
+        await cfg().update('transport', undefined, vscode.ConfigurationTarget.Workspace);
+    }
+    // The user's setting (every workspace): hidden in this one, not changed
+    await cfg().update('transport', 'usb', vscode.ConfigurationTarget.Global);
+    try {
+        assert.strictEqual(api.manager.transport, 'usb');
+        await api.manager.use({ host: '127.0.0.1', port: ports.gdb });
+        assert.strictEqual(api.manager.transport, 'network');
+        assert.strictEqual(cfg().inspect<string>('transport')!.globalValue, 'usb', 'other workspaces keep theirs');
+        assert.strictEqual(cfg().inspect<string>('transport')!.workspaceValue, 'network');
+    } finally {
+        await cfg().update('transport', undefined, vscode.ConfigurationTarget.Global);
         await cfg().update('transport', undefined, vscode.ConfigurationTarget.Workspace);
     }
 });

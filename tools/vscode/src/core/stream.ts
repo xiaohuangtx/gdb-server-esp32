@@ -120,8 +120,10 @@ export class OutputFormatter {
         if (n === this.terminal) {
             return '';
         }
+        // A character left unfinished goes to the terminal it was written to (as U+FFFD), not the next one
+        const rest = this.text(this.decoder.end());
         this.terminal = n;
-        return this.newLine();
+        return rest + this.newLine();
     }
 
     private text(s: string): string {
@@ -142,8 +144,11 @@ export class OutputFormatter {
                 continue;
             }
             if (this.lastCR) {
-                // A lone CR: back to the start of the same line (progress output)
+                // A lone CR: back to the start of the same line (progress output); the prefix again, over the old one
                 this.lastCR = false;
+                if (!this.atLineStart) {
+                    out += this.prefix();
+                }
             }
             if (this.atLineStart) {
                 out += this.prefix();

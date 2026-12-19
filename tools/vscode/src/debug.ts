@@ -13,18 +13,18 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { elfHasSymbol, elfLoadSegments, gdbLoadMisses, toIntelHex } from './core/image';
 import { isLocalName } from './core/mdns';
-import { DETACH_RESUMES, adapterCommands, targetFile } from './core/openocd';
+import { DETACH_RESUMES, adapterCommands, afterTargetCommands, targetFile } from './core/openocd';
 import { JLINK_RESET } from './core/jlink';
 import { DEFAULT_GDB_PORT, Device, DeviceManager, Transport, deviceKey, isLocalProbe, parseDeviceRef } from './device';
 import {
     DebugFiles, PICK_KEY, dynamicConfigurations, newConfiguration, newName, pickDebugFiles, pickLoadFile, saveConfiguration, savedFor, withFiles,
 } from './debugFiles';
-import { substitute } from './firmware';
+import { hasVariables, substitute } from './firmware';
 import { pickDevice } from './picker';
 import { JLinkSupport } from './jlink';
 import { Terminals } from './terminals';
 import { UsbSupport } from './usb';
-import { config, t } from './util';
+import { config, errorMessage, t } from './util';
 
 /** Our mark on a session's configuration: which debugger it uses, how */
 export interface SessionMark {
@@ -36,7 +36,21 @@ export interface SessionMark {
     rttTerminal?: string;
 }
 
+/** On a session's configuration: the hex to make when it starts (after its preLaunchTask) */
+interface LoadHexJob {
+    elf: string;
+    hex: string;
+}
+
 const OWN_KEYS = ['device', 'load', 'loadFile', 'openRtt'];
+
+/**
+ * A session resolved for a probe here holds it until its debug adapter is
+ * created: this long after it, or after the last task it waits for (its
+ * preLaunchTask) ended; never longer than START_MAX_MS
+ */
+const START_GRACE_MS = 15000;
+const START_MAX_MS = 10 * 60 * 1000;
 
 /** Label of Cortex-Debug's RTT terminal over USB (its name, "-1"… added when taken) */
 const USB_RTT_LABEL = 'RTT · USB';
@@ -49,50 +63,104 @@ const JLINK_RESET_HALT = JLINK_RESET.resetHalt.map(c => `monitor ${c}`);
 const FLUSH_REGISTERS = 'maintenance flush register-cache';
 
 /**
- * The file GDB loads: the loadFile when set; for an ELF that GDB would load
- * wrongly (Keil's .axf, see gdbLoadMisses) a hex of its load image, made
- * here; else none (GDB loads the executable)
+ * Where the hex of an ELF's load image goes (one per ELF): the temp
+ * directory (the system clears it), one per user (Linux's /tmp is shared:
+ * another user's directory cannot be written)
  */
-export function loadFileFor(cfg: vscode.DebugConfiguration, folder: vscode.WorkspaceFolder | undefined): string | undefined {
+function loadHexPath(executable: string): string {
+    const user = process.getuid?.() ?? os.userInfo().username;
+    const hexDir = path.join(os.tmpdir(), `gdb-esp32-${user}`);
+    const tag = crypto.createHash('sha1').update(path.resolve(executable)).digest('hex').slice(0, 8);
+    return path.join(hexDir, `${path.basename(executable, path.extname(executable))}-${tag}.hex`);
+}
+
+/** Writes the hex of an ELF's load image (throws when the ELF cannot be read) */
+export function writeLoadHex(elf: string, hex: string): void {
+    const data = fs.readFileSync(elf);
+    fs.mkdirSync(path.dirname(hex), { recursive: true });
+    fs.writeFileSync(hex, toIntelHex(elfLoadSegments(data, path.basename(elf))));
+}
+
+/**
+ * The file GDB loads: the loadFile when set; for an ELF that GDB would load
+ * wrongly (Keil's .axf, see gdbLoadMisses) a hex of its load image; else
+ * none (GDB loads the executable). elf: the hex is made when the session
+ * starts, from the ELF the preLaunchTask built (it runs after this).
+ */
+export function loadFileFor(cfg: vscode.DebugConfiguration, folder: vscode.WorkspaceFolder | undefined): { file: string; elf?: string } | undefined {
     if (typeof cfg.loadFile === 'string' && cfg.loadFile.trim()) {
-        return substitute(cfg.loadFile.trim(), folder);
+        return { file: substitute(cfg.loadFile.trim(), folder) };
     }
     if (typeof cfg.executable !== 'string') {
         return undefined;
     }
     const executable = substitute(cfg.executable, folder);
+    if (hasVariables(executable)) {
+        return undefined;  // ${command:…} and the like: not known here
+    }
+    const builtLater = typeof cfg.preLaunchTask === 'string' && cfg.preLaunchTask.trim() !== '';
+    let data: Buffer | undefined;
     try {
-        const data = fs.readFileSync(executable);
-        if (!gdbLoadMisses(data)) {
-            return undefined;
-        }
-        const dir = path.join(os.tmpdir(), 'gdb-esp32');
-        fs.mkdirSync(dir, { recursive: true });
-        const tag = crypto.createHash('sha1').update(path.resolve(executable)).digest('hex').slice(0, 8);
-        const hex = path.join(dir, `${path.basename(executable, path.extname(executable))}-${tag}.hex`);
-        fs.writeFileSync(hex, toIntelHex(elfLoadSegments(data, path.basename(executable))));
-        return hex;
+        data = fs.readFileSync(executable);
     } catch {
-        // Not built yet, or not an ELF: GDB says so
+        // Not built yet
+    }
+    // Not built yet but a preLaunchTask builds it: Keil's output is an .axf
+    if (!(data ? gdbLoadMisses(data) : builtLater && /\.axf$/i.test(executable))) {
         return undefined;
     }
+    const hex = loadHexPath(executable);
+    // The last build's hex must not be loaded if making the new one fails
+    fs.rmSync(hex, { force: true });
+    if (builtLater) {
+        return { file: hex, elf: executable };
+    }
+    try {
+        writeLoadHex(executable, hex);
+    } catch (error) {
+        // GDB then finds no file to load: better than "load" of the .axf (initial values in RAM, a HardFault)
+        void vscode.window.showErrorMessage(t('Cannot make the image to load from {0}: {1}', path.basename(executable), errorMessage(error)));
+    }
+    return { file: hex };
 }
 
 /**
- * GDB's commands to start a launch session: reset and halt, program (the
- * executable, the loadFile or the hex of a Keil .axf), then reset and halt
- * again: "load" sets the PC to the ELF's entry (Keil: __main, past
- * Reset_Handler and SystemInit, the FPU still off), a reset starts as the
- * chip does. GDB does not know a monitor command reset the core: it reads
- * the registers again (else it shows the PC "load" set).
+ * GDB's commands to start a launch session (unless the configuration has
+ * its own): reset and halt, program (the executable, the loadFile or the
+ * hex of a Keil .axf), then reset and halt again: "load" sets the PC to the
+ * ELF's entry (Keil: __main, past Reset_Handler and SystemInit, the FPU
+ * still off), a reset starts as the chip does. GDB does not know a monitor
+ * command reset the core: it reads the registers again (else it shows the
+ * PC "load" set).
  */
-export function launchCommands(cfg: vscode.DebugConfiguration, folder: vscode.WorkspaceFolder | undefined, resetHalt = RESET_HALT): string[] {
-    if (cfg.load === false) {
-        return [...resetHalt];
+export function setLaunchCommands(out: vscode.DebugConfiguration, cfg: vscode.DebugConfiguration, folder: vscode.WorkspaceFolder | undefined,
+    resetHalt = RESET_HALT): void {
+    if (out.overrideLaunchCommands !== undefined) {
+        return;
     }
-    const loadFile = loadFileFor(cfg, folder);
+    if (cfg.load === false) {
+        out.overrideLaunchCommands = [...resetHalt];
+        return;
+    }
+    const load = loadFileFor(cfg, folder);
+    if (load?.elf) {
+        out.gdbEsp32LoadHex = { elf: load.elf, hex: load.file } as LoadHexJob;
+    }
     // Forward slashes and quotes: GDB splits the argument like a shell (backslash escapes)
-    return [...resetHalt, loadFile ? `load "${loadFile.replace(/\\/g, '/')}"` : 'load', ...resetHalt, FLUSH_REGISTERS];
+    out.overrideLaunchCommands = [...resetHalt, load ? `load "${load.file.replace(/\\/g, '/')}"` : 'load', ...resetHalt, FLUSH_REGISTERS];
+}
+
+/** The hex of a Keil .axf the session's preLaunchTask built (see loadFileFor) */
+function makeLoadHex(session: vscode.DebugSession): void {
+    const job = session.configuration.gdbEsp32LoadHex as LoadHexJob | undefined;
+    if (!job || typeof job.elf !== 'string' || typeof job.hex !== 'string') {
+        return;
+    }
+    try {
+        writeLoadHex(job.elf, job.hex);
+    } catch (error) {
+        void vscode.window.showErrorMessage(t('Cannot make the image to load from {0}: {1}', path.basename(job.elf), errorMessage(error)));
+    }
 }
 
 /** Whether a session's launch commands program the target */
@@ -103,20 +171,27 @@ export function sessionLoads(configuration: vscode.DebugConfiguration): boolean 
 
 /**
  * Cortex-Debug's RTT (over OpenOCD or J-Link) when the firmware has the
- * control block and RTT is wanted: sets out.rttConfig, returns the terminal's label
+ * control block and RTT is wanted: sets out.rttConfig, returns the terminal's
+ * label. Not built yet, a preLaunchTask builds it (after this): on, and
+ * Cortex-Debug looks for the control block in the built ELF (without one it
+ * turns RTT off, a line in the debug console).
  */
 function cortexRtt(folder: vscode.WorkspaceFolder | undefined, cfg: vscode.DebugConfiguration, out: vscode.DebugConfiguration, label: string): string | undefined {
     const open = typeof cfg.openRtt === 'boolean' ? cfg.openRtt : config(folder).get<boolean>('rtt.openOnDebug', true);
     if (out.rttConfig !== undefined || !open || typeof cfg.executable !== 'string') {
         return undefined;
     }
+    const executable = substitute(cfg.executable, folder);
+    let data: Buffer | undefined;
     try {
-        if (elfHasSymbol(fs.readFileSync(substitute(cfg.executable, folder)), '_SEGGER_RTT')) {
-            out.rttConfig = { enabled: true, address: 'auto', decoders: [{ label, port: 0, type: 'console' }] };
-            return label;
-        }
+        data = fs.readFileSync(executable);
     } catch {
-        // Not built yet: GDB says so
+        // Not built yet
+    }
+    const builtLater = typeof cfg.preLaunchTask === 'string' && cfg.preLaunchTask.trim() !== '';
+    if (data ? elfHasSymbol(data, '_SEGGER_RTT') : builtLater && !hasVariables(executable)) {
+        out.rttConfig = { enabled: true, address: 'auto', decoders: [{ label, port: 0, type: 'console' }] };
+        return label;
     }
     return undefined;
 }
@@ -126,6 +201,16 @@ export class DebugSupport implements vscode.Disposable {
     /** Sessions that opened our RTT terminal: the key of its debugger */
     private readonly rttOpened = new Map<string, string>();
     private readonly disposables: vscode.Disposable[] = [];
+    /**
+     * USB / J-Link sessions resolved, their debug adapter not created yet
+     * (the preLaunchTask runs): a second F5 meanwhile would start a second
+     * GDB server that cannot open the probe
+     */
+    private readonly starting = new Map<'usb' | 'jlink', { until: number; max: number }>();
+    /** Tasks started while one is resolved (its preLaunchTask, most likely; background ones never end, not counted) */
+    private readonly startingTasks = new Set<vscode.TaskExecution>();
+    /** USB / J-Link sessions from their debug adapter's creation to their end (a failed launch ends too): they hold the probe */
+    private readonly adapters = new Map<string, 'usb' | 'jlink'>();
 
     constructor(private readonly manager: DeviceManager, private readonly terminals: Terminals, private readonly usb: UsbSupport,
         private readonly jlink: JLinkSupport) {
@@ -145,8 +230,35 @@ export class DebugSupport implements vscode.Disposable {
             vscode.debug.registerDebugConfigurationProvider('cortex-debug', {
                 resolveDebugConfiguration: (_folder, cfg) => this.resolveCortexDebug(cfg),
             }),
+            // Created when the session starts, after its preLaunchTask built the ELF, before GDB loads
+            vscode.debug.registerDebugAdapterTrackerFactory('cortex-debug', {
+                createDebugAdapterTracker: session => {
+                    makeLoadHex(session);
+                    // From now on the session holds the probe (until it ends, launched or not)
+                    const transport = (session.configuration.gdbEsp32 as SessionMark | undefined)?.transport;
+                    if (transport === 'usb' || transport === 'jlink') {
+                        this.adapters.set(session.id, transport);
+                        this.starting.delete(transport);
+                    }
+                    return undefined;
+                },
+            }),
             vscode.debug.onDidStartDebugSession(session => this.onStart(session)),
+            // A preLaunchTask: the reservation lasts while it runs, then the session starts or never does (the build failed)
+            vscode.tasks.onDidStartTask(e => {
+                if (this.starting.size && !e.execution.task.isBackground) {
+                    this.startingTasks.add(e.execution);
+                }
+            }),
+            vscode.tasks.onDidEndTask(e => {
+                if (this.startingTasks.delete(e.execution)) {
+                    for (const reservation of this.starting.values()) {
+                        reservation.until = Date.now() + START_GRACE_MS;
+                    }
+                }
+            }),
             vscode.debug.onDidTerminateDebugSession(session => {
+                this.adapters.delete(session.id);
                 if (this.sessions.delete(session.id)) {
                     const mark = session.configuration.gdbEsp32 as SessionMark;
                     this.closeRtt(session, mark);
@@ -252,12 +364,13 @@ export class DebugSupport implements vscode.Disposable {
             return undefined;
         }
         cfg = checked;
-        const transport: Transport = cfg.transport === 'usb' || cfg.transport === 'network' || cfg.transport === 'jlink' ? cfg.transport : this.manager.transport;
+        const transport: Transport = cfg.transport === 'usb' || cfg.transport === 'network' || cfg.transport === 'jlink' ? cfg.transport
+            : this.manager.transportIn(folder);
         if (transport === 'usb') {
-            return this.resolveUsb(folder, cfg);
+            return this.resolveLocal('usb', folder, cfg, token);
         }
         if (transport === 'jlink') {
-            return this.resolveJlink(folder, cfg);
+            return this.resolveLocal('jlink', folder, cfg, token);
         }
         let device: Device | undefined;
         if (typeof cfg.device === 'string' && cfg.device.trim()) {
@@ -283,7 +396,7 @@ export class DebugSupport implements vscode.Disposable {
         }
         out.cwd ??= folder?.uri.fsPath;
         if (cfg.request !== 'attach') {
-            out.overrideLaunchCommands ??= launchCommands(cfg, folder);
+            setLaunchCommands(out, cfg, folder);
         }
         out.overrideRestartCommands ??= ['monitor reset halt'];
         out.overrideResetCommands ??= ['monitor reset halt'];
@@ -310,12 +423,8 @@ export class DebugSupport implements vscode.Disposable {
         if (!command) {
             return undefined;
         }
-        const options = await this.usb.ensureOptions({ target: typeof cfg.openocdTarget === 'string' ? cfg.openocdTarget : undefined });
+        const options = await this.usb.ensureOptions({ target: typeof cfg.openocdTarget === 'string' ? cfg.openocdTarget : undefined }, folder);
         if (!options) {
-            return undefined;
-        }
-        if (this.probeSession('usb')) {
-            void vscode.window.showErrorMessage(t('A debug session already uses the USB debugger: stop it first.'));
             return undefined;
         }
         const out: vscode.DebugConfiguration = { ...cfg, type: 'cortex-debug', servertype: 'openocd' };
@@ -328,9 +437,10 @@ export class DebugSupport implements vscode.Disposable {
         }
         out.configFiles ??= [targetFile(options.target)];
         out.openOCDPreConfigLaunchCommands = [...adapterCommands(options), ...(cfg.openOCDPreConfigLaunchCommands ?? [])];
-        out.openOCDLaunchCommands = [DETACH_RESUMES, ...(cfg.openOCDLaunchCommands ?? [])];
+        // After the target config (Cortex-Debug's configFiles): the user's clock wins over the config's
+        out.openOCDLaunchCommands = [...afterTargetCommands(options), DETACH_RESUMES, ...(cfg.openOCDLaunchCommands ?? [])];
         if (cfg.request !== 'attach') {
-            out.overrideLaunchCommands ??= launchCommands(cfg, folder);
+            setLaunchCommands(out, cfg, folder);
         }
         out.overrideRestartCommands ??= ['monitor reset halt'];
         out.overrideResetCommands ??= ['monitor reset halt'];
@@ -354,12 +464,8 @@ export class DebugSupport implements vscode.Disposable {
         if (!tools) {
             return undefined;
         }
-        const options = await this.jlink.ensureOptions({ device: typeof cfg.jlinkDevice === 'string' ? cfg.jlinkDevice : undefined });
+        const options = await this.jlink.ensureOptions({ device: typeof cfg.jlinkDevice === 'string' ? cfg.jlinkDevice : undefined }, folder);
         if (!options) {
-            return undefined;
-        }
-        if (this.probeSession('jlink')) {
-            void vscode.window.showErrorMessage(t('A debug session already uses the J-Link: stop it first.'));
             return undefined;
         }
         const out: vscode.DebugConfiguration = { ...cfg, type: 'cortex-debug', servertype: 'jlink' };
@@ -378,7 +484,7 @@ export class DebugSupport implements vscode.Disposable {
         }
         out.serverArgs = ['-speed', String(options.speed), ...(Array.isArray(cfg.serverArgs) ? cfg.serverArgs : [])];
         if (cfg.request !== 'attach') {
-            out.overrideLaunchCommands ??= launchCommands(cfg, folder, JLINK_RESET_HALT);
+            setLaunchCommands(out, cfg, folder, JLINK_RESET_HALT);
         }
         out.overrideRestartCommands ??= [...JLINK_RESET_HALT];
         out.overrideResetCommands ??= [...JLINK_RESET_HALT];
@@ -418,7 +524,11 @@ export class DebugSupport implements vscode.Disposable {
      */
     private async checkFiles(folder: vscode.WorkspaceFolder | undefined, cfg: vscode.DebugConfiguration): Promise<vscode.DebugConfiguration | undefined> {
         const value = (key: string) => (typeof cfg[key] === 'string' ? (cfg[key] as string).trim() : '');
-        const missing = (file: string) => file !== '' && !cfg.preLaunchTask && !/\$\{(command|input):/.test(file) && !fs.existsSync(substitute(file, folder));
+        // Variables substitute does not know (${command:…}, ${cwd}…): VS Code resolves them, GDB says when the file is not there
+        const missing = (file: string) => {
+            const resolved = file === '' || cfg.preLaunchTask ? '' : substitute(file, folder);
+            return resolved !== '' && !hasVariables(resolved) && !fs.existsSync(resolved);
+        };
         const executable = value('executable');
         let problem: string | undefined;
         if (!executable) {
@@ -444,6 +554,71 @@ export class DebugSupport implements vscode.Disposable {
             await saveConfiguration(folder, updated).catch(() => undefined);
         }
         return updated;
+    }
+
+    /**
+     * USB / J-Link: one session at a time (its GDB server holds the probe),
+     * counting one resolved but not started yet; the pickers on the way may
+     * be cancelled (the token then)
+     */
+    private async resolveLocal(transport: 'usb' | 'jlink', folder: vscode.WorkspaceFolder | undefined, cfg: vscode.DebugConfiguration,
+        token: vscode.CancellationToken | undefined): Promise<vscode.DebugConfiguration | undefined> {
+        const busy = async () => {
+            if (this.probeSession(transport) || [...this.adapters.values()].includes(transport)) {
+                void vscode.window.showErrorMessage(transport === 'usb' ? t('A debug session already uses the USB debugger: stop it first.')
+                    : t('A debug session already uses the J-Link: stop it first.'));
+                return true;
+            }
+            if (!this.reserved(transport)) {
+                return false;
+            }
+            // Only about to start (or it never will: the way out, should the reservation be wrong)
+            const anyway = t('Start Anyway');
+            const choice = await vscode.window.showWarningMessage(transport === 'usb'
+                ? t('A debug session with the USB debugger is starting: a second one cannot open it.')
+                : t('A debug session with the J-Link is starting: a second one cannot open it.'), anyway);
+            if (choice !== anyway) {
+                return true;
+            }
+            this.starting.delete(transport);
+            return false;
+        };
+        if (await busy()) {
+            return undefined;
+        }
+        const out = transport === 'usb' ? await this.resolveUsb(folder, cfg) : await this.resolveJlink(folder, cfg);
+        // Checked again: another F5 may have got there while this one waited for a picker
+        if (!out || token?.isCancellationRequested || await busy()) {
+            return undefined;
+        }
+        const now = Date.now();
+        this.starting.set(transport, { until: now + START_GRACE_MS, max: now + START_MAX_MS });
+        return out;
+    }
+
+    /** A session resolved for this probe that has not created its debug adapter yet, and still may */
+    private reserved(transport: 'usb' | 'jlink'): boolean {
+        const reservation = this.starting.get(transport);
+        const now = Date.now();
+        if (reservation && now < reservation.max && (now < reservation.until || this.startingTasks.size > 0)) {
+            return true;
+        }
+        this.starting.delete(transport);
+        if (this.starting.size === 0) {
+            this.startingTasks.clear();
+        }
+        return false;
+    }
+
+    /**
+     * A session of ours with this probe starting: its debug adapter made, not
+     * started yet, or its preLaunchTask building. (Only resolved, nothing
+     * running: it may never start, another provider having cancelled it; not
+     * counted, so flashing is not held up for nothing.)
+     */
+    probeStarting(transport: 'usb' | 'jlink'): boolean {
+        return [...this.adapters.entries()].some(([id, held]) => held === transport && !this.sessions.has(id))
+            || (this.reserved(transport) && this.startingTasks.size > 0);
     }
 
     /** Our running debug session with this probe on this computer, if any (it holds the probe then) */

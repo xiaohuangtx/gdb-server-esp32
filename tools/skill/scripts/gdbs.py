@@ -1317,10 +1317,19 @@ def cmd_usb_server(p, a):
         cmd += ["-c", "if {[catch {adapter usb vid_pid %s}]} {cmsis_dap_vid_pid %s}" % (vp, vp)]
     if serial:
         cmd += ["-c", "adapter serial %s" % serial]
-    cmd += ["-c", "transport select swd", "-c", "adapter speed %d" % a.speed]
+    speed_env = os.environ.get("GDBS_USB_SPEED")
+    speed = a.speed if a.speed is not None else int(speed_env) if speed_env else 4000
+    cmd += ["-c", "transport select swd", "-c", "adapter speed %d" % speed]
     if tapid:
         cmd += ["-c", "set CPUTAPID %s" % tapid]
-    cmd += ["-f", target,
+    cmd += ["-f", target]
+    if a.speed is not None or speed_env:
+        # 目标配置会改 SWD 时钟(stm32f4x 还在 reset-init 里调到 8 MHz)：指定了就在它之后再设一次，
+        # reset-init 里原来的(时钟、PLL 设置)保留，最后再设回指定的
+        cmd += ["-c", "adapter speed %d" % speed,
+                "-c", 'set _gdbs_t [target current]; $_gdbs_t configure -event reset-init '
+                      '"[$_gdbs_t cget -event reset-init]\n adapter speed %d"' % speed]
+    cmd += [
             "-c", "bindto 127.0.0.1",
             "-c", "gdb port %s" % os.environ.get("GDBS_GDB_PORT", "3333"),
             "-c", "tcl port %d" % tcl_port,
@@ -1772,7 +1781,7 @@ def build_parser():
     p.add_argument("--target", help="OpenOCD 目标配置，默认 $GDBS_OCD_TARGET")
     p.add_argument("--cputapid", help="兼容芯片的 DPIDR，默认 $GDBS_OCD_CPUTAPID")
     p.add_argument("--serial", help="接了多个调试器时选 USB 序列号，默认 $GDBS_USB_SERIAL")
-    p.add_argument("--speed", type=int, default=int(os.environ.get("GDBS_USB_SPEED", "4000")))
+    p.add_argument("--speed", type=int, help="SWD 时钟 kHz，默认 $GDBS_USB_SPEED，都没给时 4000(目标配置可能改掉)")
     p.add_argument("--rtt", nargs=2, default=("0x20000000", "0x10000"), metavar=("START", "SIZE"),
                    help="RTT 控制块搜索范围")
     p.add_argument("--stop", action="store_true", help="停掉正在运行的 usb-server(OpenOCD 一并退出)")

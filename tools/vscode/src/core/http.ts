@@ -6,8 +6,11 @@ import * as http from 'http';
 
 /** Network failure: connection refused, timeout, no route */
 export class Unreachable extends Error {
-    /** notSent: no connection was made, so the request surely did not run on the device (safe to retry) */
-    constructor(message: string, readonly notSent = false) {
+    /**
+     * notSent: no connection was made, so the request surely did not run on the device (safe to retry).
+     * code: the system's error code (ECONNREFUSED…); timeoutS: no answer in that many seconds
+     */
+    constructor(message: string, readonly notSent = false, readonly code?: string, readonly timeoutS?: number) {
         super(message);
         this.name = 'Unreachable';
     }
@@ -84,7 +87,7 @@ export class DeviceHttp {
                 const chunks: Buffer[] = [];
                 res.on('data', (chunk: Buffer) => chunks.push(chunk));
                 res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
-                res.on('error', error => reject(new Unreachable(error.message)));
+                res.on('error', error => reject(new Unreachable(error.message, false, (error as NodeJS.ErrnoException).code)));
             });
             let connected = false;
             req.on('socket', socket => {
@@ -95,8 +98,13 @@ export class DeviceHttp {
                     connected = true;
                 });
             });
-            req.setTimeout(timeoutMs, () => req.destroy(new Error(`no answer in ${Math.round(timeoutMs / 1000)} s`)));
-            req.on('error', error => reject(new Unreachable(error.message, !connected)));
+            let timedOut = false;
+            req.setTimeout(timeoutMs, () => {
+                timedOut = true;
+                req.destroy(new Error(`no answer in ${Math.round(timeoutMs / 1000)} s`));
+            });
+            req.on('error', error => reject(new Unreachable(error.message, !connected, (error as NodeJS.ErrnoException).code,
+                timedOut ? Math.round(timeoutMs / 1000) : undefined)));
             req.end(body);
         });
     }

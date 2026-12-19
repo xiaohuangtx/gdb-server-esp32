@@ -28,7 +28,10 @@ export class FlashError extends Error {
 
 export const hex8 = (n: number) => '0x' + (n >>> 0).toString(16).toUpperCase().padStart(8, '0');
 
-/** "0x08000000-0x08004000" (end exclusive) */
+/**
+ * "0x08000000-0x08004000" (end exclusive). Addresses are hex with or without
+ * 0x: "08004000" is not decimal (that would protect nothing)
+ */
 export function parseRanges(items: readonly string[]): Array<[number, number]> {
     const out: Array<[number, number]> = [];
     for (const item of items) {
@@ -36,14 +39,41 @@ export function parseRanges(items: readonly string[]): Array<[number, number]> {
         if (!m) {
             throw new Error(`bad range "${item}"`);
         }
-        const lo = parseNumber(m[1]);
-        const hi = parseNumber(m[2]);
+        const lo = parseHex(m[1]);
+        const hi = parseHex(m[2]);
         if (hi <= lo) {
             throw new Error(`bad range "${item}": the end is not after the start`);
         }
         out.push([lo, hi]);
     }
     return out;
+}
+
+/**
+ * Numbers of a setting that look meant as decimal, though read as hex (no
+ * 0x, digits only, no leading zero, 6 digits at most: "65536",
+ * "4096"), with what they were meant as in hex: [text, 0x…]
+ */
+export function decimalLooking(text: string): Array<[string, string]> {
+    const out: Array<[string, string]> = [];
+    for (const token of text.split(/[\s,\-]+/)) {
+        if (/^[1-9][0-9]{1,5}$/.test(token)) {
+            out.push([token, '0x' + parseInt(token, 10).toString(16).toUpperCase()]);
+        }
+    }
+    return out;
+}
+
+/**
+ * An address or size from a setting: hex with or without 0x ("08004000" is
+ * not decimal, which would point somewhere else without a word)
+ */
+export function parseHex(text: string): number {
+    const t = text.trim();
+    if (!/^(0[xX])?[0-9a-fA-F]+$/.test(t)) {
+        throw new Error(`not a hex number: "${text}"`);
+    }
+    return parseInt(t.replace(/^0[xX]/, ''), 16);
 }
 
 /** Hex with 0x, else hex if it has hex letters, else decimal */

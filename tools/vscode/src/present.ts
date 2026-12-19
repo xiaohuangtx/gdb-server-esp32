@@ -85,7 +85,7 @@ export function detailRows(device: Device): Array<[string, string, string?]> {
         rows.push([t('Flash'), t('no flash driver (upload an FLM on the admin page)')]);
     }
     if (target.fault_monitor && target.fault_monitor !== 'off') {
-        rows.push([t('Fault monitor'), target.fault_monitor]);
+        rows.push([t('Fault monitor'), faultMonitorText(target.fault_monitor)]);
     }
     if (s.swd?.clock_khz !== undefined) {
         rows.push(['SWD', s.swd.clock_khz ? `${s.swd.clock_khz} kHz` : t('fastest')]);
@@ -130,4 +130,17 @@ export function tooltip(device: Device, headline?: string): vscode.MarkdownStrin
     }
     md.appendMarkdown('\n' + t('Click to choose another debugger'));
     return md;
+}
+
+/** The debugger's fault monitor state, in the UI language */
+function faultMonitorText(state: string): string {
+    switch (state) {
+        case 'armed': return t('watching');
+        case 'caught': return t('caught a fault (core halted at it)');
+        case 'gdb': return t('ended: GDB connected');
+        case 'external': return t('ended: a CMSIS-DAP host took the target');
+        case 'released': return t('ended: fault catch turned off');
+        case 'lost': return t('ended: the target stopped answering');
+        default: return state;
+    }
 }

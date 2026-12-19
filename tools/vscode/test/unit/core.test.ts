@@ -3,13 +3,14 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { test } from 'node:test';
-import { FaultReport, findingText, parseAddr2line, reportMarkdown } from '../../src/core/fault';
-import { eraseRanges, keepViolations, parseNumber, parseRanges, unchangedSectors } from '../../src/core/flash';
+import { FaultReport, bestMatch, findingText, parseAddr2line, reportMarkdown } from '../../src/core/fault';
+import { decimalLooking, eraseRanges, keepViolations, parseHex, parseNumber, parseRanges, unchangedSectors } from '../../src/core/flash';
 import { elfLoadSegments, gdbLoadMisses, loadImage, parseIntelHex, preferHex } from '../../src/core/image';
 import { buildQuery, parseResponse } from '../../src/core/mdns';
 import { escapeBinary, gdbCrc32, parseFlashRegions } from '../../src/core/rsp';
+import { editArrayElement, findTopLevelArray, setArrayElement } from '../../src/core/jsonc';
 import { OutputFormatter, parseHexBytes, timestamp } from '../../src/core/stream';
-import { findKeilSvd, listPackSvds, parseKeilSvd } from '../../src/core/svd';
+import { findKeilSvd, keilPackRoots, listPackSvds, parseKeilSvd } from '../../src/core/svd';
 import { parseDeviceRef } from '../../src/deviceRef';
 import { ROOT, keilLikeElf } from './helpers';
 
@@ -42,6 +43,9 @@ test('Intel HEX: extended addresses, later records win, merging, errors', () => 
     ].join('\r\n');
     const segs = parseIntelHex(text);
     assert.deepStrictEqual(segs.map(s => [s.addr, [...s.data]]), [[0x08000000, [1, 2, 9, 4, 5, 6]], [0x08000100, [7]]]);
+    // Type 02 (segment): a record past the segment's end wraps to its start, as the specification says
+    const wrapped = parseIntelHex([rec(0, 2, [0x10, 0x00]), rec(0xfffe, 0, [1, 2, 3, 4]), rec(0, 1, [])].join('\n'));
+    assert.deepStrictEqual(wrapped.map(s => [s.addr, [...s.data]]), [[0x10000, [3, 4]], [0x1fffe, [1, 2]]]);
     assert.throws(() => parseIntelHex(':0100000001FF'), /checksum/);
     assert.throws(() => parseIntelHex('hello'), /not an Intel HEX/);
 });
@@ -101,9 +105,15 @@ test('erase ranges: sectors per region, merged; outside the flash; keep ranges',
 });
 
 test('parseRanges / parseNumber', () => {
-    assert.deepStrictEqual(parseRanges(['0x0800F800-0x08010000', ' 100 - 200 ']), [[0x0800f800, 0x08010000], [100, 200]]);
+    assert.deepStrictEqual(parseRanges(['0x0800F800-0x08010000', ' 100 - 200 ']), [[0x0800f800, 0x08010000], [0x100, 0x200]]);
+    // Without 0x still hex (as the setting's pattern): decimal would protect nothing
+    assert.deepStrictEqual(parseRanges(['08004000-08008000', '0800C000-08010000']), [[0x08004000, 0x08008000], [0x0800c000, 0x08010000]]);
     assert.throws(() => parseRanges(['0x200-0x100']));
     assert.throws(() => parseRanges(['abc']));
+    // Settings' addresses and sizes (gdbEsp32.rtt.searchRange): hex with or without 0x
+    assert.strictEqual(parseHex('20000000'), 0x20000000);
+    assert.strictEqual(parseHex('0x10000'), 0x10000);
+    assert.throws(() => parseHex('12g'));
     assert.strictEqual(parseNumber('0x10'), 16);
     assert.strictEqual(parseNumber('10'), 10);
     assert.strictEqual(parseNumber('1f'), 31);
@@ -144,13 +154,19 @@ test('terminal output: RTT virtual terminals marked, switch split across chunks'
     assert.strictEqual(out.replace(/\x1b\[\d+m/g, ''), 'boot\r\n1> err\r\nok\r\n');
     // A switch in the middle of a line ends it
     const g = new OutputFormatter({ rtt: true, timestamps: false, hex: false });
-    assert.strictEqual(g.push(Buffer.from('ab\xff2cd', 'latin1')).replace(/\x1b\[\d+m/g, ''), 'ab\r\n2> cd');
+    assert.strictEqual(g.push(Buffer.from('ab\xff2cd', 'latin1')).replace(/\x1b\[\d+m/g, ''), 'ab\r\n2> cd');    // A character left unfinished at a switch stays with its terminal; the next one starts clean
+    const u = new OutputFormatter({ rtt: true, timestamps: false, hex: false });
+    const cut = Buffer.concat([Buffer.from('温', 'utf8').subarray(0, 2), Buffer.from('\xff1ok', 'latin1')]);
+    assert.strictEqual(u.push(cut).replace(/\x1b\[\d+m/g, ''), '\ufffd\r\n1> ok');
 });
 
 test('terminal output: timestamps at line starts; hex dump with packet gaps', () => {
     let now = new Date(2026, 0, 1, 12, 34, 56, 789).getTime();
     const f = new OutputFormatter({ rtt: false, timestamps: true, hex: false, now: () => now });
     assert.strictEqual(f.push(Buffer.from('a\nb')).replace(/\x1b\[\d+m/g, ''), '[12:34:56.789] a\r\n[12:34:56.789] b');
+    // Progress output (a lone CR): the timestamp written again over the old one, not overwritten by the text
+    const p = new OutputFormatter({ rtt: false, timestamps: true, hex: false, now: () => now });
+    assert.strictEqual(p.push(Buffer.from('10%\r20%\r')).replace(/\x1b\[\d+m/g, ''), '[12:34:56.789] 10%\r[12:34:56.789] 20%\r');
     assert.strictEqual(timestamp(now), '12:34:56.789');
     const h = new OutputFormatter({ rtt: false, timestamps: false, hex: true, now: () => now, gapMs: 100 });
     assert.strictEqual(h.push(Buffer.from([1, 2])), '01 02 ');
@@ -249,6 +265,10 @@ test('SVD: the one a Keil project names, found in the installed packs', () => {
     const svd = parseKeilSvd(uvprojx)!;
     assert.deepStrictEqual(svd, { device: 'STM32F072CBTx', vendor: 'Keil', pack: 'STM32F0xx_DFP', version: '2.1.0', file: 'CMSIS/SVD/STM32F0x2.svd' });
     assert.strictEqual(parseKeilSvd('<SFDFile></SFDFile><PackID>Keil.X.1.0.0</PackID>'), undefined);
+    // Chosen by hand: a path of the project's (relative to the .uvprojx), no pack
+    const own = parseKeilSvd('<Device>STM32F103C8</Device><SFDFile>..\\svd\\STM32F103xx.svd</SFDFile>')!;
+    assert.deepStrictEqual(own, { device: 'STM32F103C8', file: '../svd/STM32F103xx.svd' });
+    assert.deepStrictEqual(keilPackRoots('darwin'), [], 'Keil\'s own folder: Windows only');
 
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'packs-'));
     try {
@@ -267,6 +287,11 @@ test('SVD: the one a Keil project names, found in the installed packs', () => {
         const exact = put('Keil/STM32F0xx_DFP/2.1.0/CMSIS/SVD/STM32F0x2.svd');
         assert.strictEqual(findKeilSvd(svd, [root]), exact);
 
+        const ownFile = put('svd/STM32F103xx.svd');
+        assert.strictEqual(findKeilSvd(own, [], path.join(root, 'MDK-ARM')), ownFile);
+        assert.strictEqual(findKeilSvd(own, []), undefined, 'relative: needs the project\'s folder');
+        assert.strictEqual(findKeilSvd({ file: ownFile }, []), ownFile, 'absolute');
+        fs.rmSync(path.join(root, 'svd'), { recursive: true });
         put('Keil/STM32F0xx_DFP/.Web/ignored.svd');
         put('.Download/ignored.svd');
         const listed = listPackSvds([root]).map(p => `${p.pack} ${path.basename(p.file)}`).sort();
@@ -285,4 +310,99 @@ test('GDB would load a Keil .axf wrongly (RW data at its RAM address); the plugi
         assert.strictEqual(gdbLoadMisses(fs.readFileSync(path.join(ROOT, '..', 'skill', 'tests', 'fixtures', name))), false, name);
     }
     assert.strictEqual(gdbLoadMisses(Buffer.from('not an elf')), false);
+});
+
+test('launch.json: one configuration changed or added in place, comments and layout kept', () => {
+    const text = [
+        '{',
+        '\t// Top comment',
+        '\t"version": "0.2.0",',
+        '\t"configurations": [',
+        '\t\t// old probe config',
+        '\t\t{ "name": "a", "url": "http://x/*not a comment*/", "n": [1, 2] }, /* inline */',
+        '\t\t// { "name": "disabled" },',
+        '\t\t{',
+        '\t\t\t"name": "b",',
+        '\t\t\t"type": "gdb-esp32"',
+        '\t\t},',
+        '\t]',
+        '}',
+    ].join('\n');
+    const span = findTopLevelArray(text, 'configurations')!;
+    assert.deepStrictEqual(span.elements.map(e => JSON.parse(text.slice(e.start, e.end)).name), ['a', 'b']);
+    const apply = (change: { start: number; end: number; text: string }) => text.slice(0, change.start) + change.text + text.slice(change.end);
+    const replaced = apply(setArrayElement(text, span, 1, { name: 'b', executable: 'x.elf' }));
+    assert.ok(replaced.includes('\t\t{\n\t\t\t"name": "b",\n\t\t\t"executable": "x.elf"\n\t\t},'), replaced);
+    for (const kept of ['// Top comment', '// old probe config', '/* inline */', '// { "name": "disabled" },', '"url": "http://x/*not a comment*/"']) {
+        assert.ok(replaced.includes(kept), kept);
+    }
+    const added = apply(setArrayElement(text, span, 2, { name: 'c' }));
+    assert.ok(added.includes('\t\t},\n\t\t{\n\t\t\t"name": "c"\n\t\t},\n\t]'), added);
+    const empty = '{\n    "configurations": []\n}';
+    const emptySpan = findTopLevelArray(empty, 'configurations')!;
+    const change = setArrayElement(empty, emptySpan, 0, { name: 'c' });
+    assert.strictEqual(empty.slice(0, change.start) + change.text + empty.slice(change.end), '{\n    "configurations": [\n        {\n            "name": "c"\n        }\n    ]\n}');
+    assert.strictEqual(findTopLevelArray('{ "other": { "configurations": [] } }', 'configurations'), undefined, 'top level only');
+});
+
+test('JSONC: a configuration changed property by property, comments inside it kept', () => {
+    const text = [
+        '{',
+        '    "configurations": [',
+        '        {',
+        '            // Our board',
+        '            "type": "gdb-esp32",',
+        '            "name": "b", /* the name */',
+        '            "executable": "${workspaceFolder}/old.axf", // built by Keil',
+        '            "loadFile": "old.hex",',
+        '            "svdFile": "x.svd" // registers',
+        '        }',
+        '    ]',
+        '}',
+    ].join('\n');
+    const old = { type: 'gdb-esp32', name: 'b', executable: '${workspaceFolder}/old.axf', loadFile: 'old.hex', svdFile: 'x.svd' };
+    const span = findTopLevelArray(text, 'configurations')!;
+    const apply = (change: { start: number; end: number; text: string }, from = text) => from.slice(0, change.start) + change.text + from.slice(change.end);
+    // A value changed, one gone (the last), one added
+    const changed = apply(editArrayElement(text, span, 0, old,
+        { type: 'gdb-esp32', name: 'b', executable: '${workspaceFolder}/new.axf', loadFile: 'old.hex', runToEntryPoint: 'main' }));
+    assert.strictEqual(changed, [
+        '{',
+        '    "configurations": [',
+        '        {',
+        '            // Our board',
+        '            "type": "gdb-esp32",',
+        '            "name": "b", /* the name */',
+        '            "executable": "${workspaceFolder}/new.axf", // built by Keil',
+        '            "loadFile": "old.hex",',
+        '            "runToEntryPoint": "main"',
+        '        }',
+        '    ]',
+        '}',
+    ].join('\n'));
+    // One gone from the middle: its whole line; one added after a comment ending the last line
+    const middle = apply(editArrayElement(text, span, 0, old, { type: 'gdb-esp32', name: 'b', executable: '${workspaceFolder}/old.axf', svdFile: 'x.svd', device: 'gdb-1.local' }));
+    assert.ok(middle.includes('"executable": "${workspaceFolder}/old.axf", // built by Keil\n            "svdFile": "x.svd", // registers\n            "device": "gdb-1.local"\n        }'), middle);
+    assert.ok(!middle.includes('loadFile'));
+    // Nothing changed: nothing written
+    const none = editArrayElement(text, span, 0, old, old);
+    assert.strictEqual(none.text, '');
+    assert.strictEqual(none.start, none.end);
+    // Not an object to edit: replaced whole
+    const arr = '{ "configurations": [ "x" ] }';
+    assert.strictEqual(apply(editArrayElement(arr, findTopLevelArray(arr, 'configurations')!, 0, 'x', { name: 'y' }), arr).replace(/\s+/g, ''), '{"configurations":[{"name":"y"}]}');
+});
+
+test('Settings read as hex: numbers that look written as decimal are pointed out', () => {
+    assert.deepStrictEqual(decimalLooking('0x20000000 65536'), [['65536', '0x10000']]);
+    assert.deepStrictEqual(decimalLooking('20000000 10000'), [['10000', '0x2710']], 'an address (8 digits) is meant as hex');
+    assert.deepStrictEqual(decimalLooking('0x08000000-0x08004000 08004000-08008000 FF00 0 9'), []);
+});
+
+test('Fault: of several files of a name, the one whose path ends like addr2line\'s, then the nearest to the ELF', () => {
+    const files = ['/w/a/Core/Src/main.c', '/w/b/Core/Src/main.c', '/w/b/test/main.c'];
+    assert.strictEqual(bestMatch(files, ['..', 'Core', 'Src', 'main.c'], '/w/b/MDK-ARM/Objects'), '/w/b/Core/Src/main.c');
+    assert.strictEqual(bestMatch(files, ['..', 'Core', 'Src', 'main.c'], '/w/a/build'), '/w/a/Core/Src/main.c');
+    assert.strictEqual(bestMatch(files, ['C:', 'x', 'test', 'MAIN.C'], '/w/a/build'), '/w/b/test/main.c', 'Windows paths, case aside');
+    assert.strictEqual(bestMatch([], ['main.c'], '/w'), undefined);
 });

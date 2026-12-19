@@ -12,7 +12,7 @@ import {
 } from './core/openocd';
 import { DeviceManager } from './device';
 import { substitute } from './firmware';
-import { config, t, which } from './util';
+import { config, saveProjectSetting, t, which } from './util';
 
 export class UsbSupport {
     private checked = new Map<string, string>();  // OpenOCD path -> version found fine
@@ -83,29 +83,34 @@ export class UsbSupport {
     }
 
     /** The target config: the debug configuration's, else gdbEsp32.usb.target */
-    target(fromConfig?: string): string | undefined {
-        const value = (fromConfig ?? config().get<string>('usb.target', '')).trim();
+    target(fromConfig?: string, folder?: vscode.WorkspaceFolder): string | undefined {
+        // An empty one in launch.json is not set: the setting's (else the picked one is never used)
+        const value = fromConfig?.trim() || config(folder).get<string>('usb.target', '').trim();
         if (!value) {
             return undefined;
         }
         // A file of the project (relative to it) or one of OpenOCD's scripts ("target/x.cfg")
-        const file = substitute(value);
+        const file = substitute(value, folder);
         return fs.existsSync(file) ? file : value;
     }
 
-    options(overrides: { target?: string } = {}): UsbOptions | undefined {
-        const target = this.target(overrides.target);
+    /** folder: the debug configuration's (its settings) */
+    options(overrides: { target?: string } = {}, folder?: vscode.WorkspaceFolder): UsbOptions | undefined {
+        const target = this.target(overrides.target, folder);
         if (!target) {
             return undefined;
         }
-        return { target, ...this.probeOptions() };
+        return { target, ...this.probeOptions(folder) };
     }
 
     /** The adapter options: which probe, its clock */
-    probeOptions(): Omit<UsbOptions, 'target'> {
-        const cfg = config();
+    probeOptions(folder?: vscode.WorkspaceFolder): Omit<UsbOptions, 'target'> {
+        const cfg = config(folder);
+        const set = cfg.inspect<number>('usb.speed');
         return {
             speed: cfg.get<number>('usb.speed', 4000),
+            // Set by the user somewhere (else the default only fills in where the target config has none)
+            speedSet: [set?.globalValue, set?.workspaceValue, set?.workspaceFolderValue].some(v => v !== undefined),
             vidpid: cfg.get<string>('usb.vidpid', DEFAULT_VIDPID).trim() || undefined,
             serial: cfg.get<string>('usb.serial', '').trim() || undefined,
             cputapid: cfg.get<string>('usb.cputapid', '').trim() || undefined,
@@ -113,11 +118,11 @@ export class UsbSupport {
     }
 
     /** The options, asking for the target config when it is not set yet */
-    async ensureOptions(overrides: { target?: string } = {}): Promise<UsbOptions | undefined> {
-        if (!this.target(overrides.target) && !await this.pickTarget()) {
+    async ensureOptions(overrides: { target?: string } = {}, folder?: vscode.WorkspaceFolder): Promise<UsbOptions | undefined> {
+        if (!this.target(overrides.target, folder) && !await this.pickTarget(folder)) {
             return undefined;
         }
-        return this.options(overrides);
+        return this.options(overrides, folder);
     }
 
     /**
@@ -125,11 +130,11 @@ export class UsbSupport {
      * gdbEsp32.usb.target: the chip belongs to the project). Suggests the one
      * for the chip the network side saw, if any.
      */
-    async pickTarget(): Promise<string | undefined> {
+    async pickTarget(folder?: vscode.WorkspaceFolder): Promise<string | undefined> {
         const command = this.command();
         const dir = this.scriptsDir(command);
         const suggested = targetForFlashDriver(this.manager.current?.status?.target.flash);
-        const current = config().get<string>('usb.target', '');
+        const current = config(folder).get<string>('usb.target', '');
         interface TargetItem extends vscode.QuickPickItem { value?: string; browse?: boolean; enter?: boolean }
         const items: TargetItem[] = [];
         if (dir) {
@@ -161,16 +166,16 @@ export class UsbSupport {
                 value: current || suggested || 'target/',
             }))?.trim();
         } else if (choice?.browse) {
-            const picked = await vscode.window.showOpenDialog({ canSelectMany: false, filters: { 'OpenOCD': ['cfg', 'tcl'] }, defaultUri: vscode.workspace.workspaceFolders?.[0]?.uri });
+            const project = (folder ?? vscode.workspace.workspaceFolders?.[0])?.uri;
+            const picked = await vscode.window.showOpenDialog({ canSelectMany: false, filters: { 'OpenOCD': ['cfg', 'tcl'] }, defaultUri: project });
             const file = picked?.[0]?.fsPath;
-            const base = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+            const base = project?.fsPath;
             value = file && base && !path.relative(base, file).startsWith('..') ? '${workspaceFolder}/' + path.relative(base, file).replace(/\\/g, '/') : file;
         }
         if (!value) {
             return undefined;
         }
-        const target = vscode.workspace.workspaceFolders ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
-        await config().update('usb.target', value, target);
+        await saveProjectSetting('usb.target', value, folder);
         return value;
     }
 
@@ -201,15 +206,15 @@ export class UsbSupport {
      * can be opened), so that choosing it is never silent. Only opens the
      * probe: the target is not touched.
      */
-    async checkProbe(): Promise<void> {
+    async checkProbe(folder?: vscode.WorkspaceFolder): Promise<void> {
         const command = await this.ensureOpenOcd();
         if (!command) {
             return;
         }
         try {
             const probe = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: t('Looking for the USB debugger…') },
-                () => findProbe(command, this.probeOptions()));
-            const target = config().get<string>('usb.target', '').trim();
+                () => findProbe(command, this.probeOptions(folder)));
+            const target = config(folder).get<string>('usb.target', '').trim();
             const name = probe.serial ? t('the USB debugger (S/N {0})', probe.serial) : t('the USB debugger');
             void vscode.window.showInformationMessage(target
                 ? t('Using {0}, target config {1}.', name, path.basename(target))
@@ -219,16 +224,16 @@ export class UsbSupport {
             const show = t('Show OpenOCD output');
             const choice = await vscode.window.showWarningMessage(this.describe(error), retry, show);
             if (choice === retry) {
-                await this.checkProbe();
+                await this.checkProbe(folder);
             } else if (choice === show) {
                 this.output.show(true);
             }
         }
     }
 
-    async reset(halt: boolean): Promise<void> {
+    async reset(halt: boolean, folder?: vscode.WorkspaceFolder): Promise<void> {
         const command = await this.ensureOpenOcd();
-        const options = command && await this.ensureOptions();
+        const options = command && await this.ensureOptions({}, folder);
         if (!command || !options) {
             return;
         }

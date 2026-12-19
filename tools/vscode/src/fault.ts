@@ -9,8 +9,8 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { Device, DeviceManager } from './device';
 import { Firmware } from './firmware';
-import { FaultReport, SourceLocation, faultTitle, findingText, mainFinding, parseAddr2line, reportMarkdown } from './core/fault';
-import { errorMessage, lang, t } from './util';
+import { FaultReport, SourceLocation, bestMatch, faultTitle, findingText, mainFinding, parseAddr2line, reportMarkdown } from './core/fault';
+import { errorMessage, lang, projectFolder, t } from './util';
 
 const SCHEME = 'gdb-esp32-fault';
 
@@ -139,8 +139,8 @@ export class FaultSupport implements vscode.Disposable, vscode.TextDocumentConte
             const hasCaller = lr >>> 28 !== 0xf && lr > 2;
             try {
                 const found = await runAddr2line(elf, hasCaller ? [frame.pc, ((lr & ~1) >>> 0) - 2] : [frame.pc]);
-                pc = await this.locate(found[0]);
-                caller = hasCaller ? await this.locate(found[1]) : undefined;
+                pc = await this.locate(found[0], elf);
+                caller = hasCaller ? await this.locate(found[1], elf) : undefined;
                 if (!pc && !caller) {
                     note = t('{0} has no line for these addresses: is it the firmware on the board (built with -g)?', path.basename(elf));
                 }
@@ -161,21 +161,44 @@ export class FaultSupport implements vscode.Disposable, vscode.TextDocumentConte
         await vscode.commands.executeCommand('markdown.showPreviewToSide', this.uri);
     }
 
-    /** A file addr2line named, found on this computer */
-    private async locate(found: { func?: string; file: string; line: number } | undefined): Promise<SourceLocation | undefined> {
+    /**
+     * A file addr2line named, found on this computer. A relative name is of
+     * the build's directory: tried from the ELF's folder up to its project's;
+     * else the file of that name whose path ends the most like it, the
+     * nearest to the ELF among those (projects with several main.c)
+     */
+    private async locate(found: { func?: string; file: string; line: number } | undefined, elf: string): Promise<SourceLocation | undefined> {
         if (!found) {
             return undefined;
         }
         let file = found.file;
         if (!fs.existsSync(file)) {
-            const base = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-            if (base && fs.existsSync(path.join(base, file))) {
-                file = path.join(base, file);
-            } else {
-                const name = path.basename(file.replace(/\\/g, '/'));
-                const matches = await vscode.workspace.findFiles(`**/${name}`, '**/node_modules/**', 2);
-                if (matches.length) {
-                    file = matches[0].fsPath;
+            const parts = file.replace(/\\/g, '/').split('/').filter(p => p && p !== '.');
+            const project = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(elf)) ?? projectFolder();
+            const bases: string[] = [];
+            if (!path.isAbsolute(file) && !/^[a-zA-Z]:/.test(file)) {
+                for (let dir = path.dirname(elf); ; dir = path.dirname(dir)) {
+                    bases.push(dir);
+                    const top = !project || path.relative(project.uri.fsPath, dir) === '' || path.relative(project.uri.fsPath, dir).startsWith('..');
+                    if (top || path.dirname(dir) === dir) {
+                        break;
+                    }
+                }
+                for (const folder of [project, ...(vscode.workspace.workspaceFolders ?? [])]) {
+                    if (folder && !bases.includes(folder.uri.fsPath)) {
+                        bases.push(folder.uri.fsPath);
+                    }
+                }
+            }
+            const direct = bases.map(base => path.resolve(base, ...parts)).find(f => fs.existsSync(f));
+            if (direct) {
+                file = direct;
+            } else if (parts.length) {
+                const name = parts[parts.length - 1];
+                const matches = (await vscode.workspace.findFiles(`**/${name}`, '**/{node_modules,.git}/**', 200)).map(u => u.fsPath);
+                const best = bestMatch(matches, parts, path.dirname(elf));
+                if (best) {
+                    file = best;
                 }
             }
         }

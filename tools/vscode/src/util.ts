@@ -76,8 +76,59 @@ export function formatBytes(n: number): string {
     return `${n} B`;
 }
 
+/** The settings; without a scope, the current project's (multi-root: the active editor's folder) */
 export function config(scope?: vscode.ConfigurationScope): vscode.WorkspaceConfiguration {
-    return vscode.workspace.getConfiguration('gdbEsp32', scope ?? vscode.workspace.workspaceFolders?.[0]);
+    return vscode.workspace.getConfiguration('gdbEsp32', scope ?? projectFolder());
+}
+
+/**
+ * The project a command works on (multi-root): the file's folder, else the
+ * active editor's, else the first one
+ */
+export function projectFolder(file?: string | vscode.Uri): vscode.WorkspaceFolder | undefined {
+    if (file !== undefined) {
+        const uri = typeof file === 'string' ? vscode.Uri.file(file) : file;
+        return vscode.workspace.getWorkspaceFolder(uri) || projectFolder();
+    }
+    const editor = vscode.window.activeTextEditor?.document.uri;
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    const found = editor && vscode.workspace.getWorkspaceFolder(editor);
+    if (found) {
+        lastProject = found;
+        return found;
+    }
+    // No editor of the workspace active (a preview, an output, a file outside it): the project last worked on
+    return lastProject && folders.includes(lastProject) ? lastProject : folders[0];
+}
+
+let lastProject: vscode.WorkspaceFolder | undefined;
+
+/**
+ * Saves a project setting (the chip, the target config) where it takes
+ * effect for the folder: its folder's settings when set there (they hide
+ * the workspace's), else the workspace's (the user's without a workspace)
+ */
+export async function saveProjectSetting(key: string, value: string, folder?: vscode.WorkspaceFolder): Promise<void> {
+    const scope = folder ?? projectFolder();
+    const cfg = config(scope);
+    const target = cfg.inspect(key)?.workspaceFolderValue !== undefined ? vscode.ConfigurationTarget.WorkspaceFolder
+        : vscode.workspace.workspaceFolders ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+    await cfg.update(key, value, target);
+}
+
+const hexWarned = new Set<string>();
+
+/**
+ * Once per value: numbers of a setting read as hex that look written as
+ * decimal ("65536" is 0x65536). The setting is used as it is.
+ */
+export function warnDecimal(key: string, value: string, looking: Array<[string, string]>): void {
+    if (!looking.length || hexWarned.has(key + '\0' + value)) {
+        return;
+    }
+    hexWarned.add(key + '\0' + value);
+    const [text, meant] = looking[0];
+    void vscode.window.showWarningMessage(t('gdbEsp32.{0}: "{1}" is read as hex (0x{1}). If {1} was meant, write {2}.', key, text, meant));
 }
 
 /** An executable on the PATH, as the shell would find it */

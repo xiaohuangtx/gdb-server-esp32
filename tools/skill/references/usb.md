@@ -23,7 +23,7 @@ $G usb-server --stop                     # 用完停掉，OpenOCD 一并退出
 arm-none-eabi-gdb build/app.elf -ex "target extended-remote localhost:3333"   # IDE 也可以连本机 3333
 ```
 
-- `usb-server`：OpenOCD 用 CMSIS-DAP v2（USB bulk），只监听本机（GDB 3333、RTT 19021、Tcl 6666）；GDB 断开后目标继续运行；输出 `### RTT 控制块已找到` 后 RTT 才可用。可选参数：`--speed`（默认 4000 kHz）、`--serial <USB 序列号>`（接了多个调试器时）、`--rtt START SIZE`；固件改过 VID/PID 时设环境变量 `GDBS_USB_VIDPID=vid:pid`。`--target`、`--cputapid` 也可以用环境变量 `GDBS_OCD_TARGET`、`GDBS_OCD_CPUTAPID` 给。
+- `usb-server`：OpenOCD 用 CMSIS-DAP v2（USB bulk），只监听本机（GDB 3333、RTT 19021、Tcl 6666）；GDB 断开后目标继续运行；输出 `### RTT 控制块已找到` 后 RTT 才可用。可选参数：`--speed`（默认 4000 kHz；指定了 `--speed` 或 `GDBS_USB_SPEED` 才盖过目标配置里设的时钟）、`--serial <USB 序列号>`（接了多个调试器时）、`--rtt START SIZE`；固件改过 VID/PID 时设环境变量 `GDBS_USB_VIDPID=vid:pid`。`--target`、`--cputapid` 也可以用环境变量 `GDBS_OCD_TARGET`、`GDBS_OCD_CPUTAPID` 给。
 - 目标配置在 OpenOCD 的 `scripts/target/` 下，按芯片系列选（`stm32f0x.cfg`、`stm32f1x.cfg`、`stm32g0x.cfg` ……）。兼容芯片报 `UNEXPECTED idcode` / `Invalid ACK` 时，看日志里实际的 DPIDR，用 `--cputapid` 覆盖。
 - **USB 和网络不能同时访问目标**：OpenOCD（或 Keil、pyOCD）经 USB 连着时，调试器的网络 GDB/RTT 暂停访问目标。网络方式连不上目标时，先想想有没有 `usb-server` 或别的工具在用 USB。用完停掉 `usb-server`，网络方式随后恢复。USB 虚拟串口不受影响，两种方式下都能用。
 - USB 方式没有调试器的增量烧录、故障分析、串口缓存；需要这些就用网络方式。

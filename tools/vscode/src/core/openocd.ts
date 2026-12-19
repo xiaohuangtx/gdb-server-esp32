@@ -11,6 +11,7 @@ import { freePort } from './net';
 export interface UsbOptions {
     target: string;        // OpenOCD target config: "target/stm32f4x.cfg", or a file
     speed: number;         // kHz
+    speedSet?: boolean;    // The user chose it (gdbEsp32.usb.speed): it wins over the target config's
     vidpid?: string;       // "303a:4010": only this probe (the firmware's default)
     serial?: string;       // USB serial number, when several are plugged in
     cputapid?: string;     // CPUTAPID override, for compatible chips (UNEXPECTED idcode)
@@ -136,15 +137,23 @@ export async function startGdbServer(command: OpenOcdCommand, o: UsbOptions, opt
     for (const c of adapterCommands(o)) {
         args.push('-c', c);
     }
-    args.push('-f', targetFile(o.target),
-        '-c', 'bindto 127.0.0.1', ...serverPorts(String(port)));
+    args.push('-f', targetFile(o.target));
+    for (const c of afterTargetCommands(o)) {
+        args.push('-c', c);
+    }
+    args.push('-c', 'bindto 127.0.0.1', ...serverPorts(String(port)));
     const child: ChildProcess = spawn(command.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     let exited = false;
-    const exitPromise = new Promise<void>(resolve => child.once('exit', () => {
-        exited = true;
-        resolve();
-    }));
+    // Exited, or never started (spawn failed: "error" without "exit"; stop() would wait forever)
+    const exitPromise = new Promise<void>(resolve => {
+        const done = () => {
+            exited = true;
+            resolve();
+        };
+        child.once('exit', done);
+        child.once('error', done);
+    });
     const onData = (chunk: Buffer) => {
         const text = chunk.toString();
         output += text;
@@ -189,13 +198,32 @@ export async function startGdbServer(command: OpenOcdCommand, o: UsbOptions, opt
     return { port, output: () => output, stop };
 }
 
+/**
+ * Commands after the target config: the clock the user chose, again. Stock
+ * configs set their own (stm32f1x 1000 kHz) and raise it in reset-init
+ * (stm32f4x 8000 kHz, run before flashing): it comes last there too, after
+ * what the config does (its PLL setup stays). Without a clock of the user's:
+ * none, the config's speeds hold (chosen for the chip's clock after reset).
+ */
+export function afterTargetCommands(o: UsbOptions): string[] {
+    if (!o.speedSet) {
+        return [];
+    }
+    const speed = `adapter speed ${Math.max(1, Math.round(o.speed))}`;
+    return [speed, `set _gdbesp32_t [target current]; $_gdbesp32_t configure -event reset-init "[$_gdbesp32_t cget -event reset-init]\n${speed}"`];
+}
+
 /** Runs OpenOCD for some commands after init ("reset run"), then lets it exit */
 export function runCommands(command: OpenOcdCommand, o: UsbOptions, commands: string[], timeoutMs = 30000): Promise<string> {
     const args = [...(command.prefixArgs ?? [])];
     for (const c of adapterCommands(o)) {
         args.push('-c', c);
     }
-    args.push('-f', targetFile(o.target), ...serverPorts('disabled'), '-c', 'init');
+    args.push('-f', targetFile(o.target));
+    for (const c of afterTargetCommands(o)) {
+        args.push('-c', c);
+    }
+    args.push(...serverPorts('disabled'), '-c', 'init');
     for (const c of commands) {
         args.push('-c', c);
     }

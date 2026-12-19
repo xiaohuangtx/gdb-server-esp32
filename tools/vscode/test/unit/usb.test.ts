@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { programFlash } from '../../src/core/flash';
 import { elfHasSymbol, parseIntelHex } from '../../src/core/image';
 import {
-    OpenOcdCommand, OpenOcdError, adapterCommands, diagnose, findProbe, getVersion, parseProbeInfo, parseVersion, runCommands, serverPorts, startGdbServer,
+    OpenOcdCommand, OpenOcdError, adapterCommands, afterTargetCommands, diagnose, findProbe, getVersion, parseProbeInfo, parseVersion, runCommands, serverPorts, startGdbServer,
     targetForFlashDriver, versionOk,
 } from '../../src/core/openocd';
 import { RspClient } from '../../src/core/rsp';
@@ -96,6 +96,9 @@ test('USB: OpenOCD failing to start is reported with its error; one-shot command
     try {
         await assert.rejects(startGdbServer(fake, options), (e: unknown) =>
             e instanceof OpenOcdError && diagnose(e.output).code === 'no-probe' && /CMSIS-DAP device/.test(e.message));
+        // Not there at all (removed after it was checked): an error at once, not a wait forever
+        await assert.rejects(startGdbServer({ path: '/nonexistent/openocd' }, options, { timeoutMs: 60000 }), (e: unknown) =>
+            e instanceof OpenOcdError && /cannot run/.test(e.message));
     } finally {
         delete process.env.FAKE_OPENOCD_FAIL;
     }
@@ -137,4 +140,24 @@ test('real OpenOCD takes the adapter commands (no probe plugged in)', { skip: re
     });
     await assert.rejects(findProbe(command, { speed: 1000, vidpid: 'ffff:fffe' }), (e: unknown) =>
         e instanceof OpenOcdError && diagnose(e.output).code === 'no-probe');
+});
+
+test('real OpenOCD: the clock the user chose wins over the target config\'s, in reset-init too', { skip: realOpenOcd.status !== 0 && !realOpenOcd.stderr ? 'no openocd' : false }, async () => {
+    // A dummy adapter: the configs load without a probe; what the clock is after them
+    const speedAfter = (target: string, speedSet: boolean, event = false) => {
+        const o = { target, speed: 200, speedSet };
+        const args = ['-c', 'adapter driver dummy', '-c', 'adapter speed 200', '-f', target];
+        for (const c of afterTargetCommands(o)) {
+            args.push('-c', c);
+        }
+        args.push('-c', event ? 'echo "event=[[target current] cget -event reset-init]"' : 'echo "speed=[adapter speed]"', '-c', 'shutdown');
+        return spawnSync('openocd', args, { encoding: 'utf8' }).stderr;
+    };
+    assert.match(speedAfter('target/stm32f1x.cfg', true), /speed=adapter speed: 200 kHz/);
+    assert.match(speedAfter('target/stm32f1x.cfg', false), /speed=adapter speed: 1000 kHz/, 'not chosen: the config\'s');
+    // stm32f4x raises it to 8000 kHz in reset-init (before flashing): ours comes after, its PLL setup stays
+    const event = speedAfter('target/stm32f4x.cfg', true, true);
+    assert.match(event, /adapter speed 8000[\s\S]*adapter speed 200\s*$/m);
+    assert.match(event, /RCC_PLLCFGR/);
+    assert.deepStrictEqual(afterTargetCommands({ target: 'x', speed: 4000 }), [], 'the default: nothing after the config');
 });

@@ -10,7 +10,7 @@ import { askAddress, pickDevice } from './picker';
 import { StatusBar } from './statusBar';
 import { Terminals } from './terminals';
 import { UsbSupport } from './usb';
-import { config, onDidChangeLanguage, t } from './util';
+import { config, onDidChangeLanguage, projectFolder, t } from './util';
 import { ActionsView, DevicesView } from './views';
 
 /** For the tests: what activate() set up */
@@ -74,26 +74,28 @@ export function activate(context: vscode.ExtensionContext): Api {
     // USB: OpenOCD drives the debugger as a probe; the chip's target config is asked for once
     const useUsb = async () => {
         await manager.setTransport('usb');
-        if (!usb.target() && !await usb.pickTarget()) {
+        const folder = projectFolder();
+        if (!usb.target(undefined, folder) && !await usb.pickTarget(folder)) {
             return;
         }
         // Not silent: whether the debugger is plugged in and can be opened
-        await usb.checkProbe();
+        await usb.checkProbe(folder);
     };
     // J-Link: SEGGER's tools drive it; the chip's device name is asked for once
     const useJlink = async () => {
         await manager.setTransport('jlink');
-        if (!jlink.device() && !await jlink.pickDevice()) {
+        const folder = projectFolder();
+        if (!jlink.device(undefined, folder) && !await jlink.pickDevice(folder)) {
             return;
         }
         // Not silent: whether a J-Link is plugged in, which one is used
-        await jlink.checkProbe();
+        await jlink.checkProbe(folder);
     };
     register('gdbEsp32.selectDevice', () => pickDevice(manager, { onUsb: useUsb, onJlink: useJlink }));
     register('gdbEsp32.useUsb', useUsb);
-    register('gdbEsp32.selectUsbTarget', () => usb.pickTarget());
+    register('gdbEsp32.selectUsbTarget', () => usb.pickTarget(projectFolder()));
     register('gdbEsp32.useJlink', useJlink);
-    register('gdbEsp32.selectJlinkDevice', () => jlink.pickDevice());
+    register('gdbEsp32.selectJlinkDevice', () => jlink.pickDevice(projectFolder()));
     register('gdbEsp32.scan', async () => {
         const found = await manager.scan();
         if (!found.some(d => !d.manual)) {

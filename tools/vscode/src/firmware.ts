@@ -3,28 +3,52 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ELF_EXTENSIONS, elfOf, preferHex } from './core/image';
-import { config, t } from './util';
+import { config, projectFolder, t } from './util';
 
 const LAST_FIRMWARE = 'gdbEsp32.lastFirmware';
 const PATTERN = '**/*.{hex,ihex,elf,axf,out,bin}';
 const EXCLUDE = '**/{node_modules,.git,.vscode-test,CMakeFiles}/**';
 
+/** The current project (multi-root: the active editor's folder) */
 function folder(): vscode.WorkspaceFolder | undefined {
-    return vscode.workspace.workspaceFolders?.[0];
+    return projectFolder();
 }
 
-/** ${workspaceFolder} and friends in a path from settings or launch.json */
+/**
+ * ${workspaceFolder} and friends in a path from settings or launch.json.
+ * Others (${command:…}, ${input:…}, ${cwd}…) stay: see hasVariables
+ */
 export function substitute(value: string, base?: vscode.WorkspaceFolder): string {
     const root = (base ?? folder())?.uri.fsPath ?? '';
+    // Multi-root: ${workspaceFolder:name}, a folder by its name (left as it is when there is none)
+    const named = (name: string) => vscode.workspace.workspaceFolders?.find(f => f.name === name)?.uri.fsPath;
     let out = value
         .replace(/\$\{workspaceFolder\}|\$\{workspaceRoot\}/g, root)
         .replace(/\$\{workspaceFolderBasename\}/g, path.basename(root))
+        .replace(/\$\{workspaceFolder:([^}]+)\}/g, (whole, name: string) => named(name) ?? whole)
+        .replace(/\$\{workspaceFolderBasename:([^}]+)\}/g, (whole, name: string) => {
+            const dir = named(name);
+            return dir ? path.basename(dir) : whole;
+        })
         .replace(/\$\{userHome\}/g, process.env.USERPROFILE ?? process.env.HOME ?? '')
-        .replace(/\$\{env:([^}]+)\}/g, (_, name: string) => process.env[name] ?? '');
+        .replace(/\$\{env:([^}]+)\}/g, (_, name: string) => process.env[name] ?? '')
+        .replace(/\$\{config:([^}]+)\}/g, (whole, key: string) => {
+            const setting = vscode.workspace.getConfiguration(undefined, base ?? folder()).get(key);
+            return typeof setting === 'string' || typeof setting === 'number' ? String(setting) : whole;
+        })
+        .replace(/\$\{pathSeparator\}|\$\{\/\}/g, path.sep);
+    if (hasVariables(out)) {
+        return out;  // Not a path yet: VS Code resolves the rest
+    }
     if (out && !path.isAbsolute(out) && root) {
         out = path.join(root, out);
     }
     return out;
+}
+
+/** Whether a path still has variables substitute does not know (${command:…}, ${input:…}, ${cwd}…) */
+export function hasVariables(value: string): boolean {
+    return /\$\{[^}]*\}/.test(value);
 }
 
 /** This workspace's gdb-esp32 / cortex-debug launch configurations, with their folder */
@@ -60,9 +84,12 @@ export function launchExecutables(): string[] {
  * loadFile, else its executable, as GDB loads them before debugging (exact);
  * a cortex-debug one's executable (its hex used instead when as new)
  */
-export function launchFirmware(): Array<{ file: string; exact: boolean }> {
+export function launchFirmware(project?: vscode.WorkspaceFolder): Array<{ file: string; exact: boolean }> {
     const out: Array<{ file: string; exact: boolean }> = [];
-    for (const { config, folder } of launchConfigurations()) {
+    // Multi-root: the project's configurations first
+    const configurations = launchConfigurations();
+    const ordered = project ? [...configurations.filter(c => c.folder === project), ...configurations.filter(c => c.folder !== project)] : configurations;
+    for (const { config, folder } of ordered) {
         const ours = config.type === 'gdb-esp32';
         const loadFile = ours && typeof config.loadFile === 'string' ? config.loadFile.trim() : '';
         const value = loadFile || (typeof config.executable === 'string' ? config.executable.trim() : '');
@@ -89,13 +116,13 @@ export class Firmware {
     }
 
     /** The configured firmware: gdbEsp32.firmware (a path or a glob, newest match) */
-    private async configured(): Promise<string | undefined> {
-        const value = config().get<string>('firmware', '').trim();
+    private async configured(project?: vscode.WorkspaceFolder): Promise<string | undefined> {
+        const value = config(project).get<string>('firmware', '').trim();
         if (!value) {
             return undefined;
         }
         if (/[*?{[]/.test(value)) {
-            const base = folder();
+            const base = project ?? folder();
             if (!base) {
                 return undefined;
             }
@@ -103,7 +130,7 @@ export class Firmware {
             const files = await vscode.workspace.findFiles(new vscode.RelativePattern(base, relative.replace(/\\/g, '/')), EXCLUDE, 50);
             return newest(files.map(f => f.fsPath));
         }
-        const file = substitute(value);
+        const file = substitute(value, project);
         if (!fs.existsSync(file)) {
             throw new Error(t('gdbEsp32.firmware points to {0}, which does not exist (not built yet?)', file));
         }
@@ -116,13 +143,14 @@ export class Firmware {
      * in the workspace. An ELF becomes the hex built with it when there is
      * one, unless a gdb-esp32 configuration names it.
      */
-    async choose(ask: boolean): Promise<string | undefined> {
+    /** project (multi-root): whose gdbEsp32.firmware and launch configurations come first */
+    async choose(ask: boolean, project?: vscode.WorkspaceFolder): Promise<string | undefined> {
         let file: string | undefined;
         let exact = false;
         if (!ask) {
-            file = await this.configured();
+            file = await this.configured(project);
             if (!file) {
-                const launch = launchFirmware()[0];
+                const launch = launchFirmware(project)[0];
                 file = launch?.file;
                 exact = launch?.exact ?? false;
             }
