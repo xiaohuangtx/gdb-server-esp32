@@ -47,14 +47,14 @@
 
    「运行和调试」面板的配置下拉框里选「GDB-ESP32…」：列出项目里的 ELF / AXF，选一个后再选烧录用的文件（`launch.json` 里已经有这个 ELF 的配置时直接用它，不再问），同样保存到 `launch.json`；最后一项「选择调试文件…」可以浏览或手动输入。点「创建 launch.json 文件」也是同样的选择流程。之后要换文件，用「操作 → 调试文件…」或命令「GDB-ESP32: 选择调试文件（ELF / HEX）」，不用手改 `launch.json`。
 
-3. 插件把配置换成 Cortex-Debug 的配置（`servertype: external`，`gdbTarget` 是调试器的 IP 和端口），烧录（增量）后停在 `main`，同时打开 RTT 终端；调试结束时 RTT 终端一起关闭（设置 `gdbEsp32.rtt.closeOnDebugStop`）。
+3. 插件把配置换成 Cortex-Debug 的配置（`servertype: external`，`gdbTarget` 是调试器的 IP 和端口），复位、烧录（增量）、再复位后停在 `main`（`load` 会把 PC 设成 ELF 入口，Keil 是 `__main`，跳过 `Reset_Handler` / `SystemInit`，FPU 没打开就会 HardFault；加载后复位让芯片照常从复位向量启动），同时打开 RTT 终端；调试结束时 RTT 终端一起关闭（设置 `gdbEsp32.rtt.closeOnDebugStop`）。
 
 `gdb-esp32` 配置支持的字段：
 
 | 字段 | 说明 |
 |---|---|
 | `executable` | 带符号的 ELF（`.elf` / `.axf`），必填。没填或文件不存在时，启动调试会让你重新选 |
-| `loadFile` | 烧录用的 hex：调试前的 `load` 和「烧录」都用它。不写时用 `executable` 本身。Keil 的 `.axf` 经 GDB `load` 可能烧错，这时填 Keil 生成的 hex |
+| `loadFile` | 烧录用的 hex：调试前的 `load` 和「烧录」都用它。不写时用 `executable` 本身；Keil 的 `.axf` 直接给 GDB `load` 会漏掉 flash 里的全局变量初值（RW 段只记了 RAM 地址），插件检测到这种 ELF 时自动按它的加载映像生成 hex 再 `load` |
 | `device` | 用哪台调试器（主机名或 IP，可带 `:端口`）。不写时用状态栏里选中的 |
 | `load` | 开始调试时烧录，默认 `true` |
 | `runToEntryPoint` | 启动后运行到这个函数 |

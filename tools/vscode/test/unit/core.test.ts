@@ -5,13 +5,13 @@ import * as path from 'path';
 import { test } from 'node:test';
 import { FaultReport, findingText, parseAddr2line, reportMarkdown } from '../../src/core/fault';
 import { eraseRanges, keepViolations, parseNumber, parseRanges, unchangedSectors } from '../../src/core/flash';
-import { elfLoadSegments, loadImage, parseIntelHex, preferHex } from '../../src/core/image';
+import { elfLoadSegments, gdbLoadMisses, loadImage, parseIntelHex, preferHex } from '../../src/core/image';
 import { buildQuery, parseResponse } from '../../src/core/mdns';
 import { escapeBinary, gdbCrc32, parseFlashRegions } from '../../src/core/rsp';
 import { OutputFormatter, parseHexBytes, timestamp } from '../../src/core/stream';
 import { findKeilSvd, listPackSvds, parseKeilSvd } from '../../src/core/svd';
 import { parseDeviceRef } from '../../src/deviceRef';
-import { ROOT } from './helpers';
+import { ROOT, keilLikeElf } from './helpers';
 
 const FIXTURES = path.join(ROOT, '..', 'skill', 'tests', 'fixtures');
 
@@ -275,4 +275,14 @@ test('SVD: the one a Keil project names, found in the installed packs', () => {
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }
+});
+
+test('GDB would load a Keil .axf wrongly (RW data at its RAM address); the plugin\'s load image is right', () => {
+    const { elf, code, rw } = keilLikeElf();
+    assert.strictEqual(gdbLoadMisses(elf), true);
+    assert.deepStrictEqual(elfLoadSegments(elf), [{ addr: 0x08000000, data: Buffer.concat([code, rw]) }], 'initial values in the flash after the code');
+    for (const name of ['d2_O0.elf', 'd4_O2.elf', 'd5_O0.elf', 'd5_O2.elf']) {
+        assert.strictEqual(gdbLoadMisses(fs.readFileSync(path.join(ROOT, '..', 'skill', 'tests', 'fixtures', name))), false, name);
+    }
+    assert.strictEqual(gdbLoadMisses(Buffer.from('not an elf')), false);
 });

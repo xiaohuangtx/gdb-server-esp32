@@ -8,6 +8,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { parseIntelHex } from '../../src/core/image';
 import type { Api } from '../../src/extension';
 
 const ports = JSON.parse(process.env.GDBESP32_FAKE ?? '{}');
@@ -152,11 +153,37 @@ it('a gdb-esp32 launch configuration becomes a cortex-debug one', async () => {
     assert.strictEqual(captured!.type, 'cortex-debug');
     assert.strictEqual(captured!.servertype, 'external');
     assert.strictEqual(captured!.gdbTarget, `127.0.0.1:${ports.gdb}`);
-    assert.deepStrictEqual(captured!.overrideLaunchCommands, ['monitor reset halt', 'load']);
+    assert.deepStrictEqual(captured!.overrideLaunchCommands, ['monitor reset halt', 'load', 'monitor reset halt', 'maintenance flush register-cache']);
     assert.deepStrictEqual(captured!.liveWatch, { enabled: true, samplesPerSecond: 4 });
     assert.strictEqual(captured!.runToEntryPoint, 'main');
     assert.strictEqual(captured!.gdbEsp32.host, '127.0.0.1');
     assert.strictEqual(captured!.device, undefined);
+});
+
+it('a Keil .axf without loadFile: GDB loads a hex of its load image, and the core is reset after loading', async () => {
+    let captured: vscode.DebugConfiguration | undefined;
+    const capture = vscode.debug.registerDebugConfigurationProvider('cortex-debug', {
+        resolveDebugConfiguration(_folder, cfg) {
+            captured = cfg;
+            return undefined;
+        },
+    });
+    try {
+        await vscode.debug.startDebugging(vscode.workspace.workspaceFolders![0], {
+            type: 'gdb-esp32', request: 'launch', name: 'keil', executable: '${workspaceFolder}/build/keil.axf', runToEntryPoint: 'main',
+        });
+        await waitFor('the resolved configuration', () => captured);
+    } finally {
+        capture.dispose();
+    }
+    const commands: string[] = captured!.overrideLaunchCommands;
+    assert.strictEqual(commands.length, 4);
+    assert.deepStrictEqual([commands[0], commands[2], commands[3]], ['monitor reset halt', 'monitor reset halt', 'maintenance flush register-cache']);
+    const hex = /^load "(.+)"$/.exec(commands[1])![1];
+    assert.ok(hex.endsWith('.hex') && !hex.includes('\\'), hex);
+    // The flash image: code, then the initial values right after it (not at 0x20000000)
+    const segments = parseIntelHex(fs.readFileSync(hex, 'latin1'));
+    assert.deepStrictEqual(segments.map(s => [s.addr, s.data.length]), [[0x08000000, 0x50]]);
 });
 
 it('loadFile: the load before debugging programs the hex', async () => {
@@ -177,7 +204,7 @@ it('loadFile: the load before debugging programs the hex', async () => {
         capture.dispose();
     }
     const hex = path.join(folder.uri.fsPath, 'build', 'app.hex').replace(/\\/g, '/');
-    assert.deepStrictEqual(captured!.overrideLaunchCommands, ['monitor reset halt', `load "${hex}"`]);
+    assert.deepStrictEqual(captured!.overrideLaunchCommands, ['monitor reset halt', `load "${hex}"`, 'monitor reset halt', 'maintenance flush register-cache']);
     assert.strictEqual(captured!.loadFile, undefined);
     assert.strictEqual(captured!.executable, '${workspaceFolder}/build/app.elf');
 });
@@ -207,7 +234,7 @@ it('an ELF from the Run and Debug list: the file to program comes from launch.js
         await launch.update('configurations', undefined, vscode.ConfigurationTarget.WorkspaceFolder);
     }
     const hex = path.join(folder.uri.fsPath, 'build', 'app.hex').replace(/\\/g, '/');
-    assert.deepStrictEqual(captured!.overrideLaunchCommands, ['monitor reset halt', `load "${hex}"`]);
+    assert.deepStrictEqual(captured!.overrideLaunchCommands, ['monitor reset halt', `load "${hex}"`, 'monitor reset halt', 'maintenance flush register-cache']);
     assert.strictEqual(captured!.svdFile, 'chip.svd');
     assert.strictEqual(captured!.__gdbEsp32Pick, undefined);
 });
@@ -444,7 +471,7 @@ it('USB: a gdb-esp32 configuration becomes a cortex-debug one for OpenOCD', asyn
     assert.strictEqual(c.openOCDPreConfigLaunchCommands[0], 'source [find interface/cmsis-dap.cfg]');
     assert.ok(c.openOCDPreConfigLaunchCommands.includes('adapter speed 4000'));
     assert.ok(c.openOCDLaunchCommands[0].includes('gdb-detach'));
-    assert.deepStrictEqual(c.overrideLaunchCommands, ['monitor reset halt', 'load']);
+    assert.deepStrictEqual(c.overrideLaunchCommands, ['monitor reset halt', 'load', 'monitor reset halt', 'maintenance flush register-cache']);
     assert.strictEqual(c.gdbTarget, undefined);
     assert.ok(!c.rttConfig?.enabled, 'no _SEGGER_RTT in this firmware: no RTT');
     assert.strictEqual(c.gdbEsp32.transport, 'usb');
@@ -516,7 +543,7 @@ it('J-Link: a gdb-esp32 configuration becomes a cortex-debug one for J-Link', as
     assert.strictEqual(c.device, 'STM32F407VG', 'the chip, not our network "device"');
     assert.strictEqual(c.interface, 'swd');
     assert.deepStrictEqual(c.serverArgs, ['-speed', '4000']);
-    assert.deepStrictEqual(c.overrideLaunchCommands, ['monitor reset', 'monitor halt', 'load']);
+    assert.deepStrictEqual(c.overrideLaunchCommands, ['monitor reset', 'monitor halt', 'load', 'monitor reset', 'monitor halt', 'maintenance flush register-cache']);
     assert.deepStrictEqual(c.overrideResetCommands, ['monitor reset', 'monitor halt']);
     assert.strictEqual(c.gdbTarget, undefined);
     assert.strictEqual(c.gdbEsp32.transport, 'jlink');

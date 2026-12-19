@@ -6,9 +6,12 @@
  * jlink). Plain cortex-debug configurations aimed at a ".local"
  * name get the address resolved here (Windows may resolve it slowly or not at all).
  */
+import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
-import { elfHasSymbol } from './core/image';
+import { elfHasSymbol, elfLoadSegments, gdbLoadMisses, toIntelHex } from './core/image';
 import { isLocalName } from './core/mdns';
 import { DETACH_RESUMES, adapterCommands, targetFile } from './core/openocd';
 import { JLINK_RESET } from './core/jlink';
@@ -42,18 +45,54 @@ const JLINK_RTT_LABEL = 'RTT · J-Link';
 /** GDB's commands to reset and halt: OpenOCD's and the debugger's in one, J-Link's in two */
 const RESET_HALT = ['monitor reset halt'];
 const JLINK_RESET_HALT = JLINK_RESET.resetHalt.map(c => `monitor ${c}`);
+/** GDB reads the registers again (after a monitor command reset the core) */
+const FLUSH_REGISTERS = 'maintenance flush register-cache';
 
 /**
- * GDB's commands to start a launch session: reset and halt, then program,
- * from the executable or from the loadFile (a hex) when there is one
+ * The file GDB loads: the loadFile when set; for an ELF that GDB would load
+ * wrongly (Keil's .axf, see gdbLoadMisses) a hex of its load image, made
+ * here; else none (GDB loads the executable)
+ */
+export function loadFileFor(cfg: vscode.DebugConfiguration, folder: vscode.WorkspaceFolder | undefined): string | undefined {
+    if (typeof cfg.loadFile === 'string' && cfg.loadFile.trim()) {
+        return substitute(cfg.loadFile.trim(), folder);
+    }
+    if (typeof cfg.executable !== 'string') {
+        return undefined;
+    }
+    const executable = substitute(cfg.executable, folder);
+    try {
+        const data = fs.readFileSync(executable);
+        if (!gdbLoadMisses(data)) {
+            return undefined;
+        }
+        const dir = path.join(os.tmpdir(), 'gdb-esp32');
+        fs.mkdirSync(dir, { recursive: true });
+        const tag = crypto.createHash('sha1').update(path.resolve(executable)).digest('hex').slice(0, 8);
+        const hex = path.join(dir, `${path.basename(executable, path.extname(executable))}-${tag}.hex`);
+        fs.writeFileSync(hex, toIntelHex(elfLoadSegments(data, path.basename(executable))));
+        return hex;
+    } catch {
+        // Not built yet, or not an ELF: GDB says so
+        return undefined;
+    }
+}
+
+/**
+ * GDB's commands to start a launch session: reset and halt, program (the
+ * executable, the loadFile or the hex of a Keil .axf), then reset and halt
+ * again: "load" sets the PC to the ELF's entry (Keil: __main, past
+ * Reset_Handler and SystemInit, the FPU still off), a reset starts as the
+ * chip does. GDB does not know a monitor command reset the core: it reads
+ * the registers again (else it shows the PC "load" set).
  */
 export function launchCommands(cfg: vscode.DebugConfiguration, folder: vscode.WorkspaceFolder | undefined, resetHalt = RESET_HALT): string[] {
     if (cfg.load === false) {
         return [...resetHalt];
     }
-    const loadFile = typeof cfg.loadFile === 'string' && cfg.loadFile.trim() ? substitute(cfg.loadFile.trim(), folder) : undefined;
+    const loadFile = loadFileFor(cfg, folder);
     // Forward slashes and quotes: GDB splits the argument like a shell (backslash escapes)
-    return [...resetHalt, loadFile ? `load "${loadFile.replace(/\\/g, '/')}"` : 'load'];
+    return [...resetHalt, loadFile ? `load "${loadFile.replace(/\\/g, '/')}"` : 'load', ...resetHalt, FLUSH_REGISTERS];
 }
 
 /** Whether a session's launch commands program the target */

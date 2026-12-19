@@ -13,7 +13,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { downloadAndUnzipVSCode, resolveCliArgsFromVSCodeExecutablePath, runTests } from '@vscode/test-electron';
-import { FakeDevice, ROOT } from '../unit/helpers';
+import { FakeDevice, ROOT, keilLikeElf } from '../unit/helpers';
 
 const CORTEX_DEBUG = ['marus25.cortex-debug', 'mcu-debug.debug-tracker-vscode', 'mcu-debug.memory-view',
     'mcu-debug.rtos-views', 'mcu-debug.peripheral-viewer'];
@@ -57,6 +57,8 @@ async function main(): Promise<void> {
     fs.utimesSync(path.join(workspace, 'build', 'app.elf'), now, now);
     fs.utimesSync(path.join(workspace, 'build', 'app.hex'), now, now);
     fs.cpSync(path.join(fixtures, 'src'), path.join(workspace, 'src'), { recursive: true });
+    // A Keil .axf: GDB's load of it would miss the RW data's initial values
+    fs.writeFileSync(path.join(workspace, 'build', 'keil.axf'), keilLikeElf().elf);
     const gdb = process.env.GDBESP32_TEST_GDB ?? 'arm-none-eabi-gdb';
     const hasGdb = cp.spawnSync(gdb, ['--version'], { stdio: 'ignore' }).status === 0;
     if (!hasGdb) {

@@ -147,6 +147,43 @@ const MACHINES: Record<number, string> = { 3: 'x86', 62: 'x86-64', 94: 'Xtensa (
 interface ElfSection { name: string; type: number; flags: number; addr: number; offset: number; size: number }
 interface ElfProgram { type: number; offset: number; vaddr: number; paddr: number; filesz: number; memsz: number }
 
+/** The program and section headers of a 32-bit little-endian ELF (throws on a damaged one) */
+function readTables(d: Buffer): { programs: ElfProgram[]; sections: ElfSection[] } {
+    const phoff = d.readUInt32LE(28);
+    const shoff = d.readUInt32LE(32);
+    const phentsize = d.readUInt16LE(42);
+    const phnum = d.readUInt16LE(44);
+    const shentsize = d.readUInt16LE(46);
+    const shnum = d.readUInt16LE(48);
+    const shstrndx = d.readUInt16LE(50);
+    const programs: ElfProgram[] = [];
+    for (let i = 0; i < phnum; i++) {
+        const o = phoff + i * phentsize;
+        programs.push({
+            type: d.readUInt32LE(o), offset: d.readUInt32LE(o + 4), vaddr: d.readUInt32LE(o + 8),
+            paddr: d.readUInt32LE(o + 12), filesz: d.readUInt32LE(o + 16), memsz: d.readUInt32LE(o + 20),
+        });
+    }
+    const raw: Array<[number, ElfSection]> = [];
+    for (let i = 0; i < shnum && shoff; i++) {
+        const o = shoff + i * shentsize;
+        raw.push([d.readUInt32LE(o), {
+            name: '', type: d.readUInt32LE(o + 4), flags: d.readUInt32LE(o + 8), addr: d.readUInt32LE(o + 12),
+            offset: d.readUInt32LE(o + 16), size: d.readUInt32LE(o + 20),
+        }]);
+    }
+    const strtab = shstrndx < raw.length ? raw[shstrndx][1].offset : 0;
+    const sections = raw.map(([nameOffset, section]) => {
+        if (strtab) {
+            const start = strtab + nameOffset;
+            const end = d.indexOf(0, start);
+            section.name = d.toString('latin1', start, end < 0 ? d.length : end);
+        }
+        return section;
+    });
+    return { programs, sections };
+}
+
 /**
  * What goes into the flash, as each toolchain's own hex:
  * - Keil (armlink): whole load regions from the program headers, padding
@@ -175,38 +212,7 @@ export function elfLoadSegments(d: Buffer, name = 'elf'): Segment[] {
         throw new ImageError(`${name} is not a linked executable (ELF type ${type}${type === 1 ? ', an object file' : ''})`);
     }
     try {
-        const phoff = d.readUInt32LE(28);
-        const shoff = d.readUInt32LE(32);
-        const phentsize = d.readUInt16LE(42);
-        const phnum = d.readUInt16LE(44);
-        const shentsize = d.readUInt16LE(46);
-        const shnum = d.readUInt16LE(48);
-        const shstrndx = d.readUInt16LE(50);
-        const programs: ElfProgram[] = [];
-        for (let i = 0; i < phnum; i++) {
-            const o = phoff + i * phentsize;
-            programs.push({
-                type: d.readUInt32LE(o), offset: d.readUInt32LE(o + 4), vaddr: d.readUInt32LE(o + 8),
-                paddr: d.readUInt32LE(o + 12), filesz: d.readUInt32LE(o + 16), memsz: d.readUInt32LE(o + 20),
-            });
-        }
-        const raw: Array<[number, ElfSection]> = [];
-        for (let i = 0; i < shnum && shoff; i++) {
-            const o = shoff + i * shentsize;
-            raw.push([d.readUInt32LE(o), {
-                name: '', type: d.readUInt32LE(o + 4), flags: d.readUInt32LE(o + 8), addr: d.readUInt32LE(o + 12),
-                offset: d.readUInt32LE(o + 16), size: d.readUInt32LE(o + 20),
-            }]);
-        }
-        const strtab = shstrndx < raw.length ? raw[shstrndx][1].offset : 0;
-        const sections = raw.map(([nameOffset, section]) => {
-            if (strtab) {
-                const start = strtab + nameOffset;
-                const end = d.indexOf(0, start);
-                section.name = d.toString('latin1', start, end < 0 ? d.length : end);
-            }
-            return section;
-        });
+        const { programs, sections } = readTables(d);
         const loads = programs.filter(p => p.type === 1 && p.filesz > 0);
         for (const p of loads) {
             if (p.offset + p.filesz > d.length) {
@@ -248,6 +254,28 @@ export function elfLoadSegments(d: Buffer, name = 'elf'): Segment[] {
 }
 
 export const ELF_EXTENSIONS = ['.elf', '.axf', '.out'];
+
+/**
+ * Whether GDB's "load" of this ELF would program something else than its
+ * load image: a section with contents whose address is in no load segment
+ * (GDB warns "Loadable section ... outside of ELF segments" and loads it at
+ * that address). Keil's armlink does this: its RW data section has the RAM
+ * address only, so GDB writes the initial values to RAM, not to the flash
+ * where the startup code copies them from.
+ */
+export function gdbLoadMisses(d: Buffer): boolean {
+    if (!isElf(d) || d.length < 52 || d[4] !== 1 || d[5] !== 1) {
+        return false;
+    }
+    try {
+        const { programs, sections } = readTables(d);
+        const loads = programs.filter(p => p.type === 1 && p.memsz > 0);
+        return sections.some(s => (s.flags & 2) && s.type !== 8 && s.size
+            && !loads.some(p => p.vaddr <= s.addr && s.addr + s.size <= p.vaddr + p.memsz));
+    } catch {
+        return false;
+    }
+}
 
 /** Whether a 32-bit little-endian ELF defines this symbol (e.g. _SEGGER_RTT: RTT linked in) */
 export function elfHasSymbol(d: Buffer, name: string): boolean {
