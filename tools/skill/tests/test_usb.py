@@ -89,7 +89,7 @@ class UsbServerVersion(unittest.TestCase):
             fake = os.path.join(d, "openocd")
             with open(fake, "w") as f:  # 假的 openocd：只答 --version，真启动时立即退出
                 f.write("#!/bin/sh\n[ \"$1\" = --version ] && { echo 'Open On-Chip Debugger %s' >&2; exit 0; }\n"
-                        "echo started; exit 3\n" % version)
+                        "echo started; for a in \"$@\"; do echo \"arg: $a\"; done; exit 3\n" % version)
             os.chmod(fake, 0o755)
             env = script_env(PATH=d + os.pathsep + os.environ.get("PATH", ""), GDBS_OCD_TCL_PORT=1)
             p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "gdbs.py"), "--usb", "usb-server",
@@ -107,6 +107,13 @@ class UsbServerVersion(unittest.TestCase):
         for version in ("0.12.0", "0.11.0+dev-00123-gabcdef", "xPack Open On-Chip Debugger 0.12.0+dev"):
             rc, out = self.run_with(version)
             self.assertIn("started", out, version)
+
+    def test_port_commands_fall_back(self):
+        # 0.12.0 正式版没有 "gdb port"，只有 gdb_port：每个端口都要能退回旧名字
+        rc, out = self.run_with("0.12.0")
+        args = [line[5:] for line in out.splitlines() if line.startswith("arg: ")]
+        for name, value in (("gdb", "3333"), ("tcl", "1"), ("telnet", "disabled")):
+            self.assertIn("if {[catch {%s port %s}]} {%s_port %s}" % (name, value, name, value), args)
 
 
 @unittest.skipIf(os.name == "nt", "要 POSIX 信号和 shell 脚本")

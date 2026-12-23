@@ -12,6 +12,7 @@ import * as vscode from 'vscode';
 import { parseIntelHex } from '../../src/core/image';
 import { describeDebugFiles, saveConfiguration } from '../../src/debugFiles';
 import type { Api } from '../../src/extension';
+import { Firmware } from '../../src/firmware';
 
 const ports = JSON.parse(process.env.GDBESP32_FAKE ?? '{}');
 
@@ -456,7 +457,7 @@ it('a Keil .axf a preLaunchTask builds: GDB loads the hex of the built one (made
     try {
         const ok = await vscode.debug.startDebugging(folder, {
             type: 'gdb-esp32', request: 'launch', name: 'keil task', executable: '${workspaceFolder}/build/keil-built.axf',
-            preLaunchTask: 'build keil', openRtt: false,
+            preLaunchTask: 'build keil', openRtt: false, liveWatch: false,
         });
         assert.ok(ok, 'started');
         const session = await started;
@@ -480,6 +481,90 @@ it('a Keil .axf a preLaunchTask builds: GDB loads the hex of the built one (made
     } finally {
         fs.rmSync(path.join(folder.uri.fsPath, '.vscode', 'tasks.json'), { force: true });
         fs.rmSync(built, { force: true });
+    }
+});
+
+it('a Keil .axf built again by hand: starting the session\'s configuration again (restart to flash) loads the new build', async api => {
+    if (!process.env.GDBESP32_REAL_GDB) {
+        console.log('        (skipped: no GDB)');
+        return;
+    }
+    const folder = vscode.workspace.workspaceFolders![0];
+    const axf = path.join(folder.uri.fsPath, 'build', 'keil-rebuilt.axf');
+    const elf = fs.readFileSync(path.join(folder.uri.fsPath, 'build', 'keil.axf'));
+    fs.writeFileSync(axf, elf);
+    /** Runs a session until GDB has loaded; its configuration and the first byte of the hex it loaded */
+    const run = async (configuration: vscode.DebugConfiguration) => {
+        await fake('POST', '/test/set', { gdb_log_clear: true });
+        const started = new Promise<vscode.DebugSession>(resolve => {
+            const listener = vscode.debug.onDidStartDebugSession(session => {
+                listener.dispose();
+                resolve(session);
+            });
+        });
+        assert.ok(await vscode.debug.startDebugging(folder, configuration), 'started');
+        const session = await started;
+        await waitFor('GDB load to finish', async () => (await fake('GET', '/test/state')).gdb_packets.includes('vFlashDone'), 60000);
+        const hex = /^load "(.+)"$/.exec(session.configuration.overrideLaunchCommands[1])![1];
+        const first = parseIntelHex(fs.readFileSync(hex, 'latin1'))[0].data[0];
+        const ended = new Promise<void>(resolve => {
+            const listener = vscode.debug.onDidTerminateDebugSession(() => {
+                listener.dispose();
+                resolve();
+            });
+        });
+        await vscode.debug.stopDebugging(session);
+        await ended;
+        await waitFor('GDB gone', async () => {
+            const status = await api.manager.refreshStatus();
+            return status && !status.gdb?.connected;
+        }, 15000);
+        return { configuration: session.configuration, first };
+    };
+    try {
+        const before = await run({ type: 'gdb-esp32', request: 'launch', name: 'keil again', executable: axf, openRtt: false, liveWatch: false });
+        // The build: the first byte of the first load segment changes
+        const offset = elf.readUInt32LE(elf.readUInt32LE(28) + 4);
+        elf[offset] ^= 0xff;
+        fs.writeFileSync(axf, elf);
+        const after = await run({ ...before.configuration });
+        assert.strictEqual(after.first, before.first ^ 0xff, 'the new build was loaded');
+    } finally {
+        fs.rmSync(axf, { force: true });
+    }
+});
+
+it('gdbEsp32.firmware: variables and globs; a file that is not there is an error, nothing else is flashed', async () => {
+    const folder = vscode.workspace.workspaceFolders![0];
+    const root = folder.uri.fsPath;
+    const cfg = vscode.workspace.getConfiguration('gdbEsp32', folder.uri);
+    const memento = { get: () => undefined, update: async () => undefined };
+    const firmware = new Firmware({ workspaceState: memento } as unknown as vscode.ExtensionContext);
+    // Asking the user instead of the error: a failure here, not a picker that waits forever
+    firmware.pick = async () => {
+        throw new Error('asked for a file');
+    };
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'gdbesp32-firmware-'));
+    fs.writeFileSync(path.join(outside, 'other.hex'), ':00000001FF\n');
+    process.env.GDBESP32_TEST_DIR = outside;
+    const choose = async (value: string) => {
+        await cfg.update('firmware', value, vscode.ConfigurationTarget.Workspace);
+        return firmware.choose(false, folder);
+    };
+    const same = (actual: string | undefined, expected: string) => assert.strictEqual(fs.realpathSync(actual!), fs.realpathSync(expected));
+    try {
+        const hex = path.join(root, 'build', 'app.hex');
+        for (const value of ['build/app.hex', '${workspaceFolder}/build/app.hex', 'build/*.hex', '${workspaceFolder}/build/*.hex', '**/app.{hex,ihex}']) {
+            same(await choose(value), hex);
+        }
+        same(await choose('${env:GDBESP32_TEST_DIR}/other.hex'), path.join(outside, 'other.hex'));
+        for (const value of ['build/no.hex', '${workspaceFolder}/build/no.hex', '${workspaceFolder}/build/no*.hex', '${env:GDBESP32_TEST_DIR}/no.hex']) {
+            await assert.rejects(choose(value), /gdbEsp32\.firmware/, value);
+        }
+    } finally {
+        await cfg.update('firmware', undefined, vscode.ConfigurationTarget.Workspace);
+        delete process.env.GDBESP32_TEST_DIR;
+        fs.rmSync(outside, { recursive: true, force: true });
     }
 });
 

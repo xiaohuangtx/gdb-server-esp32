@@ -73,8 +73,8 @@ public:
     // Halt on entry to the fault handlers (vector catch: HardFault, and on
     // mainline cores MemManage, BusFault, UsageFault and the faults on
     // exception entry / return). Kept after a reconnection, Attach() sets it
-    // up again; Detach() turns it off. write: set it up now, else on the
-    // next Attach().
+    // up again; Detach() turns it off. write: set it up now (enabling debug
+    // again if Detach() turned it off), else on the next Attach().
     bool SetFaultCatch(bool enabled, bool write = true);
     bool GetFaultCatch() const { return fault_catch_; }
     // Through AIRCR.SYSRESETREQ. Returns right away: the debug port may not
@@ -93,6 +93,9 @@ public:
     bool SetWatchpoint(uint32_t addr, uint32_t len, WatchType type);
     bool ClearWatchpoint(uint32_t addr, uint32_t len, WatchType type);
     bool ClearAll();
+    // Only forgets them, for a target that cannot be reached: Attach() clears
+    // the comparators then, instead of setting them up again
+    void ForgetAll();
 
 private:
     static constexpr int kMaxBreakpoints = 8;

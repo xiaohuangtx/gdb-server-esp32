@@ -115,24 +115,35 @@ export class Firmware {
         await this.context.workspaceState.update(LAST_FIRMWARE, file);
     }
 
-    /** The configured firmware: gdbEsp32.firmware (a path or a glob, newest match) */
+    /**
+     * The configured firmware: gdbEsp32.firmware (a path or a glob, newest
+     * match). Throws when it is set but there is no such file: something else
+     * must not be flashed instead without a word.
+     */
     private async configured(project?: vscode.WorkspaceFolder): Promise<string | undefined> {
         const value = config(project).get<string>('firmware', '').trim();
         if (!value) {
             return undefined;
         }
-        if (/[*?{[]/.test(value)) {
-            const base = project ?? folder();
+        const missing = (file: string) => new Error(t('gdbEsp32.firmware points to {0}, which does not exist (not built yet?)', file));
+        // A glob from the first part with a wildcard on; the "{" of a variable (${workspaceFolder}) is none
+        const parts = value.split(/[\\/]/);
+        const wild = parts.findIndex(part => /[*?{[]/.test(part.replace(/\$\{[^}]*\}/g, '')));
+        if (wild >= 0) {
+            const base = wild > 0 ? substitute(parts.slice(0, wild).join('/') + '/', project) : (project ?? folder())?.uri.fsPath;
             if (!base) {
                 return undefined;
             }
-            const relative = path.isAbsolute(value) ? path.relative(base.uri.fsPath, value) : value.replace(/\$\{workspaceFolder\}[\\/]?/, '');
-            const files = await vscode.workspace.findFiles(new vscode.RelativePattern(base, relative.replace(/\\/g, '/')), EXCLUDE, 50);
-            return newest(files.map(f => f.fsPath));
+            const files = await vscode.workspace.findFiles(new vscode.RelativePattern(vscode.Uri.file(base), parts.slice(wild).join('/')), EXCLUDE, 50);
+            const file = newest(files.map(f => f.fsPath));
+            if (!file) {
+                throw missing(value);
+            }
+            return file;
         }
         const file = substitute(value, project);
         if (!fs.existsSync(file)) {
-            throw new Error(t('gdbEsp32.firmware points to {0}, which does not exist (not built yet?)', file));
+            throw missing(file);
         }
         return file;
     }

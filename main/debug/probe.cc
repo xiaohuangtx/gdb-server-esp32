@@ -248,7 +248,9 @@ bool Probe::CheckPresent() {
 
 void Probe::Detach() {
     if (!attached_) {
+        // Not set up again on the next connection, with nobody debugging
         core_.SetFaultCatch(false, false);
+        core_.ForgetAll();
     } else if (!core_.Detach()) {
         OnError();
     }

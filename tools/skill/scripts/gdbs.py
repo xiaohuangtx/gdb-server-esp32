@@ -1280,6 +1280,12 @@ def openocd_too_old(openocd):
     return "%s.%s.%s" % m.group(1, 2, 3)
 
 
+def ocd_port(name, value):
+    """OpenOCD 设端口的 Tcl 命令：0.12.0 正式版只有 gdb_port，之后的开发版改叫 gdb port(旧名报 DEPRECATED)，
+    先试新名字，不行再用旧的"""
+    return "if {[catch {%s port %s}]} {%s_port %s}" % (name, value, name, value)
+
+
 def cmd_usb_server(p, a):
     """前台运行 OpenOCD；找到 RTT 控制块之前一直重试 rtt start。--stop 让正在运行的那个退出"""
     tcl_port = env_port("GDBS_OCD_TCL_PORT", "6666")
@@ -1331,9 +1337,9 @@ def cmd_usb_server(p, a):
                       '"[$_gdbs_t cget -event reset-init]\n adapter speed %d"' % speed]
     cmd += [
             "-c", "bindto 127.0.0.1",
-            "-c", "gdb port %s" % os.environ.get("GDBS_GDB_PORT", "3333"),
-            "-c", "tcl port %d" % tcl_port,
-            "-c", "telnet port disabled",
+            "-c", ocd_port("gdb", os.environ.get("GDBS_GDB_PORT", "3333")),
+            "-c", ocd_port("tcl", tcl_port),
+            "-c", ocd_port("telnet", "disabled"),
             # GDB 断开后让目标继续运行(和网络方式一致)
             "-c", "[target current] configure -event gdb-detach { catch resume }",
             "-c", "init",

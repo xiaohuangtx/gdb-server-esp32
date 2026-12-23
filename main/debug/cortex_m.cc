@@ -262,7 +262,15 @@ bool CortexM::SetFaultCatch(bool enabled, bool write) {
         return false;
     }
     demcr = (demcr & ~kVcFaults) | (fault_catch_ ? FaultCatchMask() : 0);
-    return dap_.Write32(kDemcr, demcr | kTrcEna);
+    if (!dap_.Write32(kDemcr, demcr | kTrcEna)) {
+        return false;
+    }
+    if (!fault_catch_) {
+        return true;
+    }
+    // Vector catch needs C_DEBUGEN, which Detach() turns off while the probe
+    // stays attached. Only when it is off: writing it alone would release a halt.
+    return dap_.Read32(kDhcsr, &dhcsr_) && ((dhcsr_ & kCDebugEn) || WriteDhcsr(0));
 }
 
 void CortexM::RequestReset() {
@@ -458,4 +466,13 @@ bool CortexM::ClearAll() {
         ok = WriteWatchpoint(i) && ok;
     }
     return ok;
+}
+
+void CortexM::ForgetAll() {
+    for (auto& bp : breakpoints_) {
+        bp = Breakpoint();
+    }
+    for (auto& wp : watchpoints_) {
+        wp = Watchpoint();
+    }
 }

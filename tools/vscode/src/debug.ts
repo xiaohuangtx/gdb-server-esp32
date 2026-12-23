@@ -36,7 +36,7 @@ export interface SessionMark {
     rttTerminal?: string;
 }
 
-/** On a session's configuration: the hex to make when it starts (after its preLaunchTask) */
+/** On a session's configuration: the hex to make each time it starts (after its preLaunchTask) */
 interface LoadHexJob {
     elf: string;
     hex: string;
@@ -84,8 +84,9 @@ export function writeLoadHex(elf: string, hex: string): void {
 /**
  * The file GDB loads: the loadFile when set; for an ELF that GDB would load
  * wrongly (Keil's .axf, see gdbLoadMisses) a hex of its load image; else
- * none (GDB loads the executable). elf: the hex is made when the session
- * starts, from the ELF the preLaunchTask built (it runs after this).
+ * none (GDB loads the executable). elf: the hex is made (again) from it when
+ * the session starts: the preLaunchTask builds it after this, and restarting
+ * to flash again starts the resolved configuration, without coming here.
  */
 export function loadFileFor(cfg: vscode.DebugConfiguration, folder: vscode.WorkspaceFolder | undefined): { file: string; elf?: string } | undefined {
     if (typeof cfg.loadFile === 'string' && cfg.loadFile.trim()) {
@@ -120,8 +121,9 @@ export function loadFileFor(cfg: vscode.DebugConfiguration, folder: vscode.Works
     } catch (error) {
         // GDB then finds no file to load: better than "load" of the .axf (initial values in RAM, a HardFault)
         void vscode.window.showErrorMessage(t('Cannot make the image to load from {0}: {1}', path.basename(executable), errorMessage(error)));
+        return { file: hex };  // Said once, not again when the session starts
     }
-    return { file: hex };
+    return { file: hex, elf: executable };
 }
 
 /**
@@ -150,13 +152,15 @@ export function setLaunchCommands(out: vscode.DebugConfiguration, cfg: vscode.De
     out.overrideLaunchCommands = [...resetHalt, load ? `load "${load.file.replace(/\\/g, '/')}"` : 'load', ...resetHalt, FLUSH_REGISTERS];
 }
 
-/** The hex of a Keil .axf the session's preLaunchTask built (see loadFileFor) */
+/** The hex of a Keil .axf as it is now: its preLaunchTask or the user built it meanwhile (see loadFileFor) */
 function makeLoadHex(session: vscode.DebugSession): void {
     const job = session.configuration.gdbEsp32LoadHex as LoadHexJob | undefined;
     if (!job || typeof job.elf !== 'string' || typeof job.hex !== 'string') {
         return;
     }
     try {
+        // The last build's must not be loaded if making the new one fails
+        fs.rmSync(job.hex, { force: true });
         writeLoadHex(job.elf, job.hex);
     } catch (error) {
         void vscode.window.showErrorMessage(t('Cannot make the image to load from {0}: {1}', path.basename(job.elf), errorMessage(error)));
