@@ -278,6 +278,7 @@ bool FlmFlash::Erase(uint32_t addr, uint32_t length) {
                          (unsigned long)result);
                 return false;
             }
+            OnSectorErased();
         }
     }
     return true;

@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 struct FlashSpan {
@@ -27,22 +28,31 @@ public:
 
     // Whether the span is inside the flash
     bool Contains(uint32_t addr, uint32_t length) const;
+    // Sectors erased so far, and all there are to erase. First called with 0;
+    // stays there if the chip erases everything in one go.
+    using EraseProgress = std::function<void(size_t done, size_t total)>;
     // Erases every sector the spans touch, each one once
-    bool Erase(const std::vector<FlashSpan>& spans);
-    bool EraseAll();
+    bool Erase(const std::vector<FlashSpan>& spans, const EraseProgress& progress = nullptr);
+    bool EraseAll(const EraseProgress& progress = nullptr);
     bool Write(uint32_t addr, const uint8_t* data, size_t length);
     // Programs what is still buffered and ends the programming
     // (FlashDriver::Finish)
     bool Finish();
     // Ends the programming without programming what is buffered
     void Abort();
+    // Bytes taken by Write but not programmed yet (without the filling)
+    size_t GetBuffered() const { return buffered_data_; }
 
 private:
+    size_t CountSectors(uint64_t start, uint64_t end) const;
+    // Has the driver report the sectors it erases, until it is called with nullptr
+    void ReportErase(size_t total, const EraseProgress& progress);
     // all: also a partial unit at the end, filled up
     bool Flush(bool all);
 
     FlashDriver& flash_;
     std::vector<uint8_t> buffer_;
+    size_t buffered_data_ = 0;  // Of buffer_, without the filling (at most: some of it may be)
     uint32_t buffer_addr_ = 0;  // Start of a write unit
 };
 

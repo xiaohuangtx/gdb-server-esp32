@@ -216,17 +216,23 @@ curl -u admin:密码 http://gdb-a1b2c3.local/api/status
 | `1 << 1` | 烧录完成后复位并运行（和 `1 << 3` 同时设置时不复位） |
 | `1 << 2` | 芯片有读保护（Level 1）时先解除。解除读保护会擦除整片 Flash |
 | `1 << 3` | 烧录完成后开启读保护 Level 1（只支持 STM32F0 / F1 / F3 及兼容芯片） |
+| `1 << 4` | 增量烧录：逐个扇区和 Flash 现有内容比对，一样的不擦不写。和 `1 << 0` 同时设置时不起作用 |
 
 烧录前会自动复位并暂停目标；数据一边接收一边烧录，最后读回校验。GDB 连着时返回 409。成功时返回：
 
 ```json
 {"success": true, "bytes": 49152, "ms": 2310, "flash": "STM32F1", "reset": true,
- "unlocked": false, "protect": false, "power_cycle": false}
+ "unlocked": false, "protect": false, "power_cycle": false,
+ "incremental": true, "sectors": 27, "unchanged": 25, "programmed": 4096}
 ```
+
+`sectors`（文件用到的扇区数）、`unchanged`（其中没变、跳过的扇区数）和 `programmed`（实际写入的字节数）只在增量烧录时有。
 
 `power_cycle` 为 `true` 表示读保护的改动要给目标重新上电后才生效（STM32F1）。
 
-注意：这个接口每次都按扇区擦除再写入，**不是增量烧录**。需要增量烧录，请用 GDB 的 `load`（或 `gdbs.py flash`）。
+不设置 `1 << 4` 时，每次都擦除用到的扇区再写入。不支持增量烧录的旧固件会忽略这一位，照常全部擦写（返回结果里没有 `incremental`）。
+
+**进度**：烧录期间设备不响应其他 HTTP 请求，但会向已经连着的 `/api/events` 推送进度，见[事件推送](#事件推送websocket)。请求地址可以带上 `?job=<标识>`（最多 23 个字母或数字），推送的消息里会原样带回，用来认出是哪次烧录。
 
 用 Python 烧录一个 `.bin` 文件：
 
@@ -550,6 +556,17 @@ curl -X POST -H "Content-Type: application/octet-stream" --data-binary @build/gd
 ```
 
 `type` 的取值：`status`（`/api/status` 中会因事件变化的部分有变化）、`logs`、`rtt`、`uart`（有新内容）。消息只是通知，客户端收到后再去请求对应的接口。
+
+烧录（`/api/target/program`）期间还会推送进度，最快每 200 ms 一次，阶段开始和结束时立即推送：
+
+```json
+{"type": "program", "job": "a1b2c3", "stage": "write", "done": 20480, "total": 49152, "skipped": 8192}
+```
+
+- `job`：请求地址里的 `?job=`，没有时是空字符串
+- `stage`：`erase` 是擦除，`done` / `total` 是扇区数（FLM 算法一次擦除整片时，`done` 一直是 0）；`write` 是写入，`done` / `total` 是字节数，`done` 只算已经写入并校验过的。增量烧录没有单独的 `erase` 阶段
+- `skipped`：增量烧录时，`done` 里因为内容没变而跳过的字节数
+- 推送 `write` 的 `done` 等于 `total` 之后，设备可能还要开启读保护或复位目标。是否成功以 HTTP 响应为准
 
 握手要求：
 - 认证：带 Basic 认证头，或者带 `?token=<令牌>`。令牌通过 `GET /api/events/token` 获取（返回 `{"token": "..."}`），修改密码后令牌失效

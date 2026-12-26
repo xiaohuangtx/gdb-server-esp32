@@ -13,6 +13,9 @@
 // Larger sectors are not collected but erased and programmed as they come
 // (in PSRAM when present: 128 KB sectors of STM32F4 / F7 fit)
 static constexpr uint32_t kMaxCollectedSector = 256 * 1024;
+// A sector is programmed in pieces of this size when somebody watches the
+// progress (some 100 ms each)
+static constexpr uint32_t kProgressPiece = 16 * 1024;
 
 FlashLoader::FlashLoader(FlashDriver& flash, Dap& dap, bool incremental)
     : flash_(flash), dap_(dap), incremental_(incremental), regions_(flash.GetRegions()), programmer_(flash) {
@@ -112,6 +115,7 @@ bool FlashLoader::Write(uint32_t addr, const uint8_t* data, size_t length) {
             return false;
         }
         stats_.programmed += n;
+        ReportProgress();
         addr += n;
         data += n;
         length -= n;
@@ -151,18 +155,33 @@ bool FlashLoader::CloseSector() {
     }
     if (same > 0) {
         stats_.unchanged++;
+        for (const auto& span : sector_spans_) {
+            stats_.skipped += span.length;
+        }
+        ReportProgress();
         return true;
     }
     if (!EraseSector(sector_)) {
         return false;
     }
     for (const auto& span : sector_spans_) {
-        if (!programmer_.Write(span.addr, sector_data_ + (span.addr - sector_.start), span.length)) {
-            return false;
+        uint32_t piece = progress_callback_ ? kProgressPiece : span.length;
+        for (uint32_t done = 0; done < span.length;) {
+            uint32_t n = std::min(piece, span.length - done);
+            if (!programmer_.Write(span.addr + done, sector_data_ + (span.addr + done - sector_.start), n)) {
+                return false;
+            }
+            stats_.programmed += n;
+            done += n;
+            ReportProgress();
         }
-        stats_.programmed += span.length;
     }
     return true;
+}
+
+size_t FlashLoader::GetHandled() const {
+    size_t programmed = stats_.programmed - std::min(stats_.programmed, programmer_.GetBuffered());
+    return stats_.skipped + programmed;
 }
 
 bool FlashLoader::EraseSector(const Sector& sector) {

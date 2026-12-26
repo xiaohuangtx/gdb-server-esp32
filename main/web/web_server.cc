@@ -5,6 +5,7 @@
 #include "fault_monitor.h"
 #include "flm_store.h"
 #include "flm_flash.h"
+#include "flash_loader.h"
 #include "flash_programmer.h"
 #include "stm32_protect.h"
 #include "gdb_server.h"
@@ -39,8 +40,10 @@
 #include <esp_rom_crc.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <lwip/sockets.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <memory>
 
@@ -1124,18 +1127,24 @@ static size_t GetEventClients(httpd_handle_t server, int (&clients)[kMaxOpenSock
     return found;
 }
 
-// Runs in the server task
-static void Broadcast(httpd_handle_t server, const int* clients, size_t count, const char* message) {
+// Runs in the server task. False if it failed: the socket is closed then, the
+// page reconnects.
+static bool SendEvent(httpd_handle_t server, int client, const char* message) {
     httpd_ws_frame_t frame = {};
     frame.final = true;
     frame.type = HTTPD_WS_TYPE_TEXT;
     frame.payload = (uint8_t*)message;
     frame.len = strlen(message);
+    if (httpd_ws_send_frame_async(server, client, &frame) != ESP_OK) {
+        httpd_sess_trigger_close(server, client);
+        return false;
+    }
+    return true;
+}
+
+static void Broadcast(httpd_handle_t server, const int* clients, size_t count, const char* message) {
     for (size_t i = 0; i < count; i++) {
-        if (httpd_ws_send_frame_async(server, clients[i], &frame) != ESP_OK) {
-            // The page reconnects
-            httpd_sess_trigger_close(server, clients[i]);
-        }
+        SendEvent(server, clients[i], message);
     }
 }
 
@@ -1792,8 +1801,76 @@ static constexpr uint32_t kProgramChipErase = 1 << 0;  // Else only the sectors 
 static constexpr uint32_t kProgramReset = 1 << 1;      // Reset and run afterwards (not with kProgramProtect)
 static constexpr uint32_t kProgramUnlock = 1 << 2;     // Remove read protection first (erases the whole flash)
 static constexpr uint32_t kProgramProtect = 1 << 3;    // Read protection Level 1 afterwards
+// Leave sectors that already hold the data alone (not with kProgramChipErase)
+static constexpr uint32_t kProgramIncremental = 1 << 4;
 static constexpr uint32_t kMaxProgramSegments = 256;
 static constexpr size_t kProgramChunkSize = 4096;
+static constexpr int kProgressIntervalMs = 200;
+
+/**
+ * Tells the open admin pages how far the programming is, on /api/events (see
+ * WebServer). Programming keeps the server task busy, so they could not ask.
+ * Lives in the handler, i.e. runs in the server task.
+ */
+class ProgramProgress {
+public:
+    // job: ?job= of the request, "" if none
+    ProgramProgress(httpd_handle_t server, const std::string& job)
+        : server_(server), job_(job), count_(GetEventClients(server, clients_)) {}
+
+    // At most every kProgressIntervalMs, except for a new stage and its end
+    void Report(const char* stage, size_t done, size_t total, size_t skipped = 0) {
+        int64_t now = esp_timer_get_time();
+        if (stage == stage_ && done != total && now - last_us_ < kProgressIntervalMs * 1000LL) {
+            return;
+        }
+        stage_ = stage;
+        last_us_ = now;
+        char message[160];
+        snprintf(message, sizeof(message),
+                 "{\"type\":\"program\",\"job\":\"%s\",\"stage\":\"%s\",\"done\":%u,\"total\":%u,\"skipped\":%u}",
+                 job_.c_str(), stage, (unsigned)done, (unsigned)total, (unsigned)skipped);
+        for (size_t i = 0; i < count_;) {
+            // A page that went away without closing its socket must not hold
+            // up the programming: skipped while its send buffer is full, and
+            // left out once sending failed (it is closed only afterwards)
+            if (IsWritable(clients_[i]) && !SendEvent(server_, clients_[i], message)) {
+                clients_[i] = clients_[--count_];
+            } else {
+                i++;
+            }
+        }
+    }
+
+private:
+    static bool IsWritable(int fd) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(fd, &fds);
+        timeval tv = {};
+        return select(fd + 1, nullptr, &fds, nullptr, &tv) > 0;
+    }
+
+    httpd_handle_t server_;
+    std::string job_;
+    int clients_[kMaxOpenSockets];
+    size_t count_;
+    const char* stage_ = nullptr;  // A literal, compared by address
+    int64_t last_us_ = 0;
+};
+
+// ?job= of the request: sent back in the progress messages, so that a page
+// knows its own. "" if missing or not just letters and digits.
+static std::string GetProgramJob(httpd_req_t* req) {
+    char query[64];
+    char job[24];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "job", job, sizeof(job)) != ESP_OK ||
+        !std::all_of(job, job + strlen(job), [](unsigned char c) { return isalnum(c); })) {
+        return "";
+    }
+    return job;
+}
 
 struct ProgramResult {
     std::string flash;  // Name of the driver
@@ -1802,6 +1879,8 @@ struct ProgramResult {
     bool unlocked = false;     // The read protection was removed first
     bool protect = false;      // Level 1 written afterwards
     bool power_cycle = false;  // It takes a power cycle to take effect (F1)
+    bool incremental = false;
+    FlashLoader::Stats stats;  // Incremental only
 };
 
 // Connects again after the option bytes were reloaded (target reset);
@@ -1883,7 +1962,8 @@ static std::string ProtectTarget(ProgramResult* result) {
 // Receives the data of the segments and programs it as it comes in. The
 // probe stays locked meanwhile (GDB watchers and RTT wait).
 static std::string ProgramTarget(httpd_req_t* req, const ProgramHeader& header,
-                                 const std::vector<ProgramSegment>& segments, ProgramResult* result) {
+                                 const std::vector<ProgramSegment>& segments, ProgramProgress& progress,
+                                 ProgramResult* result) {
     std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[kProgramChunkSize]);
     if (!buffer) {
         return "内存不足";
@@ -1953,23 +2033,47 @@ static std::string ProgramTarget(httpd_req_t* req, const ProgramHeader& header,
              result->flash.c_str());
 
     int64_t start = esp_timer_get_time();
-    bool erased = header.flags & kProgramChipErase ? programmer.EraseAll() : programmer.Erase(spans);
+    static const char* const kStageErase = "erase";
+    static const char* const kStageWrite = "write";
+    // Incremental: the loader erases each sector when it gets to it, if at all.
+    // On the heap: it holds a buffer.
+    std::unique_ptr<FlashLoader> loader;
+    if ((header.flags & kProgramIncremental) && !(header.flags & kProgramChipErase)) {
+        loader = std::make_unique<FlashLoader>(*flash, probe.GetDap(), true);
+        loader->SetProgressCallback([&]() {
+            progress.Report(kStageWrite, loader->GetHandled(), total, loader->GetStats().skipped);
+        });
+        result->incremental = true;
+    }
+    auto abort = [&]() { loader ? loader->Abort() : programmer.Abort(); };
+    bool erased = true;
+    if (loader) {
+        for (const auto& span : spans) {
+            erased = erased && loader->Erase(span.addr, span.length);
+        }
+    } else {
+        auto report = [&](size_t done, size_t sectors) { progress.Report(kStageErase, done, sectors); };
+        erased = header.flags & kProgramChipErase ? programmer.EraseAll(report) : programmer.Erase(spans, report);
+    }
     if (!erased) {
-        programmer.Abort();
+        abort();
         probe.OnError();
         return "擦除失败（写保护？算法的 RAM 设置不对？），详见「系统」页的运行日志";
     }
     size_t done = 0;
     int last_percent = 0;
+    progress.Report(kStageWrite, 0, total);
     for (const auto& segment : segments) {
         for (uint32_t offset = 0; offset < segment.size;) {
             size_t length = std::min<size_t>(kProgramChunkSize, segment.size - offset);
             if (!RecvExact(req, reinterpret_cast<char*>(buffer.get()), length)) {
-                programmer.Abort();
+                abort();
                 return "接收数据失败";
             }
-            if (!programmer.Write(segment.addr + offset, buffer.get(), length)) {
-                programmer.Abort();
+            bool written = loader ? loader->Write(segment.addr + offset, buffer.get(), length)
+                                  : programmer.Write(segment.addr + offset, buffer.get(), length);
+            if (!written) {
+                abort();
                 probe.OnError();
                 char text[128];
                 snprintf(text, sizeof(text), "烧录 0x%08lx 附近失败，详见「系统」页的运行日志",
@@ -1978,6 +2082,9 @@ static std::string ProgramTarget(httpd_req_t* req, const ProgramHeader& header,
             }
             offset += length;
             done += length;
+            if (!loader) {
+                progress.Report(kStageWrite, done - std::min(done, programmer.GetBuffered()), total);
+            }
             int percent = done * 100 / total;
             if (percent / 10 != last_percent / 10) {
                 ESP_LOGI(TAG, "Programming %d%%", percent);
@@ -1985,11 +2092,16 @@ static std::string ProgramTarget(httpd_req_t* req, const ProgramHeader& header,
             last_percent = percent;
         }
     }
-    if (!programmer.Finish()) {
+    if (!(loader ? loader->Finish() : programmer.Finish())) {
         probe.OnError();
         return "烧录失败，详见「系统」页的运行日志";
     }
+    progress.Report(kStageWrite, total, total, loader ? loader->GetStats().skipped : 0);
     result->ms = (esp_timer_get_time() - start) / 1000;
+    if (loader) {
+        result->stats = loader->GetStats();
+        ESP_LOGI(TAG, "%d of %d sectors unchanged, left alone", result->stats.unchanged, result->stats.sectors);
+    }
     ESP_LOGI(TAG, "Programmed %u bytes in %d ms (%d KB/s)", (unsigned)total, result->ms,
              result->ms > 0 ? (int)(total * 1000ULL / 1024 / result->ms) : 0);
     if (header.flags & kProgramProtect) {
@@ -2041,7 +2153,8 @@ esp_err_t WebServer::HandleTargetProgram(httpd_req_t* req) {
     }
 
     ProgramResult result;
-    std::string error = ProgramTarget(req, header, segments, &result);
+    ProgramProgress progress(req->handle, GetProgramJob(req));
+    std::string error = ProgramTarget(req, header, segments, progress, &result);
     Self(req)->CheckSoon();
     if (!error.empty()) {
         ESP_LOGE(TAG, "Programming failed: %s", error.c_str());
@@ -2056,6 +2169,12 @@ esp_err_t WebServer::HandleTargetProgram(httpd_req_t* req) {
     cJSON_AddBoolToObject(json, "unlocked", result.unlocked);
     cJSON_AddBoolToObject(json, "protect", result.protect);
     cJSON_AddBoolToObject(json, "power_cycle", result.power_cycle);
+    cJSON_AddBoolToObject(json, "incremental", result.incremental);
+    if (result.incremental) {
+        cJSON_AddNumberToObject(json, "sectors", result.stats.sectors);
+        cJSON_AddNumberToObject(json, "unchanged", result.stats.unchanged);
+        cJSON_AddNumberToObject(json, "programmed", (double)result.stats.programmed);
+    }
     return SendJson(req, json);
 }
 

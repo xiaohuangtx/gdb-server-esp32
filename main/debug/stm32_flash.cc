@@ -508,7 +508,9 @@ bool Stm32Flash::Erase(uint32_t addr, uint32_t length) {
             ok = dap_.Write32(Reg(controller.cr), cr) && dap_.Write32(Reg(controller.cr), cr | controller.start);
         }
         ok = ok && WaitReady(controller.erase_timeout_ms, unit.start);
-        if (!ok) {
+        if (ok) {
+            OnSectorErased();
+        } else {
             ESP_LOGE(TAG, "Erasing 0x%08lx failed", (unsigned long)unit.start);
         }
     }

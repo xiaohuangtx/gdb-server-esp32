@@ -15,7 +15,26 @@ bool FlashProgrammer::Contains(uint32_t addr, uint32_t length) const {
     return addr >= start && (uint64_t)addr + length <= start + flash_.GetSize();
 }
 
-bool FlashProgrammer::Erase(const std::vector<FlashSpan>& spans) {
+size_t FlashProgrammer::CountSectors(uint64_t start, uint64_t end) const {
+    auto regions = flash_.GetRegions();
+    size_t count = 0;
+    uint64_t sector_start = 0, sector_end = 0;
+    for (uint64_t a = start; a < end && FindSector(regions, a, &sector_start, &sector_end); a = sector_end) {
+        count++;
+    }
+    return count;
+}
+
+void FlashProgrammer::ReportErase(size_t total, const EraseProgress& progress) {
+    if (!progress) {
+        flash_.SetEraseCallback(nullptr);
+        return;
+    }
+    progress(0, total);
+    flash_.SetEraseCallback([progress, total, done = (size_t)0]() mutable { progress(++done, total); });
+}
+
+bool FlashProgrammer::Erase(const std::vector<FlashSpan>& spans, const EraseProgress& progress) {
     auto regions = flash_.GetRegions();
     std::vector<std::pair<uint64_t, uint64_t>> sectors;
     for (const auto& span : spans) {
@@ -40,24 +59,38 @@ bool FlashProgrammer::Erase(const std::vector<FlashSpan>& spans) {
             merged.push_back(sector);
         }
     }
+    if (progress) {
+        size_t total = 0;
+        for (const auto& [start, end] : merged) {
+            total += CountSectors(start, end);
+        }
+        ReportErase(total, progress);
+    }
+    bool ok = true;
     for (const auto& [start, end] : merged) {
         ESP_LOGI(TAG, "Erasing 0x%08lx, %lu bytes", (unsigned long)start, (unsigned long)(end - start));
         if (!flash_.Erase(start, end - start)) {
             ESP_LOGE(TAG, "Erasing 0x%08lx failed", (unsigned long)start);
-            return false;
+            ok = false;
+            break;
         }
     }
-    return true;
+    ReportErase(0, nullptr);
+    return ok;
 }
 
-bool FlashProgrammer::EraseAll() {
+bool FlashProgrammer::EraseAll(const EraseProgress& progress) {
     ESP_LOGI(TAG, "Erasing the whole flash, 0x%08lx, %lu bytes", (unsigned long)flash_.GetStart(),
              (unsigned long)flash_.GetSize());
-    if (!flash_.Erase(flash_.GetStart(), flash_.GetSize())) {
-        ESP_LOGE(TAG, "Erasing the flash failed");
-        return false;
+    if (progress) {
+        ReportErase(CountSectors(flash_.GetStart(), (uint64_t)flash_.GetStart() + flash_.GetReadableSize()), progress);
     }
-    return true;
+    bool ok = flash_.Erase(flash_.GetStart(), flash_.GetSize());
+    ReportErase(0, nullptr);
+    if (!ok) {
+        ESP_LOGE(TAG, "Erasing the flash failed");
+    }
+    return ok;
 }
 
 bool FlashProgrammer::Flush(bool all) {
@@ -74,6 +107,7 @@ bool FlashProgrammer::Flush(bool all) {
         return false;
     }
     buffer_.erase(buffer_.begin(), buffer_.begin() + length);
+    buffered_data_ = all ? 0 : std::min(buffered_data_, buffer_.size());
     buffer_addr_ += length;
     return true;
 }
@@ -96,16 +130,19 @@ bool FlashProgrammer::Write(uint32_t addr, const uint8_t* data, size_t length) {
         buffer_.assign(offset, flash_.GetErasedValue());
     }
     buffer_.insert(buffer_.end(), data, data + length);
+    buffered_data_ += length;
     return buffer_.size() < kBufferSize || Flush(false);
 }
 
 bool FlashProgrammer::Finish() {
     bool ok = Flush(true);
     buffer_.clear();
+    buffered_data_ = 0;
     return flash_.Finish() && ok;
 }
 
 void FlashProgrammer::Abort() {
     buffer_.clear();
+    buffered_data_ = 0;
     flash_.Finish();
 }

@@ -3,7 +3,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Part of the flash made of equal sectors (erase units)
@@ -41,6 +43,20 @@ public:
     virtual bool Erase(uint32_t addr, uint32_t length) = 0;
     virtual bool Program(uint32_t addr, const uint8_t* data, size_t length) = 0;
     virtual bool Finish() = 0;
+
+    // Called by Erase after each sector, for showing progress; not when the
+    // whole chip is erased in one go. nullptr: nobody.
+    void SetEraseCallback(std::function<void()> callback) { erase_callback_ = std::move(callback); }
+
+protected:
+    void OnSectorErased() const {
+        if (erase_callback_) {
+            erase_callback_();
+        }
+    }
+
+private:
+    std::function<void()> erase_callback_;
 };
 
 // e.g. "1 KB" or "16 KB x 4, 64 KB, 128 KB x 7"

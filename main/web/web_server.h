@@ -34,6 +34,9 @@
  *   {"type": "logs"}    new output for /api/logs
  *   {"type": "rtt"}     new output for /api/rtt (RTT up buffer 0)
  *   {"type": "uart"}    new output for /api/uart (bridged UART)
+ * and while /api/target/program runs, how far it is (see ProgramProgress):
+ *   {"type": "program", "job", "stage": "erase" | "write", "done", "total",
+ *    "skipped"}       sectors (erase) or bytes (write)
  * Without the WebSocket the page polls the same endpoints instead.
  * The handshake is authorized by a token from /api/events/token instead of
  * Basic auth, which browsers do not reliably send on WebSockets.

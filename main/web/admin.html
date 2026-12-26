@@ -528,6 +528,7 @@ a.tile:hover { border-color:var(--accent); }
       </div>
       <div class="divider"></div>
       <div class="sub-t">选项</div>
+      <label class="opt"><input type="checkbox" class="sw" id="pinc" checked><div><b>增量烧录</b><span>先比对每个扇区，内容没变的不擦不写；勾选整片擦除时不起作用</span></div></label>
       <label class="opt"><input type="checkbox" class="sw" id="pchip"><div><b>整片擦除</b><span>不勾选时只擦除文件用到的扇区，其余内容保留</span></div></label>
       <label class="opt"><input type="checkbox" class="sw" id="preset" checked><div><b>完成后复位运行</b><span>不勾选则停在复位向量</span></div></label>
       <label class="opt"><input type="checkbox" class="sw" id="punlock"><div><b>烧录前解除读保护</b><span>芯片开了读保护（Level 1）时先解除再烧录，解除会擦除整片 Flash</span></div></label>
@@ -555,7 +556,8 @@ a.tile:hover { border-color:var(--accent); }
       </details>
       <details class="notes"><summary><svg class="i"><use href="#i-info"/></svg>烧录过程</summary>
         <p>文件在浏览器里解析，设备边接收边烧录：先复位并暂停目标，擦除，再逐页写入并读回校验。GDB 连接时不能在这里烧录。</p>
-        <p>烧录期间设备不响应本页面的其他请求；进度条是已发出的数据，文件小时会一下子到头，之后等设备写完。</p>
+        <p>增量烧录时按扇区处理：先读出 Flash 里的内容比对，一样就跳过，不一样才擦除并写入这个扇区。结果和全部擦写一样。</p>
+        <p>烧录期间设备不响应本页面的其他请求。进度由设备通过实时连接报告，是已经写入并校验过的数据；实时连接断开时只能显示已发送的数据量。</p>
       </details>
     </div>
   </div>
@@ -2474,7 +2476,7 @@ resetFlmForm();
 // Programming a .hex / .bin file into the target. The file is taken apart
 // here into segments (address, data) and sent as HandleTargetProgram in
 // main/web/web_server.cc expects it.
-const PROGRAM_MAGIC = 0x4D475250, PROGRAM_CHIP_ERASE = 1, PROGRAM_RESET = 2, PROGRAM_UNLOCK = 4, PROGRAM_PROTECT = 8, PROGRAM_MAX_SEGMENTS = 256;
+const PROGRAM_MAGIC = 0x4D475250, PROGRAM_CHIP_ERASE = 1, PROGRAM_RESET = 2, PROGRAM_UNLOCK = 4, PROGRAM_PROTECT = 8, PROGRAM_INCREMENTAL = 16, PROGRAM_MAX_SEGMENTS = 256;
 // Intel HEX: segments in address order, adjacent records joined
 function parseHex(text) {
   const fail = m => { throw new Error(m); };
@@ -2549,12 +2551,14 @@ function updateProgramForm() {
   $('pstart').disabled = !progFile || progBusy;
   // A protected chip does not run while the debugger is connected
   $('preset').disabled = $('pprotect').checked;
+  $('pinc').disabled = $('pchip').checked;
   $('pstate').innerHTML = !t ? '' : status.gdb.connected ? pill('bad', 'GDB 已连接，不能在这里烧录')
     : t.attached ? pill('ok', '目标已连接 · ' + t.core) : t.external ? pill('info', t.external_host + ' 使用中')
     : t.released ? pill('info', '目标空闲（烧录时自动连接）') : pill('gray', '目标未连接');
 }
 $('palgo').onchange = updateProgramForm;
 $('pprotect').onchange = updateProgramForm;
+$('pchip').onchange = updateProgramForm;
 $('paddr').oninput = () => { progAddrAuto = !$('paddr').value.trim(); };
 $('pfile').onchange = async () => {
   const file = $('pfile').files[0];
@@ -2657,39 +2661,73 @@ function programSegments(a, binAddr) {
   }
   return segments;
 }
+// Progress of the device while it programs: {job, stage, done, total, skipped},
+// see ProgramProgress in main/web/web_server.cc
+let onProgramEvent = null;
+// chip: the whole flash is erased, by some algorithms in one go
+function programProgressText(p, chip, writeStart) {
+  if (p.stage === 'erase') return p.done || !chip ? `擦除 ${p.done} / ${p.total} 个扇区` : '整片擦除中';
+  if (p.done >= p.total) return '写入完成，等待设备收尾';
+  const sec = (Date.now() - writeStart) / 1000;
+  let text = `写入 ${Math.floor(p.done * 100 / p.total)}%（${bytes(p.done)} / ${bytes(p.total)}）`;
+  if (p.skipped) text += `，其中 ${bytes(p.skipped)} 没变已跳过`;
+  // Skipping is much faster than programming: no estimate from a mix of both
+  else if (sec >= 1 && p.done) {
+    const rate = p.done / sec;
+    text += `，${(rate / 1024).toFixed(1)} KB/s，约剩 ${Math.ceil((p.total - p.done) / rate)} 秒`;
+  }
+  return text;
+}
 // One chip: resolves to the device's answer, rejects with the error
-function sendProgram(body) {
+function sendProgram(body, chip) {
   const bar = $('pprog'), fill = bar.firstElementChild;
   bar.style.display = 'block'; fill.style.width = '0';
-  show('pmsg', '复位目标并擦除…', true);
-  // The upload progress is what left the computer: a small file is all in its
-  // send buffer at once, while the device is still programming
+  show('pmsg', '复位目标…', true);
   const start = Date.now();
-  let sent = 0;
+  // Another page may be programming first, its progress is not ours
+  const job = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, '0')).join('');
+  let sent = 0, progress = null, writeStart = 0;
   const update = () => {
     const sec = Math.floor((Date.now() - start) / 1000);
-    show('pmsg', (sent < 100 ? `烧录中，已发送 ${sent}%` : '烧录中，数据已发完，等待设备写完') + `… ${sec} 秒` +
-      (progCancelled ? '（烧完这片后停止）' : ''), true);
+    let text, percent = 0;
+    if (progress && eventsOpen()) {
+      text = programProgressText(progress, chip, writeStart);
+      percent = progress.total ? progress.done * 100 / progress.total : 0;
+    } else if (eventsOpen()) {
+      text = '等待设备开始';
+    } else {
+      // Only what left the computer: a small file is all in its send buffer
+      // at once, while the device is still programming
+      text = sent < 100 ? `烧录中，已发送 ${sent}%（不是写入进度）` : '烧录中，数据已发完，等待设备写完';
+      percent = sent;
+    }
+    fill.style.width = percent + '%';
+    show('pmsg', `${text}… ${sec} 秒` + (progCancelled ? '（烧完这片后停止）' : ''), true);
   };
   const timer = setInterval(update, 1000);
+  onProgramEvent = m => {
+    if (m.job !== job) return;
+    if (m.stage === 'write' && !(progress && progress.stage === 'write')) writeStart = Date.now();
+    progress = m;
+    update();
+  };
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/target/program');
+    xhr.open('POST', '/api/target/program?job=' + job);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.upload.onprogress = e => {
       if (!e.lengthComputable) return;
       sent = Math.round(e.loaded * 100 / e.total);
-      fill.style.width = sent + '%';
       update();
     };
-    xhr.onloadend = () => clearInterval(timer);
+    xhr.onloadend = () => { clearInterval(timer); onProgramEvent = null; };
     xhr.onload = () => {
       let r = {};
       try { r = JSON.parse(xhr.responseText); } catch (e) {}
       if (xhr.status !== 200) reject(new Error(r.error || 'HTTP ' + xhr.status));
       // A proxy in between (e.g. frp) may answer by itself without the request reaching the device
       else if (r.success !== true) reject(new Error('设备没有返回结果，请求可能被中间的代理拦截'));
-      else resolve(r);
+      else { fill.style.width = '100%'; resolve(r); }
     };
     xhr.onerror = () => reject(new Error('连接中断，烧录结果未知'));
     xhr.send(body);
@@ -2713,7 +2751,7 @@ $('pstart').onclick = async () => {
   try { programSegments(a, binAddr === null ? (a.size ? a.start : 0) : binAddr); }
   catch (e) { return show('pmsg', e.message); }
   if (status && status.gdb.connected) return show('pmsg', 'GDB 已连接：请先断开 GDB，或在 GDB 中用 load 烧录');
-  const chip = $('pchip').checked, unlock = $('punlock').checked, protect = $('pprotect').checked;
+  const chip = $('pchip').checked, incremental = $('pinc').checked && !chip, unlock = $('punlock').checked, protect = $('pprotect').checked;
   // A protected chip does not run while the debugger is connected
   const reset = $('preset').checked && !protect;
 
@@ -2748,7 +2786,7 @@ $('pstart').onclick = async () => {
         const head = new DataView(new ArrayBuffer(16 + segments.length * 8));
         let o = 0;
         const put = v => { head.setUint32(o, v >>> 0, true); o += 4; };
-        put(PROGRAM_MAGIC); put(a.id); put((chip ? PROGRAM_CHIP_ERASE : 0) | (reset ? PROGRAM_RESET : 0) | (unlock ? PROGRAM_UNLOCK : 0) | (protect ? PROGRAM_PROTECT : 0));
+        put(PROGRAM_MAGIC); put(a.id); put((chip ? PROGRAM_CHIP_ERASE : 0) | (reset ? PROGRAM_RESET : 0) | (unlock ? PROGRAM_UNLOCK : 0) | (protect ? PROGRAM_PROTECT : 0) | (incremental ? PROGRAM_INCREMENTAL : 0));
         put(segments.length);
         segments.forEach(s => { put(s.addr); put(s.data.length); });
         body = new Blob([head.buffer, ...segments.map(s => s.data)]);
@@ -2776,11 +2814,12 @@ $('pstart').onclick = async () => {
       checkStopped();
       programming = true;
       try {
-        const r = await sendProgram(body);
+        const r = await sendProgram(body, chip);
         tally.ok++;
         const after = r.protect ? (r.power_cycle ? '；已写入读保护，目标重新上电后生效' : '；已开启读保护（Level 1），目标重新上电后运行')
           : !reset ? '；目标停在复位向量' : r.reset ? '；已复位运行' : '；但复位失败，目标未运行';
-        last = [`第 ${tally.ok} 片烧录完成：${bytes(r.bytes)}，用时 ${(r.ms / 1000).toFixed(1)} 秒` + (r.ms > 0 ? `（${(r.bytes / 1.024 / r.ms).toFixed(1)} KB/s）` : '') +
+        last = [`第 ${tally.ok} 片烧录完成：${bytes(r.bytes)}，用时 ${(r.ms / 1000).toFixed(1)} 秒` +
+          (r.unchanged ? `，${r.sectors} 个扇区中 ${r.unchanged} 个没变已跳过` : r.ms > 0 ? `（${(r.bytes / 1.024 / r.ms).toFixed(1)} KB/s）` : '') +
           `，驱动 ${r.flash}` + (r.unlocked ? '；烧录前已解除读保护' : '') + after, r.protect || !reset || r.reset];
       } catch (e) {
         tally.failed++;
@@ -2911,7 +2950,8 @@ async function connectEvents() {
   ws.onmessage = e => {
     let m = {};
     try { m = JSON.parse(e.data); } catch (err) {}
-    if (m.type) reloadChanged(m.type);
+    if (m.type === 'program') { if (onProgramEvent) onProgramEvent(m); }
+    else if (m.type) reloadChanged(m.type);
   };
   ws.onclose = () => {
     clearInterval(ping);

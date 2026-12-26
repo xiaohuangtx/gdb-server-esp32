@@ -6,14 +6,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <utility>
 #include <vector>
 
 class Dap;
 
 /**
- * Programs what GDB "load" sends (vFlashErase, vFlashWrite, vFlashDone)
- * through a FlashDriver. The core must be halted.
+ * Programs what GDB "load" sends (vFlashErase, vFlashWrite, vFlashDone), or
+ * the admin page with incremental programming on, through a FlashDriver.
+ * The core must be halted.
  *
  * Incremental (the default): sectors GDB asks to erase are not erased right
  * away. The data written to each of them is collected, then compared with
@@ -45,11 +48,18 @@ public:
     struct Stats {
         size_t received = 0;    // Bytes from GDB
         size_t programmed = 0;  // Bytes programmed
+        size_t skipped = 0;     // Bytes in sectors left alone (incremental only)
         // Incremental only
         int sectors = 0;    // Sectors GDB asked to erase
         int unchanged = 0;  // Of those, left alone: they already held the data
     };
     const Stats& GetStats() const { return stats_; }
+
+    // Called whenever GetHandled grew, for showing progress. Large sectors
+    // are then programmed in pieces.
+    void SetProgressCallback(std::function<void()> callback) { progress_callback_ = std::move(callback); }
+    // Bytes received that are in the flash: programmed, or there already
+    size_t GetHandled() const;
 
 private:
     struct Sector {
@@ -66,6 +76,11 @@ private:
     // Whether the flash holds data (nullptr: only the erased value) at addr.
     // 1 same, 0 different (or not readable), -1 link error.
     int Compare(uint32_t addr, const uint8_t* data, uint32_t length);
+    void ReportProgress() const {
+        if (progress_callback_) {
+            progress_callback_();
+        }
+    }
 
     FlashDriver& flash_;
     Dap& dap_;
@@ -83,6 +98,7 @@ private:
     std::vector<FlashSpan> sector_spans_;  // What was written to it, ascending
 
     Stats stats_;
+    std::function<void()> progress_callback_;
     // Flash read per piece when comparing
     static constexpr uint32_t kCompareChunk = 1024;
     uint8_t compare_chunk_[kCompareChunk];
