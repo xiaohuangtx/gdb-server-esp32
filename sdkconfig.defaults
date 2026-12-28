@@ -8,6 +8,9 @@ CONFIG_HTTPD_MAX_URI_LEN=2048
 # Admin page live updates (/api/events)
 CONFIG_HTTPD_WS_SUPPORT=y
 CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT=y
+# Request bodies are parsed recursively on the HTTP server task's 8 KB stack:
+# the default of 1000 levels overflows it
+CONFIG_CJSON_NESTING_LIMIT=16
 
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/16m.csv"
