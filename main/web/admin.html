@@ -128,7 +128,11 @@ input::placeholder,textarea::placeholder { color:var(--muted); opacity:.8; }
 .actions { display:flex; align-items:center; gap:8px 10px; margin-top:18px; flex-wrap:wrap; }
 .row2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
 .inline { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-.form-row { display:grid; grid-template-columns:minmax(120px,1.4fr) repeat(3,minmax(90px,1fr)) auto; gap:12px; align-items:end; }
+.baud { display:flex; gap:8px; }
+.baud > * { flex:1 1 0; min-width:0; }
+.baud input { min-width:84px; appearance:textfield; -moz-appearance:textfield; }
+.baud input::-webkit-inner-spin-button, .baud input::-webkit-outer-spin-button { -webkit-appearance:none; margin:0; }
+.form-row { display:grid; grid-template-columns:minmax(188px,1.4fr) repeat(3,minmax(90px,1fr)) auto; gap:12px; align-items:end; }
 .inline > input, .inline > select { width:auto; }
 input.sw { appearance:none; -webkit-appearance:none; width:34px; height:20px; border-radius:999px; background:var(--border-2); position:relative; cursor:pointer; flex:none; margin:1px 0 0; transition:background .15s; }
 input.sw::after { content:''; position:absolute; top:2px; left:2px; width:16px; height:16px; border-radius:50%; background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.25); transition:transform .15s; }
@@ -305,6 +309,10 @@ a.tile:hover { border-color:var(--accent); }
 .none { font-size:13px; color:var(--muted); }
 
 @media (max-width: 1080px) { .cols { grid-template-columns:1fr; } .tiles { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media (max-width: 980px) {
+  .form-row { grid-template-columns:1fr 1fr; }
+  .form-row > :first-child { grid-column:1 / -1; }
+}
 @media (max-width: 900px) {
   .app { grid-template-columns:minmax(0,1fr); }
   .side { height:auto; flex-direction:row; flex-wrap:wrap; align-items:center; padding:10px 12px 0; border-right:0; border-bottom:1px solid var(--border); }
@@ -317,8 +325,6 @@ a.tile:hover { border-color:var(--accent); }
   nav a .i { display:none; }
   main { padding:20px 14px 40px; }
   .grid2, .row2, .tiles { grid-template-columns:1fr; }
-  .form-row { grid-template-columns:1fr 1fr; }
-  .form-row > :first-child { grid-column:1 / -1; }
   .stats { grid-template-columns:repeat(auto-fill,minmax(140px,1fr)); }
   .page-a { margin-left:0; }
   .log, #uartlog, #logs { height:60vh; }
@@ -489,7 +495,8 @@ a.tile:hover { border-color:var(--accent); }
   <div class="card">
     <div class="card-h"><h2>串口参数</h2><span class="sp"></span><span class="none">保存后重启仍然有效</span></div>
     <div class="form-row">
-      <div><label class="lbl">波特率</label><select id="ubaud"></select></div>
+      <div><label class="lbl">波特率</label><div class="baud"><select id="ubaud"></select>
+        <input type="number" id="ubaudcustom" min="300" max="5000000" step="1" placeholder="输入数值" title="自定义波特率，300 到 5000000" style="display:none"></div></div>
       <div><label class="lbl">数据位</label><select id="udata">
         <option value="8">8</option><option value="7">7</option><option value="6">6</option><option value="5">5</option>
       </select></div>
@@ -1740,30 +1747,41 @@ $('ubreak').onchange = async () => {
 };
 // Standard baud rates offered in the list; a rate set some other way (USB serial, older
 // firmware) is shown as an extra option so the list still shows what the port is running at
-const UART_BAUDS = [1200, 2400, 4800, 9600, 14400, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
-$('ubaud').innerHTML = UART_BAUDS.map(b => `<option value="${b}">${b}</option>`).join('');
+const UART_BAUDS = [1200, 2400, 4800, 9600, 14400, 19200, 38400, 57600, 115200, 230400, 460800, 921600,
+                    1000000, 1500000, 2000000, 3000000];
+const UART_BAUD_MIN = 300, UART_BAUD_MAX = 5000000;
+$('ubaud').innerHTML = UART_BAUDS.map(b => `<option value="${b}">${b}</option>`).join('') + '<option value="custom">自定义…</option>';
 function setUartBaud(baud) {
   const sel = $('ubaud');
   sel.querySelectorAll('option.cur').forEach(o => { if (Number(o.value) !== baud) o.remove(); });
   if (!sel.querySelector(`option[value="${baud}"]`)) {
     const o = new Option(String(baud), String(baud));
     o.className = 'cur';
-    const next = [...sel.options].find(x => Number(x.value) > baud);
-    sel.insertBefore(o, next || null);
+    const next = [...sel.options].find(x => x.value === 'custom' || Number(x.value) > baud);
+    sel.insertBefore(o, next);
   }
   sel.value = String(baud);
+  $('ubaudcustom').style.display = 'none';
 }
+$('ubaud').onchange = () => {
+  const custom = $('ubaud').value === 'custom', input = $('ubaudcustom');
+  input.style.display = custom ? '' : 'none';
+  if (custom) input.focus();
+};
+$('ubaudcustom').onkeydown = e => { if (e.key === 'Enter') $('ubaudsave').click(); };
 // Serial settings changed on the page and not applied yet: status updates leave them alone
-const UART_CONTROLS = ['ubaud', 'udata', 'uparity', 'ustop'];
+const UART_CONTROLS = ['ubaud', 'ubaudcustom', 'udata', 'uparity', 'ustop'];
 let uartEdited = false;
 UART_CONTROLS.forEach(id => { $(id).oninput = () => { uartEdited = true; }; });
 $('ubaudsave').onclick = async () => {
-  const v = Number($('ubaud').value);
+  const v = Number($($('ubaud').value === 'custom' ? 'ubaudcustom' : 'ubaud').value);
+  if (!Number.isInteger(v) || v < UART_BAUD_MIN || v > UART_BAUD_MAX) return show('ubaudmsg', `波特率请输入 ${UART_BAUD_MIN} 到 ${UART_BAUD_MAX} 之间的整数`);
   const body = { uart_baud: v, uart_data_bits: Number($('udata').value), uart_parity: $('uparity').value,
                  uart_stop_bits: Number($('ustop').value) };
   try {
     await postJson('/api/config', body);
     uartEdited = false;
+    setUartBaud(v);
     show('ubaudmsg', `已设置为 ${v} ${body.uart_data_bits}${body.uart_parity}${body.uart_stop_bits} 并保存`, true);
     loadStatus();
   } catch (e) { show('ubaudmsg', e.message); }
